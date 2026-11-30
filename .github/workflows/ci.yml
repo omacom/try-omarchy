@@ -19,20 +19,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-15, macos-26, macos-27]
         target: [test, runtime]
-    runs-on: ${{ matrix.os }}
+    runs-on: namespace-profile-${{ matrix.os }}-4x7
     timeout-minutes: 30
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      # The profile's image defaults to Xcode 26.
+      - name: Use Xcode 16.4
+        if: matrix.os == 'macos-15'
+        run: sudo xcode-select --switch /Applications/Xcode_16.4.app
+
       # This compiles the Swift product and runs the native, shell, and guest
       # contract suites, including the run mode started as a real process
       # (macos/Tests/run-mode.test.sh). The full build additionally requires
-      # privileged ARM64 Docker, which is unavailable on GitHub-hosted macOS
-      # runners.
+      # privileged ARM64 Docker, which is unavailable on the macOS runners.
       - name: Run test suite
         if: matrix.target == 'test'
         run: make test
@@ -41,7 +45,7 @@ jobs:
         if: matrix.target == 'runtime'
         run: command -v pkg-config || brew install pkg-config
 
-      # Build the actual graphics stack and QEMU on both supported OS families.
+      # Build the actual graphics stack and QEMU on every supported OS family.
       # Includes VirGL shader regressions and the complete binary compatibility audit.
       - name: Build and verify native runtime
         if: matrix.target == 'runtime'
@@ -69,7 +73,7 @@ jobs:
   # repository, signatures checked against guest/keys).
   guest-contracts:
     name: Guest contracts (Linux)
-    runs-on: ubuntu-24.04-arm
+    runs-on: namespace-profile-arm64-linux-apple-2x4
     timeout-minutes: 10
 
     steps:
@@ -81,6 +85,7 @@ jobs:
         env:
           TRY_OMARCHY_REQUIRE_LUA: "1"
         run: |
+          sudo apt-get update -q
           command -v lua5.4 >/dev/null || sudo apt-get install -yq lua5.4
           make test-guest
 
@@ -103,7 +108,7 @@ jobs:
   # are cached; every check runs on every change.
   guest-package:
     name: Guest package install (Linux)
-    runs-on: ubuntu-24.04-arm
+    runs-on: namespace-profile-arm64-linux-apple-2x4
     timeout-minutes: 20
 
     steps:
@@ -160,7 +165,8 @@ jobs:
   # cache when this change leaves its inputs alone; the change's own package
   # is offered the way the app offers its bundled one, so the guest's update
   # service installs it before first login. A change to the factory's inputs
-  # builds a new factory here instead.
+  # builds a new factory here instead. It stays on a GitHub-hosted runner: the
+  # virtual display needs vkms, which Namespace's kernel lacks.
   guest-desktop:
     name: Guest desktop (Linux)
     runs-on: ubuntu-24.04-arm
