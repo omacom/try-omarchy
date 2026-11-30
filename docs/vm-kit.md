@@ -16,7 +16,7 @@ The full app and the run mode run the VM through the same session (`VMRunSession
 
 The kit carries the helper, the QEMU runtime, the firmware, the launch scripts, the `try-omarchy` package and the image's download manifest. It does not carry the image: its first start downloads the parts from the release the kit came from. Releases are never deleted, because installers pinned to an old kit need its parts.
 
-CI builds a kit on macOS 15 and 26 from the runtime and a stand-in for the guest, and `make test-kit` checks it: the archive and its digest, the signature of every Mach-O, that the kit has no identity, QEMU starting with its libraries, `kit.json`, the bridged-networking runtime and its pins, the launcher's self-check, and the run mode of the kit's own helper. `make kit` runs the same check.
+CI builds a kit on macOS 15, 26 and 27 from the runtime and a stand-in for the guest, and `make test-kit` checks it: the archive and its digest, the signature of every Mach-O, that the kit has no identity, QEMU starting with its libraries, `kit.json`, the bridged-networking runtime and its pins, the launcher's self-check, and the run mode of the kit's own helper. `make kit` runs the same check.
 
 ### Layout
 
