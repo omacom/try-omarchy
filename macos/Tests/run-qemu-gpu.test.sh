@@ -153,8 +153,10 @@ assert_contains "$output" "[qemu-gpu] Launch phase: preparing"
 assert_contains "$output" "[qemu-gpu] Launch phase: finishing"
 assert_contains "$output" "if=pflash,format=raw,readonly=on,file=$resources/firmware/edk2-aarch64-code.fd"
 assert_contains "$output" "if=pflash,format=raw,file=$state/shell/efi-vars.fd"
+assert_contains "$output" "-boot menu=on,splash-time=0"
 assert_not_contains "$output" " -kernel "
 assert_not_contains "$output" " -append "
+assert_not_contains "$output" "dev.tryomarchy.fido.v2"
 host_settings='omarchy.qemu_virgl=1 omarchy.virgl_dual_source=1 tryomarchy.ssh_access=1 tryomarchy.keyboard=jis tryomarchy.display_cutouts=3024x1964:64,2048x1330:44 tryomarchy.locale=ja_JP.UTF-8 tryomarchy.timezone=America/Sao_Paulo'
 assert_contains "$output" "host settings: $host_settings"
 assert_contains "$output" "io.systemd.credential.binary:tryomarchy.host=$(printf '%s' "$host_settings" | base64 | tr -d '\n')"
@@ -173,7 +175,8 @@ for port in 'nr=0,chardev=omarchy-hvc0' 'nr=1,chardev=omarchy-audio-bridge,name=
   'nr=4,chardev=omarchy-camera-bridge,name=dev.tryomarchy.camera' 'nr=5,chardev=omarchy-guest-status,name=dev.tryomarchy.guest' \
   'nr=6,chardev=omarchy-settings-bridge,name=dev.tryomarchy.settings' 'nr=7,chardev=omarchy-battery-bridge,name=dev.tryomarchy.battery' \
   'nr=8,chardev=omarchy-timezone-bridge,name=dev.tryomarchy.timezone' \
-  'nr=9,chardev=omarchy-display-layout,name=dev.tryomarchy.display'; do
+  'nr=9,chardev=omarchy-display-layout,name=dev.tryomarchy.display' \
+  'nr=10,chardev=omarchy-stay-awake,name=dev.tryomarchy.awake'; do
   assert_contains "$output" "$port"
 done
 [[ -f $state/shell/disk.img && -f $state/shell/efi-vars.fd && -f $state/shell/vm.json && -f $state/shell-factory/$sha.img ]] ||
@@ -280,10 +283,13 @@ for name in ' Omarchy' 'Omarchy ' $'Omarchy\nInstaller'; do
 done
 rm "$resources/TryOmarchy.icns"
 
-# --- an app without settings leaves the settings port out ----------------------------
+# --- an app without settings or Stay Awake leaves their ports out ---------------------
 output=$(OMARCHY_QEMU_GPU_BRIDGES='clipboard authentication camera battery timezone' launch)
 assert_not_contains "$output" "dev.tryomarchy.settings"
+assert_not_contains "$output" "dev.tryomarchy.awake"
 assert_contains "$output" "name=dev.tryomarchy.clipboard"
+output=$(OMARCHY_QEMU_GPU_BRIDGES='stay-awake' launch)
+assert_contains "$output" "name=dev.tryomarchy.awake"
 output=$(OMARCHY_QEMU_GPU_BRIDGES='clipboard network' launch) && fail "an unknown bridge launched"
 assert_contains "$output" "OMARCHY_QEMU_GPU_BRIDGES names an unknown bridge: network"
 
@@ -534,6 +540,22 @@ assert_contains "$output" "cannot release the keyboard from a shortcut"
 launch_env=(OMARCHY_QEMU_GPU_RELEASE_KEY=)
 output=$(launch)
 assert_not_contains "$output" "release-key="
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a)
+output=$(launch)
+duplicate_ports=$(grep -oE 'bus=omarchy-serial[.]0,nr=[0-9]+' <<<"$output" | sort | uniq -d)
+[[ -z $duplicate_ports ]] || fail "duplicate serial port assignment: $duplicate_ports"
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+assert_contains "$output" "socket,id=omarchy-fido-bridge,path="
+assert_not_contains "$output" "usb-host"
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050)
+output=$(launch) && fail "FIDO and whole-device capture were enabled together"
+assert_contains "$output" "choose FIDO forwarding"
+for selection in 0x0 42 '0x2a --anything' 0x10000000000000000; do
+  launch_env=("OMARCHY_QEMU_GPU_FIDO_DEVICE=$selection")
+  output=$(launch) && fail "invalid FIDO selection was accepted"
+  assert_contains "$output" "must be one ID"
+done
 
 # --- shared folder --------------------------------------------------------------------
 mkdir -p "$test_root/My Work"

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -18,6 +19,7 @@ from unittest import mock
 PACKAGE = Path(__file__).resolve().parents[1] / "try-omarchy"
 FILES = PACKAGE / "files"
 LIB = FILES / "usr/lib/try-omarchy"
+REPO = PACKAGE.parents[2]
 
 
 def run(script, *args, env=None, check=True):
@@ -35,7 +37,9 @@ class PackageLayout(unittest.TestCase):
                 # Only the XDG default search path, kept when prepending to it.
                 text = text.replace("${XDG_DATA_DIRS:-/usr/local/share:/usr/share}", "")
                 self.assertNotIn("/usr/local/", text, relative)
-                self.assertNotIn("/proc/cmdline", text, relative)
+                # The guest's own boot entry names a booted snapshot; host settings never travel there.
+                if relative != "usr/lib/try-omarchy/snapshot-boot":
+                    self.assertNotIn("/proc/cmdline", text, relative)
 
     def test_only_owned_paths(self):
         # The package never ships into Omarchy's trees or the user skeleton,
@@ -95,7 +99,7 @@ class PackageLayout(unittest.TestCase):
             for match in re.finditer(r"^Exec\w*=-?(/\S+)", unit.read_text(), re.M):
                 program = match.group(1)
                 # Other packages' programs: coreutils, python, rtkit (a drop-in).
-                if program.startswith(("/usr/bin/rm", "/usr/bin/python3", "/usr/lib/rtkit-daemon")):
+                if program.startswith(("/usr/bin/rm", "/usr/bin/python3", "/usr/lib/rtkit-daemon", "/usr/bin/modprobe")):
                     continue
                 self.assertTrue((FILES / program.lstrip("/")).is_file(), f"{unit.name}: {program}")
 
@@ -130,10 +134,11 @@ fi
                               'a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\n'
                               'print((a > b) - (a < b))\n')
             vercmp.chmod(0o755)
-            for audio, camera, old in (("enabled", "disabled", "0.1.0-12"), ("masked", "enabled", "0.1.0-13")):
+            for audio, camera, old in (("enabled", "disabled", "0.1.0-12"), ("masked", "enabled", "0.1.0-13"),
+                                       ("enabled", "enabled", "0.1.0-48"), ("enabled", "enabled", "0.1.0-49")):
                 log.write_text("")
                 # pacman passes the new and the old version.
-                result = subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-20 "$2"', "bash",
+                result = subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-51 "$2"', "bash",
                                          str(PACKAGE / "try-omarchy.install"), old], check=True,
                                         capture_output=True, text=True, env={
                     **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "TEST_LOG": str(log),
@@ -143,6 +148,9 @@ fi
                 # NTP is enabled once, on the upgrade that brings it.
                 ntp = [line for line in log.read_text().splitlines() if "timesyncd" in line]
                 self.assertEqual(ntp, ["enable --now systemd-timesyncd.service"] if old == "0.1.0-12" else [])
+                # Stay Awake is enabled once, on the upgrade that brings it.
+                stay_awake = [line for line in log.read_text().splitlines() if "stay-awake" in line]
+                self.assertEqual(stay_awake, [] if old == "0.1.0-49" else ["--global preset try-omarchy-stay-awake.service"])
                 migrated = [line for line in log.read_text().splitlines() if "reenable" in line]
                 expected = [f"--global reenable omarchy-native-{bridge}-bridge.service"
                             for bridge, state in (("audio", audio), ("camera", camera))
@@ -309,6 +317,30 @@ class NotchRefresh(unittest.TestCase):
         return path
 
 
+def holds_inherited_pipe(command, env, hyprctl):
+    """Whether command still holds the write end of a pipe it inherited while
+    hyprctl answers it, as Hyprland's children inherit the io.popen pipes of
+    its Lua configuration. A reload waits for such a pipe's reader to end.
+    A command that ends without asking hyprctl, or fails, proves nothing."""
+    called = hyprctl.with_name("hyprctl-called")
+    hyprctl.write_text(f'#!/bin/bash\ntouch "{called}"\nsleep 3\n' + hyprctl.read_text().split("\n", 1)[1])
+    read_end, write_end = os.pipe()
+    os.dup2(write_end, 66)
+    os.close(write_end)
+    process = subprocess.Popen(command, env={**os.environ, **env}, pass_fds=(66,),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    os.close(66)
+    try:
+        ended, _, _ = select.select([read_end], [], [], 1.5)
+    finally:
+        _, errors = process.communicate(timeout=30)
+        os.close(read_end)
+    if process.returncode != 0 or not called.exists():
+        raise AssertionError(f"{command[-2:]} exited {process.returncode} "
+                             f"{'after' if called.exists() else 'before'} asking hyprctl: {errors.decode()}")
+    return not ended
+
+
 def edid(width, height, physical_mm):
     """A base EDID block whose one detailed timing is WIDTHxHEIGHT@60 on a
     panel of PHYSICAL_MM (width, height), the legacy form the helper reads."""
@@ -403,6 +435,12 @@ class DisplaySync(unittest.TestCase):
         self.assertEqual(len(rules), 1)
         self.assertIn('output = "Virtual-1"', rules[0])
         self.assertIn('position = "auto"', rules[0])
+
+    def test_holds_no_pipe_hyprland_passed_on(self):
+        self.connect("Virtual-1", self.PANEL)
+        self.assertFalse(holds_inherited_pipe(
+            ["/bin/bash", str(FILES / "usr/bin/omarchy-native-display-sync"), "--once"],
+            self.env, self.tmp / "bin/hyprctl"))
 
     def test_an_output_the_user_configured_is_theirs(self):
         self.connect("Virtual-1", self.PANEL)
@@ -585,6 +623,11 @@ class DisplayReport(unittest.TestCase):
                 mock.patch.object(reporter, "SEND_RETRY_SECONDS", 0), \
                 mock.patch.object(reporter.os, "write", side_effect=BlockingIOError):
             self.assertFalse(reporter.send("{}\n"))
+
+    def test_holds_no_pipe_hyprland_passed_on(self):
+        self.monitors.write_text(json.dumps([self.monitor("Virtual-1", 0, 0, 1920, 1080, 1)]))
+        self.assertFalse(holds_inherited_pipe(
+            ["python3", str(LIB / "display-report")], self.env, self.tmp / "bin/hyprctl"))
 
     def test_without_the_port_it_does_nothing(self):
         self.port.unlink()
@@ -1066,6 +1109,80 @@ class GuestStatus(unittest.TestCase):
         self.assertLess(len(module.report()), 4096)
 
 
+class StayAwakeReport(unittest.TestCase):
+    """stay-awake-report sends the Mac `on` or `off` as Omarchy's state file comes and goes."""
+
+    class Finished(Exception):
+        pass
+
+    def reports(self, seconds, changes):
+        """(second, line) for each line sent, as `changes` turns Stay Awake on or off."""
+        module = load(LIB / "stay-awake-report", "stay_awake_report")
+        with tempfile.TemporaryDirectory() as tmp:
+            module.STATE = Path(tmp) / "stay-awake"
+            now = 0
+            lines = []
+
+            class Port:
+                def write(self, line):
+                    lines.append((now, line))
+
+                def flush(self):
+                    pass
+
+            def sleep(duration):
+                nonlocal now
+                now += duration
+                if now > seconds:
+                    raise self.Finished
+                if now in changes:
+                    module.STATE.touch() if changes[now] else module.STATE.unlink()
+
+            with mock.patch.object(module.time, "monotonic", lambda: now), \
+                    mock.patch.object(module.time, "sleep", sleep), \
+                    self.assertRaises(self.Finished):
+                module.report(Port())
+        return lines
+
+    def test_reports_each_change_within_a_second(self):
+        self.assertEqual(
+            self.reports(9, {3: True, 5: False}),
+            [(0, "off\n"), (3, "on\n"), (5, "off\n")],
+        )
+
+    def test_resends_the_current_state_while_unchanged(self):
+        self.assertEqual(
+            self.reports(25, {4: True}),
+            [(0, "off\n"), (4, "on\n"), (14, "on\n"), (24, "on\n")],
+        )
+
+    def test_resends_before_the_mac_forgets_an_on(self):
+        bridge = (REPO / "macos/Sources/OmarchyVMHelper/StayAwakeBridge.swift").read_text()
+        expiry = int(re.search(r"expiry: Duration = \.seconds\((\d+)\)", bridge).group(1))
+        module = load(LIB / "stay-awake-report", "stay_awake_report")
+        self.assertLess(2 * module.RESEND_SECONDS, expiry)
+
+    def test_the_script_writes_the_state_to_its_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            port = tmp / "port"
+            os.mkfifo(port)
+            state = tmp / ".local/state/omarchy/indicators/stay-awake"
+            state.parent.mkdir(parents=True)
+            state.touch()
+            env = {**os.environ, "HOME": str(tmp), "TRY_OMARCHY_AWAKE_PORT": str(port)}
+            # Opening to write as well never waits for the script's end.
+            reader = os.open(port, os.O_RDWR)
+            reporter = subprocess.Popen(["python3", str(LIB / "stay-awake-report")], env=env)
+            try:
+                self.assertTrue(select.select([reader], [], [], 30)[0], "the script wrote nothing")
+                self.assertEqual(os.read(reader, 64), b"on\n")
+            finally:
+                reporter.kill()
+                reporter.wait()
+                os.close(reader)
+
+
 class PackageInstall(unittest.TestCase):
     def test_waits_for_omarchys_first_boot_hardware_setup(self):
         # Both run pacman at first boot; a second transaction fails on the lock.
@@ -1073,6 +1190,90 @@ class PackageInstall(unittest.TestCase):
         after = re.search(r"^After=(.*)$", unit, re.M).group(1).split()
         self.assertIn("omarchy-provision-hardware.service", after)
         self.assertRegex(unit, r"(?m)^Before=.*omarchy-provision-owner\.service")
+
+    SNAPSHOT_BOOTS = {
+        "read-only snapshot": "root=PARTUUID=x zswap.enabled=0 rootflags=subvol=/@/.snapshots/3/snapshot rw rootfstype=btrfs quiet",
+        "snapshot without a leading slash": "root=PARTUUID=x rootflags=compress=zstd,subvol=@/.snapshots/12/snapshot rw",
+        "quoted rootflags": 'root=PARTUUID=x rootflags="subvol=/@/.snapshots/12/snapshot" rw',
+    }
+    NORMAL_BOOTS = {
+        "default root": "root=PARTUUID=x zswap.enabled=0 rootflags=subvol=@ rw rootfstype=btrfs quiet",
+        "snapshot named outside rootflags": "root=PARTUUID=x rootflags=subvol=@ rw note=subvol=/@/.snapshots/3/snapshot",
+        "no rootflags": "root=PARTUUID=x rw",
+    }
+
+    def with_cmdline(self, cmdline, tmp):
+        path = tmp / "cmdline"
+        path.write_text(cmdline + "\n")
+        return {"TRY_OMARCHY_CMDLINE": str(path), "TRY_OMARCHY_SNAPSHOT_BOOT": str(LIB / "snapshot-boot")}
+
+    def test_recognizes_a_snapshot_boot_from_the_kernel_command_line(self):
+        # Omarchy mounts a read-only snapshot under an overlay, so the root's mount options never name it.
+        for boots, expected in ((self.SNAPSHOT_BOOTS, 0), (self.NORMAL_BOOTS, 1)):
+            for label, cmdline in boots.items():
+                with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                    env = {**os.environ, **self.with_cmdline(cmdline, Path(directory))}
+                    result = subprocess.run([str(LIB / "snapshot-boot")], env=env)
+                    self.assertEqual(result.returncode, expected)
+
+    def install_with_cmdline(self, cmdline):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            scripts = {
+                "pacman": '#!/bin/bash\nprintf "%s\\n" "$*" >>"$TEST_LOG"\n'
+                          '[[ $1 == -Q ]] && printf "try-omarchy 0.1.0-47\\n"\n',
+                "vercmp": '#!/bin/bash\nprintf "0\\n"\n',
+            }
+            for name, body in scripts.items():
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            credentials = tmp / "credentials"
+            credentials.mkdir()
+            (credentials / "tryomarchy.package").write_text("try-omarchy-0.1.0-47-aarch64.pkg.tar.zst")
+            state = tmp / "state/package-install.json"
+            log = tmp / "pacman.log"
+            run(LIB / "package-install", env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "CREDENTIALS_DIRECTORY": str(credentials),
+                "TRY_OMARCHY_PACKAGE_INSTALL_STATE": str(state),
+                "TEST_LOG": str(log),
+                **self.with_cmdline(cmdline, tmp),
+            })
+            return json.loads(state.read_text()), log.read_text().splitlines() if log.exists() else []
+
+    def test_skips_package_installation_on_a_snapper_snapshot(self):
+        report, calls = self.install_with_cmdline(self.SNAPSHOT_BOOTS["read-only snapshot"])
+        self.assertEqual(report["result"], "skipped")
+        self.assertEqual(report["message"], "running from a Snapper snapshot")
+        self.assertEqual(calls, [])
+
+    def test_checks_the_offered_package_on_the_default_root(self):
+        report, calls = self.install_with_cmdline(self.NORMAL_BOOTS["default root"])
+        self.assertEqual(report["result"], "current")
+        self.assertEqual(calls, ["-Q try-omarchy"])
+
+    def run_boot_hook(self, caller, cmdline):
+        with tempfile.TemporaryDirectory() as directory:
+            return subprocess.run(
+                [str(FILES / "etc/boot/hooks/pre.d/00-try-omarchy-snapshot")],
+                capture_output=True, text=True,
+                env={**os.environ, **self.with_cmdline(cmdline, Path(directory)), "HOOK_CALLER": caller})
+
+    def test_snapshot_boots_leave_the_shared_esp_alone_but_can_restore(self):
+        snapshot = self.SNAPSHOT_BOOTS["read-only snapshot"]
+        normal = self.NORMAL_BOOTS["default root"]
+        for caller in ("limine-mkinitcpio-install", "limine-mkinitcpio-remove", "limine-entry-tool", "limine-install"):
+            with self.subTest(caller=caller, root="snapshot"):
+                result = self.run_boot_hook(caller, snapshot)
+                self.assertEqual(result.returncode, 100)
+                self.assertIn("not changing the shared ESP", result.stderr)
+            with self.subTest(caller=caller, root="default"):
+                self.assertEqual(self.run_boot_hook(caller, normal).returncode, 0)
+        for caller in ("limine-snapper-restore", "limine-snapper-sync"):
+            with self.subTest(caller=caller, root="snapshot"):
+                self.assertEqual(self.run_boot_hook(caller, snapshot).returncode, 0)
 
     def test_name_pattern_matches_launcher(self):
         install = (LIB / "package-install").read_text()
