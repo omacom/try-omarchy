@@ -6,11 +6,23 @@ Three things update separately, and none of them needs a new VM.
 
 | What | How |
 | --- | --- |
-| Omarchy | Inside Omarchy: **Update → Omarchy**, or `omarchy update`. It takes a snapshot first, so you can roll back from the boot menu |
+| Omarchy | Inside Omarchy: **Update → Omarchy**, or `omarchy update`. It takes a snapshot first, so you can [roll back](#roll-back-an-update) |
 | The app | The launcher checks for new releases once a day, or use **Check for Updates…**. To update, quit the app and replace it with the new download. Your VM stays as it is |
 | The Mac integrations | Each app release brings a newer `try-omarchy` package. Omarchy installs it automatically at its next boot |
 
 Omarchy publishes for ARM on its `edge` channel only, so that's the channel Try Omarchy uses. Once Omarchy releases its Mac image on `stable`, Try Omarchy will move to `stable` too.
+
+## Roll back an update
+
+Each `omarchy update` takes a snapshot first. To start Omarchy from the snapshot before an update:
+
+1. Restart Omarchy, or start it from the launcher.
+2. As soon as the window appears, click into it and tap the down arrow key a few times. Omarchy's boot menu shows only if you press a key within its first second.
+3. Under **Snapshots**, pick the one from before the update.
+
+That starts Omarchy as it was before the update. Your files in your home folder stay as they are. To go back to the updated system, restart without opening the menu.
+
+Avoid `snapper rollback` from a shell: in the VM it can leave Omarchy unable to boot.
 
 ## Where your VM lives
 
