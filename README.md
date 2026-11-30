@@ -22,7 +22,7 @@ The first launch downloads the Omarchy image (about 3 GB). You need an Apple Sil
 ## How it works
 
 - **Omarchy is stock.** The VM runs the official `aarch64` Omarchy from Omarchy's own repositories. Try Omarchy adds one package, `try-omarchy`, and changes no file that Omarchy owns.
-- **Omarchy updates itself.** Run `omarchy update`, or use **Update → Omarchy**, whenever you like. Each update takes a snapshot first, so you can roll back from the boot menu.
+- **Omarchy updates itself.** Run `omarchy update`, or use **Update → Omarchy**, whenever you like. Each update takes a snapshot of the system first, so you can [roll back](manual/updates-and-data.md#roll-back-an-update) from the boot menu. Your files aren't in the snapshot and stay as they are.
 - **The app updates the Mac integrations.** Each app release brings a newer, local `try-omarchy` package, which the VM installs at its next boot.
 - **Edge channel for now.** Omarchy publishes for ARM on `edge` only.
 
