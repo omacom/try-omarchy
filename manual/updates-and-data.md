@@ -20,7 +20,17 @@ Each `omarchy update` takes a snapshot first. To start Omarchy from the snapshot
 2. As soon as the window appears, click into it and tap the down arrow key a few times. Omarchy's boot menu shows only if you press a key within its first second.
 3. Under **Snapshots**, pick the one from before the update.
 
-That starts Omarchy as it was before the update. Your files in your home folder stay as they are. To go back to the updated system, restart without opening the menu.
+That starts Omarchy as it was before the update. To go back to the updated system, restart without opening the menu.
+
+A snapshot holds the system only:
+
+| In the snapshot | Not in the snapshot |
+| --- | --- |
+| Installed packages, `/etc`, `/usr` and the rest of the system | Your home folder, including your files and the settings in `~/.config` |
+| | Logs in `/var/log`, so you can read an update's boot from its snapshot |
+| | Downloaded packages in `/var/cache/pacman/pkg` |
+
+So a rollback never touches your files, and a change you made to them after the update stays.
 
 Avoid `snapper rollback` from a shell: in the VM it can leave Omarchy unable to boot.
 
