@@ -320,20 +320,25 @@ class NotchRefresh(unittest.TestCase):
 def holds_inherited_pipe(command, env, hyprctl):
     """Whether command still holds the write end of a pipe it inherited while
     hyprctl answers it, as Hyprland's children inherit the io.popen pipes of
-    its Lua configuration. A reload waits for such a pipe's reader to end."""
-    hyprctl.write_text("#!/bin/bash\nsleep 3\n" + hyprctl.read_text().split("\n", 1)[1])
+    its Lua configuration. A reload waits for such a pipe's reader to end.
+    A command that ends without asking hyprctl, or fails, proves nothing."""
+    called = hyprctl.with_name("hyprctl-called")
+    hyprctl.write_text(f'#!/bin/bash\ntouch "{called}"\nsleep 3\n' + hyprctl.read_text().split("\n", 1)[1])
     read_end, write_end = os.pipe()
     os.dup2(write_end, 66)
     os.close(write_end)
     process = subprocess.Popen(command, env={**os.environ, **env}, pass_fds=(66,),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     os.close(66)
     try:
         ended, _, _ = select.select([read_end], [], [], 1.5)
-        return not ended
     finally:
-        process.wait(timeout=30)
+        _, errors = process.communicate(timeout=30)
         os.close(read_end)
+    if process.returncode != 0 or not called.exists():
+        raise AssertionError(f"{command[-2:]} exited {process.returncode} "
+                             f"{'after' if called.exists() else 'before'} asking hyprctl: {errors.decode()}")
+    return not ended
 
 
 def edid(width, height, physical_mm):
