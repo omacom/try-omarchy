@@ -29,6 +29,8 @@ Omarchy's update to Hyprland 0.57 can leave the VM's desktop black: no bar, no w
 
 Omarchy's update to Mesa 26.3 can leave the desktop black too, sometimes with only the pointer showing. Newer versions of the app fix it the next time Omarchy starts, with nothing to change inside Omarchy.
 
+Omarchy's update to its new login screen can leave the desktop black as well, while Super+Return opens nothing. Newer versions of the app fix this one the next time Omarchy starts too.
+
 To undo the update instead, [roll back to the snapshot from before it](updates-and-data.md#roll-back-an-update).
 
 ## Report a problem

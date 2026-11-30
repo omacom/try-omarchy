@@ -317,6 +317,30 @@ class NotchRefresh(unittest.TestCase):
         return path
 
 
+def holds_inherited_pipe(command, env, hyprctl):
+    """Whether command still holds the write end of a pipe it inherited while
+    hyprctl answers it, as Hyprland's children inherit the io.popen pipes of
+    its Lua configuration. A reload waits for such a pipe's reader to end.
+    A command that ends without asking hyprctl, or fails, proves nothing."""
+    called = hyprctl.with_name("hyprctl-called")
+    hyprctl.write_text(f'#!/bin/bash\ntouch "{called}"\nsleep 3\n' + hyprctl.read_text().split("\n", 1)[1])
+    read_end, write_end = os.pipe()
+    os.dup2(write_end, 66)
+    os.close(write_end)
+    process = subprocess.Popen(command, env={**os.environ, **env}, pass_fds=(66,),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    os.close(66)
+    try:
+        ended, _, _ = select.select([read_end], [], [], 1.5)
+    finally:
+        _, errors = process.communicate(timeout=30)
+        os.close(read_end)
+    if process.returncode != 0 or not called.exists():
+        raise AssertionError(f"{command[-2:]} exited {process.returncode} "
+                             f"{'after' if called.exists() else 'before'} asking hyprctl: {errors.decode()}")
+    return not ended
+
+
 def edid(width, height, physical_mm):
     """A base EDID block whose one detailed timing is WIDTHxHEIGHT@60 on a
     panel of PHYSICAL_MM (width, height), the legacy form the helper reads."""
@@ -411,6 +435,12 @@ class DisplaySync(unittest.TestCase):
         self.assertEqual(len(rules), 1)
         self.assertIn('output = "Virtual-1"', rules[0])
         self.assertIn('position = "auto"', rules[0])
+
+    def test_holds_no_pipe_hyprland_passed_on(self):
+        self.connect("Virtual-1", self.PANEL)
+        self.assertFalse(holds_inherited_pipe(
+            ["/bin/bash", str(FILES / "usr/bin/omarchy-native-display-sync"), "--once"],
+            self.env, self.tmp / "bin/hyprctl"))
 
     def test_an_output_the_user_configured_is_theirs(self):
         self.connect("Virtual-1", self.PANEL)
@@ -593,6 +623,11 @@ class DisplayReport(unittest.TestCase):
                 mock.patch.object(reporter, "SEND_RETRY_SECONDS", 0), \
                 mock.patch.object(reporter.os, "write", side_effect=BlockingIOError):
             self.assertFalse(reporter.send("{}\n"))
+
+    def test_holds_no_pipe_hyprland_passed_on(self):
+        self.monitors.write_text(json.dumps([self.monitor("Virtual-1", 0, 0, 1920, 1080, 1)]))
+        self.assertFalse(holds_inherited_pipe(
+            ["python3", str(LIB / "display-report")], self.env, self.tmp / "bin/hyprctl"))
 
     def test_without_the_port_it_does_nothing(self):
         self.port.unlink()

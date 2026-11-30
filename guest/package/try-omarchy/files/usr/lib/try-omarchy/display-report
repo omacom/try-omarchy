@@ -84,7 +84,21 @@ def report():
         STATE.write_text(line)
 
 
+def close_inherited_descriptors():
+    # Hyprland starts this with every descriptor it holds, among them the write
+    # end of any pipe its Lua configuration opened with io.popen. Holding one
+    # keeps that pipe's reader running, and a config reload waits for the
+    # reader while this waits on hyprctl.
+    for name in os.listdir("/dev/fd"):
+        if name.isdigit() and int(name) > 2:
+            try:
+                os.close(int(name))
+            except OSError:
+                pass
+
+
 def main():
+    close_inherited_descriptors()
     if not PORT.exists():
         return 0
     # Events come in bursts; one report at a time, each from Hyprland's
