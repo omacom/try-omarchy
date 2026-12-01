@@ -105,11 +105,16 @@ fi
 cp "$in" "$out"
 SH
 printf '#!/bin/sh\nexit 0\n' >"$shims/codesign"
-# Homebrew or Nix can put GNU coreutils first in PATH, where stat -f fails.
+# Homebrew or Nix can put GNU coreutils first in PATH, where stat -f and cp -c fail.
 cat >"$shims/stat" <<'SH'
 #!/bin/bash
 echo "run-qemu-gpu.test: the launcher ran stat from PATH: $*" >&2
 exit 97
+SH
+cat >"$shims/cp" <<'SH'
+#!/bin/bash
+[[ $1 == -c ]] && { echo "run-qemu-gpu.test: the launcher ran cp -c from PATH" >&2; exit 97; }
+exec /bin/cp "$@"
 SH
 # The launcher sizes the VM from the host. Report a 10-core, 16 GiB Mac, so
 # the result does not depend on the machine running the test (GitHub's
@@ -122,7 +127,7 @@ case $* in
   *) exec /usr/sbin/sysctl "$@" ;;
 esac
 SH
-chmod 755 "$app/Contents/MacOS/omarchy-vm-helper" "$resources/runtime/bin/zstd" "$shims/codesign" "$shims/sysctl" "$shims/stat"
+chmod 755 "$app/Contents/MacOS/omarchy-vm-helper" "$resources/runtime/bin/zstd" "$shims/codesign" "$shims/sysctl" "$shims/stat" "$shims/cp"
 
 dd if=/dev/zero of="$resources/guest/omarchy-aarch64-edge.img.zst" bs=1048576 count=4 2>/dev/null
 sha=$(shasum -a 256 "$resources/guest/omarchy-aarch64-edge.img.zst" | cut -d' ' -f1)
