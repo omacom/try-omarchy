@@ -17,25 +17,43 @@ import unittest
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 FAKE_GH = '''
-import json, os, sys
+import fcntl, json, os, sys, time
 state_path = os.environ["FAKE_GH_STATE"]
-state = json.load(open(state_path))
 args = sys.argv[1:]
-state["calls"].append(args)
-def save():
-    json.dump(state, open(state_path, "w"))
-if args[:3] == ["api", "--paginate", "--slurp"]:
+# Uploads run as several gh processes at once; one at a time updates the state.
+def update(change):
+    with open(state_path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.load(open(state_path))
+        result = change(state)
+        json.dump(state, open(state_path, "w"))
+        return result
+def record(state):
+    state["calls"].append(args)
+    return state
+state = update(record)
+if args[:2] == ["release", "upload"]:
+    name = os.path.basename(args[-1])
+    update(lambda state: state["uploads"].append([name, "start", time.monotonic()]))
+    time.sleep(float(os.environ.get("FAKE_GH_UPLOAD_SECONDS", "0")))
+    update(lambda state: state["uploads"].append([name, "end", time.monotonic()]))
+    if name == os.environ.get("FAKE_GH_FAIL"):
+        print("HTTP 502: upload failed", file=sys.stderr)
+        sys.exit(1)
+elif args[:3] == ["api", "--paginate", "--slurp"]:
     print(json.dumps([state["releases"]]))
 elif args[:3] == ["api", "-X", "PATCH"]:
-    release_id = int(args[3].rsplit("/", 1)[1])
-    for release in state["releases"]:
-        if release["id"] == release_id:
-            release["tag_name"] = args[5].split("=", 1)[1]
+    def tag(state):
+        release_id = int(args[3].rsplit("/", 1)[1])
+        for release in state["releases"]:
+            if release["id"] == release_id:
+                release["tag_name"] = args[5].split("=", 1)[1]
+    update(tag)
 elif args[:2] == ["release", "create"]:
-    state["releases"].append({"id": 99, "name": args[args.index("--title") + 1], "tag_name": args[2], "draft": True})
+    update(lambda state: state["releases"].append(
+        {"id": 99, "name": args[args.index("--title") + 1], "tag_name": args[2], "draft": True}))
 elif args[:2] == ["release", "view"]:
     print(f"https://github.com/omacom/try-omarchy/releases/tag/{args[2]}")
-save()
 '''
 
 
@@ -93,14 +111,21 @@ class PublishTests(unittest.TestCase):
         (dist / "kit.noindex/TryOmarchyKit.json").write_text(manifest)
 
     def set_releases(self, releases: list[dict]) -> None:
-        self.state.write_text(json.dumps({"releases": releases, "calls": []}))
+        self.state.write_text(json.dumps({"releases": releases, "calls": [], "uploads": []}))
 
     def calls(self) -> list[list[str]]:
         return json.loads(self.state.read_text())["calls"]
 
-    def publish(self, *arguments: str) -> subprocess.CompletedProcess:
+    def uploaded(self) -> list[list[str]]:
+        return sorted(call for call in self.calls() if call[:2] == ["release", "upload"])
+
+    def uploads_of(self, assets: list[str]) -> list[list[str]]:
+        return sorted(["release", "upload", "v1.2.3", "--repo", "omacom/try-omarchy", "--clobber", asset]
+                      for asset in assets)
+
+    def publish(self, *arguments: str, **environment: str) -> subprocess.CompletedProcess:
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", FAKE_GH_STATE=str(self.state),
-                   PYTHONDONTWRITEBYTECODE="1")
+                   PYTHONDONTWRITEBYTECODE="1", **environment)
         return subprocess.run([sys.executable, str(self.root / "scripts/publish.py"), "--root", str(self.root),
                                *arguments], env=env, capture_output=True, text=True, timeout=30)
 
@@ -115,14 +140,36 @@ class PublishTests(unittest.TestCase):
                 *(kit_assets if kit else []),
                 str(self.root / "dist/factory/omarchy-aarch64-edge.img.zst.001")]
 
-    def test_pushes_the_tag_then_creates_a_draft_with_the_assets(self) -> None:
+    def test_pushes_the_tag_then_creates_a_draft_and_uploads_each_asset(self) -> None:
         result = self.publish()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.remote_tag())
-        create = next(call for call in self.calls() if call[:2] == ["release", "create"])
+        calls = self.calls()
+        create = next(i for i, call in enumerate(calls) if call[:2] == ["release", "create"])
         self.assertEqual(["release", "create", "v1.2.3", "--repo", "omacom/try-omarchy", "--draft",
-                          "--verify-tag", "--title", "v1.2.3", *self.assets()], create)
+                          "--verify-tag", "--title", "v1.2.3"], calls[create])
+        self.assertTrue(all(i > create for i, call in enumerate(calls) if call[:2] == ["release", "upload"]))
+        self.assertEqual(self.uploads_of(self.assets()), self.uploaded())
         self.assertIn("Draft ready: https://github.com/omacom/try-omarchy/releases/tag/v1.2.3", result.stdout)
+
+    def test_uploads_the_assets_at_the_same_time(self) -> None:
+        result = self.publish(FAKE_GH_UPLOAD_SECONDS="1")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        uploads = json.loads(self.state.read_text())["uploads"]
+        starts = [time for _, event, time in uploads if event == "start"]
+        ends = [time for _, event, time in uploads if event == "end"]
+        self.assertEqual(len(self.assets()), len(starts))
+        # Every upload started before the first one ended.
+        self.assertLess(max(starts), min(ends))
+
+    def test_a_failed_upload_is_named_and_the_others_finish(self) -> None:
+        result = self.publish(FAKE_GH_FAIL="omarchy-aarch64-edge.img.zst.001")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("omarchy-aarch64-edge.img.zst.001: HTTP 502: upload failed", result.stderr)
+        self.assertIn("run make publish again", result.stderr)
+        self.assertEqual(self.uploads_of(self.assets()), self.uploaded())
+        self.assertIn("  TryOmarchy.dmg\n", result.stdout)
+        self.assertNotIn("Draft ready", result.stdout)
 
     def test_the_dmg_digest_checks_with_shasum(self) -> None:
         result = self.publish()
@@ -137,15 +184,13 @@ class PublishTests(unittest.TestCase):
         self.set_releases([{"id": 7, "name": "v1.2.3", "tag_name": "v1.2.3", "draft": True}])
         result = self.publish("--kit")
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertIn(["release", "upload", "v1.2.3", "--repo", "omacom/try-omarchy", "--clobber",
-                       *self.assets(kit=True)], self.calls())
+        self.assertEqual(self.uploads_of(self.assets(kit=True)), self.uploaded())
 
     def test_uploads_to_the_existing_draft_for_the_tag(self) -> None:
         self.set_releases([{"id": 7, "name": "1.2.3 notes", "tag_name": "v1.2.3", "draft": True}])
         result = self.publish()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertIn(["release", "upload", "v1.2.3", "--repo", "omacom/try-omarchy", "--clobber", *self.assets()],
-                      self.calls())
+        self.assertEqual(self.uploads_of(self.assets()), self.uploaded())
         self.assertFalse(any(call[:2] == ["release", "create"] for call in self.calls()))
 
     def test_selects_the_tag_on_an_untagged_draft_with_its_name(self) -> None:
