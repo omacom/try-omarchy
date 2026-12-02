@@ -65,8 +65,8 @@ make help        # every target
 
 | Level | Where | Covers |
 | --- | --- | --- |
-| `make test` | Any Mac, and CI on macOS 15 and 26 | Unit and contract tests, and the run mode started as a real process with a launcher that runs no VM (`run-mode.test.sh`) |
-| Build | CI on macOS 15 and 26 | The runtime (`make runtime`), and the kit built from it and checked with `make test-kit` |
+| `make test` | Any Mac, and CI on macOS 15, 26 and 27 | Unit and contract tests, and the run mode started as a real process with a launcher that runs no VM (`run-mode.test.sh`) |
+| Build | CI on macOS 15, 26 and 27 | The runtime (`make runtime`), and the kit built from it and checked with `make test-kit` |
 | Guest checks | CI on Linux | The package on today's Omarchy: install, upgrade, and the desktop on a virtual display |
 | Nightly | CI on Linux | The same guest checks on a fresh image from live Omarchy, which catches upstream changes early |
 | `make e2e` | An Apple Silicon Mac | The real VM, which CI cannot boot: the GPU, the bridges, the shared folder, a second boot |

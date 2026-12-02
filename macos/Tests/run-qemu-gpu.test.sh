@@ -106,8 +106,7 @@ cp "$in" "$out"
 SH
 printf '#!/bin/sh\nexit 0\n' >"$shims/codesign"
 # The launcher sizes the VM from the host. Report a 10-core, 16 GiB Mac, so
-# the result does not depend on the machine running the test (GitHub's
-# Apple Silicon runners have three CPUs, below the guest's minimum of four).
+# the result does not depend on the machine running the test.
 cat >"$shims/sysctl" <<'SH'
 #!/bin/bash
 case $* in

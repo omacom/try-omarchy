@@ -19,20 +19,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        # Forks run on GitHub's runners, which have no macOS 27.
+        os: ${{ fromJSON(github.repository_owner == 'omacom' && '["macos-15", "macos-26", "macos-27"]' || '["macos-15", "macos-26"]') }}
         target: [test, runtime]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.repository_owner == 'omacom' && format('namespace-profile-{0}-4x7', matrix.os) || matrix.os }}
     timeout-minutes: 30
+    env:
+      XCODE_VERSION: ${{ fromJSON('{"macos-15":"16.4","macos-26":"26.1.1","macos-27":"27"}')[matrix.os] }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Use Xcode ${{ env.XCODE_VERSION }}
+        run: |
+          ls -d /Applications/Xcode_*.app
+          sudo xcode-select --switch "/Applications/Xcode_$XCODE_VERSION.app"
+          xcodebuild -version
+
       # This compiles the Swift product and runs the native, shell, and guest
       # contract suites, including the run mode started as a real process
       # (macos/Tests/run-mode.test.sh). The full build additionally requires
-      # privileged ARM64 Docker, which is unavailable on GitHub-hosted macOS
-      # runners.
+      # privileged ARM64 Docker, which is unavailable on the macOS runners.
       - name: Run test suite
         if: matrix.target == 'test'
         run: make test
@@ -41,7 +49,7 @@ jobs:
         if: matrix.target == 'runtime'
         run: command -v pkg-config || brew install pkg-config
 
-      # Build the actual graphics stack and QEMU on both supported OS families.
+      # Build the actual graphics stack and QEMU on every supported OS family.
       # Includes VirGL shader regressions and the complete binary compatibility audit.
       - name: Build and verify native runtime
         if: matrix.target == 'runtime'
@@ -69,7 +77,7 @@ jobs:
   # repository, signatures checked against guest/keys).
   guest-contracts:
     name: Guest contracts (Linux)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-arm64-linux-apple-2x4' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 10
 
     steps:
@@ -81,7 +89,7 @@ jobs:
         env:
           TRY_OMARCHY_REQUIRE_LUA: "1"
         run: |
-          command -v lua5.4 >/dev/null || sudo apt-get install -yq lua5.4
+          command -v lua5.4 >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq lua5.4; }
           make test-guest
 
       - name: Guest shell scripts (bash -n, ShellCheck errors)
@@ -90,7 +98,7 @@ jobs:
             if [ -f "$f" ] && head -1 "$f" | grep -qE '^#!.*\b(ba)?sh\b'; then echo "$f"; fi
           done > "$RUNNER_TEMP/shell-files"
           while read -r f; do bash -n "$f"; done < "$RUNNER_TEMP/shell-files"
-          command -v shellcheck >/dev/null || sudo apt-get install -yq shellcheck
+          command -v shellcheck >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq shellcheck; }
           tr '\n' '\0' < "$RUNNER_TEMP/shell-files" | xargs -0 shellcheck -S error -s bash
 
       - name: Contracts with the current Omarchy
@@ -103,7 +111,7 @@ jobs:
   # are cached; every check runs on every change.
   guest-package:
     name: Guest package install (Linux)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-arm64-linux-apple-2x4' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 20
 
     steps:
@@ -116,7 +124,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/builder-image.tar.zst
-          key: guest-builder-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
+          key: guest-builder-${{ runner.environment }}-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
 
       - name: Load or build the builder image
         run: guest/tests/builder-image.sh "$RUNNER_TEMP/builder-image.tar.zst"
@@ -160,7 +168,8 @@ jobs:
   # cache when this change leaves its inputs alone; the change's own package
   # is offered the way the app offers its bundled one, so the guest's update
   # service installs it before first login. A change to the factory's inputs
-  # builds a new factory here instead.
+  # builds a new factory here instead. It stays on a GitHub-hosted runner: the
+  # virtual display needs vkms, which Namespace's kernel lacks.
   guest-desktop:
     name: Guest desktop (Linux)
     runs-on: ubuntu-24.04-arm
@@ -174,7 +183,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/builder-image.tar.zst
-          key: guest-builder-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
+          key: guest-builder-${{ runner.environment }}-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
 
       - name: Load or build the builder image
         run: guest/tests/builder-image.sh "$RUNNER_TEMP/builder-image.tar.zst"
