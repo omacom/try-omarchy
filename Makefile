@@ -125,8 +125,8 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-package-dmg.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-split-factory-image.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-pack-app-icon.py"
-	@$(ROOT)/macos/Tests/macos-compatibility.test.sh
-	@$(ROOT)/macos/Tests/runtime-relocation.test.sh
+	@"$(ROOT)/macos/Tests/macos-compatibility.test.sh"
+	@"$(ROOT)/macos/Tests/runtime-relocation.test.sh"
 
 test-guest:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/guest/package/tests/test_package.py"
@@ -164,8 +164,8 @@ test-guest-install:
 	@"$(ROOT)/guest/tests/package-check.sh" --base "$(BASE)" --cache "$(ROOT)/.build/pacman-cache"
 
 test-swift:
-	@mkdir -p $(ROOT)/macos/.build/module-cache/swift $(ROOT)/macos/.build/module-cache/clang
-	@cd $(ROOT)/macos && SWIFT_MODULECACHE_PATH=$(ROOT)/macos/.build/module-cache/swift CLANG_MODULE_CACHE_PATH=$(ROOT)/macos/.build/module-cache/clang swift test --disable-sandbox
+	@mkdir -p "$(ROOT)/macos/.build/module-cache/swift" "$(ROOT)/macos/.build/module-cache/clang"
+	@cd "$(ROOT)/macos" && SWIFT_MODULECACHE_PATH="$(ROOT)/macos/.build/module-cache/swift" CLANG_MODULE_CACHE_PATH="$(ROOT)/macos/.build/module-cache/clang" swift test --disable-sandbox
 
 test-shell: $(SHELL_TEST_TARGETS)
 
@@ -224,13 +224,13 @@ refresh:
 	@$(MAKE) --no-print-directory build
 
 run: app
-	@$(ROOT)/macos/open-qemu-gpu.sh
+	@"$(ROOT)/macos/open-qemu-gpu.sh"
 
 run-ephemeral: app
-	@$(ROOT)/macos/open-qemu-gpu.sh --ephemeral
+	@"$(ROOT)/macos/open-qemu-gpu.sh" --ephemeral
 
 reset: app
-	@$(ROOT)/macos/open-qemu-gpu.sh --reset-storage
+	@"$(ROOT)/macos/open-qemu-gpu.sh" --reset-storage
 
 version-preflight:
 	@python3 "$(ROOT)/scripts/app_version.py" --root "$(ROOT)" --require-release
@@ -241,7 +241,7 @@ package-preflight: version-preflight
 
 package: package-preflight
 	@$(MAKE) --no-print-directory guest runtime firmware
-	@$(ROOT)/macos/build-app.sh \
+	@"$(ROOT)/macos/build-app.sh" \
 	  --configuration production \
 	  --dmg \
 	  --kit \
