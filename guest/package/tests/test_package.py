@@ -652,15 +652,21 @@ class HyprlandLayoutEvents(unittest.TestCase):
 
     HARNESS = r"""
 local reports, timers, handlers = 0, {}, {}
+local cursor_invisible = false
 local real_open = io.open
 io.open = function(path, ...)
   if path == "/run/try-omarchy/cmdline" then
-    return { read = function() return "omarchy.qemu_virgl=1" end, close = function() end }
+    return { read = function() return arg[2] end, close = function() end }
   end
   return real_open(path, ...)
 end
 hl = {
-  config = function() end,
+  config = function(config)
+    if config.cursor then cursor_invisible = config.cursor.invisible end
+  end,
+  get_config = function(key)
+    if key == "cursor.invisible" then return cursor_invisible end
+  end,
   on = function(name, fn) handlers[name] = handlers[name] or {}; table.insert(handlers[name], fn) end,
   exec_cmd = function(command)
     if command == "/usr/lib/try-omarchy/display-report" then reports = reports + 1 end
@@ -678,21 +684,30 @@ local function run_timers()
     timer.fn()
   end
 end
-for _, name in ipairs(arg) do
+io.write(reports, " ", tostring(cursor_invisible), "\n")
+for i = 3, #arg do
+  local name = arg[i]
   if name == "timers" then run_timers()
-  elseif name ~= arg[1] then fire(name) end
-  if name ~= arg[1] then io.write(name, "=", reports, "\n") end
+  elseif name == "reveal" then hl.config({ cursor = { invisible = false } })
+  else fire(name) end
+  io.write(reports, " ", tostring(cursor_invisible), "\n")
 end
 """
 
-    def run_events(self, *events):
+    def run_profile(self, *events, cmdline="omarchy.qemu_virgl=1"):
         self.assertIsNotNone(LUA, "TRY_OMARCHY_REQUIRE_LUA is set but no Lua interpreter is installed")
         with tempfile.TemporaryDirectory() as directory:
             harness = Path(directory) / "harness.lua"
             harness.write_text(self.HARNESS)
-            result = subprocess.run([LUA, str(harness), str(FILES / "usr/share/try-omarchy/hyprland.lua"), *events],
+            result = subprocess.run([LUA, str(harness), str(FILES / "usr/share/try-omarchy/hyprland.lua"), cmdline, *events],
                                     capture_output=True, text=True, check=True)
-        return [int(line.split("=")[1]) for line in result.stdout.splitlines()]
+        return [line.split() for line in result.stdout.splitlines()]
+
+    def run_events(self, *events):
+        return [int(reports) for reports, _ in self.run_profile(*events)[1:]]
+
+    def cursor_states(self, *events, **options):
+        return [invisible == "true" for _, invisible in self.run_profile(*events, **options)]
 
     def test_each_layout_event_reports_and_only_the_last_timer_looks_again(self):
         self.assertEqual(self.run_events(
@@ -702,6 +717,19 @@ end
 
     def test_other_events_do_not_report(self):
         self.assertEqual(self.run_events("window.destroy", "timers"), [0, 0])
+
+    def test_virgl_hides_an_early_screensaver_reveal(self):
+        self.assertEqual(self.cursor_states("window.destroy", "reveal", "timers"),
+                         [True, True, False, True])
+
+    def test_virgl_hides_a_lock_reveal_after_the_window_timer(self):
+        self.assertEqual(self.cursor_states("window.destroy", "timers", "reveal", "config.props_refreshed"),
+                         [True, True, True, False, True])
+
+    def test_non_virgl_leaves_the_cursor_visible_after_lock(self):
+        self.assertEqual(self.cursor_states("window.destroy", "timers", "reveal", "config.props_refreshed",
+                                            cmdline="omarchy.qemu_virgl=0"),
+                         [False, False, False, False, False])
 
 
 class SshAccess(unittest.TestCase):

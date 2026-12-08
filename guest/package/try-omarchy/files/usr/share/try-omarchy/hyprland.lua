@@ -69,6 +69,12 @@ if host_option("omarchy.qemu_virgl=1") then
       hl.config({ cursor = { invisible = true } })
     end, { timeout = 1000, type = "oneshot" })
   end)
+  -- omarchy-system-lock can reveal the cursor after the window timer (#496).
+  hl.on("config.props_refreshed", function()
+    if hl.get_config("cursor.invisible") == false then
+      hl.config({ cursor = { invisible = true } })
+    end
+  end)
 end
 
 pcall(dofile, "/usr/share/try-omarchy/pinch-input.lua")
