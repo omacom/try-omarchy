@@ -122,6 +122,9 @@ image=$(jq -r .compressed.path "$factory/factory.json")
 expected=$(jq -r .compressed.sha256 "$factory/factory.json")
 [[ $(sha256sum "$factory/$image" | cut -d' ' -f1) == "$expected" ]] || fail "the factory disk does not match factory.json"
 zstd -q -d --sparse "$factory/$image" -o "$work/disk.img"
+for i in 0 1 2 3 4 5 6 7; do
+  [[ -e /dev/loop$i ]] || mknod -m 660 "/dev/loop$i" b 7 "$i"
+done
 loop=$(losetup --find --show --partscan "$work/disk.img")
 udevadm settle
 loop_name=${loop#/dev/}
