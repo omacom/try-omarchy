@@ -76,7 +76,7 @@ guest_run() {
     local gpid
     gpid=$(guest_pid)
     [[ -n $gpid ]] || return 1
-    nsenter -t "$gpid" -a -- /usr/bin/systemd-run "$@"
+    nsenter -t "$gpid" -a --root --wd -- /usr/bin/systemd-run "$@"
   fi
 }
 guest_journal() {
@@ -85,7 +85,7 @@ guest_journal() {
   else
     local gpid
     gpid=$(guest_pid)
-    [[ -n $gpid ]] && nsenter -t "$gpid" -a -- /usr/bin/journalctl "$@"
+    [[ -n $gpid ]] && nsenter -t "$gpid" -a --root --wd -- /usr/bin/journalctl "$@"
   fi
 }
 
@@ -103,7 +103,7 @@ cleanup() {
     guest_journal -b --no-pager >"$out/journal.txt" 2>&1
     local gpid
     gpid=$(guest_pid)
-    [[ -n $gpid ]] && nsenter -t "$gpid" -a -- /usr/bin/systemctl poweroff >/dev/null 2>&1
+    [[ -n $gpid ]] && nsenter -t "$gpid" -a --root --wd -- /usr/bin/systemctl poweroff >/dev/null 2>&1
     for _ in $(seq 1 30); do kill -0 "$nspawn_pid" 2>/dev/null || break; sleep 1; done
     kill "$nspawn_pid" 2>/dev/null
   fi
@@ -175,7 +175,14 @@ mount -o subvol=@,compress=zstd "${loop}p2" "$root"
 mount -o subvol=@home,compress=zstd "${loop}p2" "$root/home"
 mount -o subvol=@log,compress=zstd "${loop}p2" "$root/var/log"
 mount -o subvol=@pkg,compress=zstd "${loop}p2" "$root/var/cache/pacman/pkg"
-mount "${loop}p1" "$root/boot"
+mount "${loop}p1" "$root/boot" || {
+  echo "=== ESP mount diagnostics ===" >&2
+  uname -a >&2
+  grep -i fat /proc/filesystems >&2 || echo "(no fat in /proc/filesystems)" >&2
+  zcat /proc/config.gz 2>/dev/null | grep -E "^(CONFIG_DRM|CONFIG_DRM_VKMS|CONFIG_FAT_FS|CONFIG_VFAT_FS|CONFIG_FAT_DEFAULT|CONFIG_NLS)" >&2 || echo "(no /proc/config.gz)" >&2
+  dmesg 2>/dev/null | tail -n 20 >&2 || true
+  exit 1
+}
 jq -r '"factory: omarchy \(.omarchy), kernel \(.kernel), built \(.built)"' "$factory/factory.json" | tee -a "$out/versions.txt"
 
 # --- container adaptations (see the header) -------------------------------------------
@@ -271,7 +278,14 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 booted=$SECONDS
-timeout 900 in_guest /usr/bin/systemctl is-system-running --wait >/dev/null 2>&1 || true
+if ((host_systemd)); then
+  timeout 900 systemd-run --machine="$machine" --quiet --wait --pipe --collect \
+    /usr/bin/systemctl is-system-running --wait >/dev/null 2>&1 || true
+else
+  gpid=$(guest_pid)
+  [[ -n $gpid ]] && timeout 900 nsenter -t "$gpid" -a --root --wd -- /usr/bin/systemd-run \
+    --quiet --wait --pipe --collect /usr/bin/systemctl is-system-running --wait >/dev/null 2>&1 || true
+fi
 echo "ok   boot and first-boot setup finished in $((SECONDS - booted)) s ($(in_guest /usr/bin/systemctl is-system-running 2>/dev/null))" | record
 
 log "System checks"
