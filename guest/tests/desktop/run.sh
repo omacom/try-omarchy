@@ -90,16 +90,24 @@ trap cleanup EXIT
 
 # --- the display ---------------------------------------------------------------------
 log "vkms virtual display"
-modprobe vkms 2>/dev/null || {
-  apt-get install -yq "linux-modules-extra-$(uname -r)" >/dev/null 2>&1
-  modprobe vkms
+find_vkms_card() {
+  local entry
+  for entry in /sys/class/drm/card*; do
+    if [[ ${entry##*/} =~ ^card[0-9]+$ && $(readlink -f "$entry/device") == */vkms* ]]; then
+      printf "/dev/dri/%s\n" "${entry##*/}"
+      return 0
+    fi
+  done
+  return 1
 }
-udevadm settle
-card=""
-for entry in /sys/class/drm/card*; do
-  [[ ${entry##*/} =~ ^card[0-9]+$ && $(readlink -f "$entry/device") == */vkms* ]] && card=/dev/dri/${entry##*/}
-done
-[[ -n $card ]] || fail "vkms created no DRM card"
+if ! card=$(find_vkms_card); then
+  modprobe vkms 2>/dev/null || {
+    apt-get install -yq "linux-modules-extra-$(uname -r)" >/dev/null 2>&1
+    modprobe vkms
+  }
+  udevadm settle
+  card=$(find_vkms_card) || fail "vkms created no DRM card"
+fi
 chmod 666 "$card"
 echo "vkms: $card"
 
