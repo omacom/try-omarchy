@@ -175,14 +175,7 @@ mount -o subvol=@,compress=zstd "${loop}p2" "$root"
 mount -o subvol=@home,compress=zstd "${loop}p2" "$root/home"
 mount -o subvol=@log,compress=zstd "${loop}p2" "$root/var/log"
 mount -o subvol=@pkg,compress=zstd "${loop}p2" "$root/var/cache/pacman/pkg"
-mount "${loop}p1" "$root/boot" || {
-  echo "=== ESP mount diagnostics ===" >&2
-  uname -a >&2
-  grep -i fat /proc/filesystems >&2 || echo "(no fat in /proc/filesystems)" >&2
-  zcat /proc/config.gz 2>/dev/null | grep -E "^(CONFIG_DRM|CONFIG_DRM_VKMS|CONFIG_FAT_FS|CONFIG_VFAT_FS|CONFIG_FAT_DEFAULT|CONFIG_NLS)" >&2 || echo "(no /proc/config.gz)" >&2
-  dmesg 2>/dev/null | tail -n 20 >&2 || true
-  exit 1
-}
+mount "${loop}p1" "$root/boot"
 jq -r '"factory: omarchy \(.omarchy), kernel \(.kernel), built \(.built)"' "$factory/factory.json" | tee -a "$out/versions.txt"
 
 # --- container adaptations (see the header) -------------------------------------------

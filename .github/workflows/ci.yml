@@ -171,7 +171,7 @@ jobs:
   # builds a new factory here instead.
   guest-desktop:
     name: Guest desktop (Linux)
-    runs-on: ${{ github.repository_owner == 'omacom' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32;container.privileged=true' || 'namespace-profile-untrusted-arm64-apple-12x32;container.privileged=true') || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ github.repository_owner == 'omacom' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32;container.privileged=true;kernel.release-channel=bleeding-edge' || 'namespace-profile-untrusted-arm64-apple-12x32;container.privileged=true;kernel.release-channel=bleeding-edge') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
 
     steps:
