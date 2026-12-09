@@ -66,17 +66,53 @@ results=$out/results.txt
 t0=$SECONDS
 log() { printf '\n==> [%4ds] %s\n' "$((SECONDS - t0))" "$*"; }
 record() { tee -a "$results"; }
+host_systemd=0
+[[ -d /run/systemd/system ]] && host_systemd=1
+guest_pid() { [[ -n ${nspawn_pid:-} ]] && pgrep -P "$nspawn_pid" 2>/dev/null | head -n 1; }
+guest_run() {
+  if ((host_systemd)); then
+    systemd-run --machine="$machine" "$@"
+  else
+    local gpid
+    gpid=$(guest_pid)
+    [[ -n $gpid ]] || return 1
+    nsenter -t "$gpid" -a -- /usr/bin/systemd-run "$@"
+  fi
+}
+guest_journal() {
+  if ((host_systemd)); then
+    journalctl -M "$machine" "$@"
+  else
+    local gpid
+    gpid=$(guest_pid)
+    [[ -n $gpid ]] && nsenter -t "$gpid" -a -- /usr/bin/journalctl "$@"
+  fi
+}
 
 cleanup() {
   local status=$?
   set +e
-  if machinectl show "$machine" >/dev/null 2>&1; then
-    journalctl -M "$machine" -b --no-pager >"$out/journal.txt" 2>&1
-    machinectl poweroff "$machine" >/dev/null 2>&1
-    for _ in $(seq 1 60); do machinectl show "$machine" >/dev/null 2>&1 || break; sleep 1; done
-    machinectl terminate "$machine" >/dev/null 2>&1
+  if ((host_systemd)); then
+    if machinectl show "$machine" >/dev/null 2>&1; then
+      journalctl -M "$machine" -b --no-pager >"$out/journal.txt" 2>&1
+      machinectl poweroff "$machine" >/dev/null 2>&1
+      for _ in $(seq 1 60); do machinectl show "$machine" >/dev/null 2>&1 || break; sleep 1; done
+      machinectl terminate "$machine" >/dev/null 2>&1
+    fi
+  elif [[ -n ${nspawn_pid:-} ]] && kill -0 "$nspawn_pid" 2>/dev/null; then
+    guest_journal -b --no-pager >"$out/journal.txt" 2>&1
+    local gpid
+    gpid=$(guest_pid)
+    [[ -n $gpid ]] && nsenter -t "$gpid" -a -- /usr/bin/systemctl poweroff >/dev/null 2>&1
+    for _ in $(seq 1 30); do kill -0 "$nspawn_pid" 2>/dev/null || break; sleep 1; done
+    kill "$nspawn_pid" 2>/dev/null
   fi
   [[ -n ${nspawn_pid:-} ]] && wait "$nspawn_pid" 2>/dev/null
+  if ((!host_systemd)); then
+    iptables -t nat -D POSTROUTING -s 10.77.0.0/30 ! -o "ve-$machine" -j MASQUERADE 2>/dev/null
+    iptables -D FORWARD -i "ve-$machine" -j ACCEPT 2>/dev/null
+    iptables -D FORWARD -o "ve-$machine" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+  fi
   cp -r "$run/screens" "$out/" 2>/dev/null
   cp "$run"/*.txt "$run"/*.log "$out/" 2>/dev/null
   cp "$root/var/log/omarchy-provision-owner.log" "$out/" 2>/dev/null
@@ -105,7 +141,7 @@ if ! card=$(find_vkms_card); then
     apt-get install -yq "linux-modules-extra-$(uname -r)" >/dev/null 2>&1
     modprobe vkms
   }
-  udevadm settle
+  command -v udevadm >/dev/null && udevadm settle || true
   card=$(find_vkms_card) || fail "vkms created no DRM card"
 fi
 if [[ ! -c $card ]]; then
@@ -126,7 +162,7 @@ for i in 0 1 2 3 4 5 6 7; do
   [[ -e /dev/loop$i ]] || mknod -m 660 "/dev/loop$i" b 7 "$i"
 done
 loop=$(losetup --find --show --partscan "$work/disk.img")
-udevadm settle
+command -v udevadm >/dev/null && udevadm settle || true
 loop_name=${loop#/dev/}
 for part in 1 2; do
   if [[ ! -b ${loop}p${part} && -r /sys/block/$loop_name/${loop_name}p${part}/dev ]]; then
@@ -188,27 +224,54 @@ sysctl -qw net.ipv4.ip_forward=1
 sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
 iptables -I FORWARD 1 -i "ve-$machine" -j ACCEPT
 iptables -I FORWARD 1 -o "ve-$machine" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-udev_bind=()
-[[ -d /run/udev ]] && udev_bind=(--bind-ro=/run/udev)
+nspawn_extra=()
+[[ -d /run/udev ]] && nspawn_extra+=(--bind-ro=/run/udev)
+if ((host_systemd)); then
+  nspawn_extra+=(--property="DeviceAllow=$card rw" --property="DeviceAllow=/dev/fuse rwm")
+else
+  nspawn_extra+=(--register=no)
+  install -d "$root/etc/systemd/network"
+  cat >"$root/etc/systemd/network/70-ci-host0.network" <<'NETEOF'
+[Match]
+Name=host0
+
+[Network]
+Address=10.77.0.2/30
+Gateway=10.77.0.1
+DNS=1.1.1.1
+DNS=8.8.8.8
+NETEOF
+fi
 systemd-nspawn --boot --quiet --machine="$machine" --directory="$root" \
   --network-veth --resolv-conf=auto --timezone=off --link-journal=no \
   --bind-ro="$work/fstab:/etc/fstab" --bind-ro="$here:/ci" --bind="$run:/ci-run" \
-  --bind="$card" --property="DeviceAllow=$card rw" --bind=/dev/fuse --property="DeviceAllow=/dev/fuse rwm" \
-  ${udev_bind[@]+"${udev_bind[@]}"} --set-credential="tryomarchy.host:tryomarchy.timezone=$mac_timezone" ${offer[@]+"${offer[@]}"} \
+  --bind="$card" --bind=/dev/fuse \
+  "${nspawn_extra[@]}" --set-credential="tryomarchy.host:tryomarchy.timezone=$mac_timezone" ${offer[@]+"${offer[@]}"} \
   --console=pipe </dev/null >"$out/console.log" 2>&1 &
 nspawn_pid=$!
-# The host side of the container's network: systemd-networkd's
-# 80-container-ve.network serves DHCP and masquerades for ve-* links.
-( sleep 20; { networkctl status "ve-$machine" --no-pager; ip -br addr show "ve-$machine"; } >"$out/host-network.txt" 2>&1 ) &
-in_guest() { systemd-run --machine="$machine" --quiet --wait --pipe --collect "$@"; }
+if ((host_systemd)); then
+  # The host side of the container's network: systemd-networkd's
+  # 80-container-ve.network serves DHCP and masquerades for ve-* links.
+  ( sleep 20; { networkctl status "ve-$machine" --no-pager; ip -br addr show "ve-$machine"; } >"$out/host-network.txt" 2>&1 ) &
+else
+  for _ in $(seq 1 60); do
+    ip link show "ve-$machine" >/dev/null 2>&1 && break
+    kill -0 "$nspawn_pid" 2>/dev/null || { tail -40 "$out/console.log"; fail "the container stopped before creating ve-$machine"; }
+    sleep 0.5
+  done
+  ip addr add 10.77.0.1/30 dev "ve-$machine"
+  ip link set "ve-$machine" up
+  iptables -t nat -A POSTROUTING -s 10.77.0.0/30 ! -o "ve-$machine" -j MASQUERADE
+  ip -br addr show "ve-$machine" >"$out/host-network.txt" 2>&1 || true
+fi
+in_guest() { guest_run --quiet --wait --pipe --collect "$@"; }
 for _ in $(seq 1 120); do
   in_guest /usr/bin/true >/dev/null 2>&1 && break
   kill -0 "$nspawn_pid" 2>/dev/null || { tail -40 "$out/console.log"; fail "the container stopped during boot"; }
   sleep 1
 done
 booted=$SECONDS
-timeout 900 systemd-run --machine="$machine" --quiet --wait --pipe --collect \
-  /usr/bin/systemctl is-system-running --wait >/dev/null 2>&1 || true
+timeout 900 in_guest /usr/bin/systemctl is-system-running --wait >/dev/null 2>&1 || true
 echo "ok   boot and first-boot setup finished in $((SECONDS - booted)) s ($(in_guest /usr/bin/systemctl is-system-running 2>/dev/null))" | record
 
 log "System checks"
@@ -226,7 +289,7 @@ done
 session=$(awk -F= '$1 == "Exec" { sub(/^Exec=/, ""); print; exit }' "$entry")
 [[ -n $session ]] || fail "Omarchy ships no wayland session entry"
 echo "session: $session"
-systemd-run --machine="$machine" --quiet --unit=ci-desktop-session -p PAMName=login -p User="$user" \
+guest_run --quiet --unit=ci-desktop-session -p PAMName=login -p User="$user" \
   -p WorkingDirectory="~" -E LIBSEAT_BACKEND=noop -E AQ_DRM_DEVICES="$card" -E XDG_SESSION_TYPE=wayland \
   /usr/bin/bash -lc "XDG_SEAT=seat0 exec $session"
 
@@ -235,9 +298,9 @@ log "Session checks"
 # it opens in a real VM. make e2e keeps requiring it.
 check_env=(-E "XDG_RUNTIME_DIR=/run/user/$uid" -E MENU_REQUIRED=0)
 [[ -z ${CI_INSTALLS+set} ]] || check_env+=(-E "CI_INSTALLS=$CI_INSTALLS")
-systemd-run --machine="$machine" --quiet --wait --pipe --collect -p User="$user" "${check_env[@]}" \
+in_guest -p User="$user" "${check_env[@]}" \
   /ci/session-checks.sh ${apps[@]+"${apps[@]}"} 2>&1 | record
-journalctl -M "$machine" --no-pager -u ci-desktop-session >"$out/session.log" 2>&1 || true
+guest_journal --no-pager -u ci-desktop-session >"$out/session.log" 2>&1 || true
 
 # --- results ------------------------------------------------------------------------------
 log "Results"
