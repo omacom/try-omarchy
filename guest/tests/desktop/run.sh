@@ -108,6 +108,11 @@ if ! card=$(find_vkms_card); then
   udevadm settle
   card=$(find_vkms_card) || fail "vkms created no DRM card"
 fi
+if [[ ! -c $card ]]; then
+  IFS=: read -r major minor <"/sys/class/drm/${card##*/}/dev"
+  mkdir -p /dev/dri
+  mknod -m 666 "$card" c "$major" "$minor"
+fi
 chmod 666 "$card"
 echo "vkms: $card"
 
@@ -119,6 +124,13 @@ expected=$(jq -r .compressed.sha256 "$factory/factory.json")
 zstd -q -d --sparse "$factory/$image" -o "$work/disk.img"
 loop=$(losetup --find --show --partscan "$work/disk.img")
 udevadm settle
+loop_name=${loop#/dev/}
+for part in 1 2; do
+  if [[ ! -b ${loop}p${part} && -r /sys/block/$loop_name/${loop_name}p${part}/dev ]]; then
+    IFS=: read -r major minor <"/sys/block/$loop_name/${loop_name}p${part}/dev"
+    mknod -m 660 "${loop}p${part}" b "$major" "$minor"
+  fi
+done
 mkdir -p "$root"
 mount -o subvol=@,compress=zstd "${loop}p2" "$root"
 mount -o subvol=@home,compress=zstd "${loop}p2" "$root/home"
@@ -173,11 +185,13 @@ sysctl -qw net.ipv4.ip_forward=1
 sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
 iptables -I FORWARD 1 -i "ve-$machine" -j ACCEPT
 iptables -I FORWARD 1 -o "ve-$machine" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+udev_bind=()
+[[ -d /run/udev ]] && udev_bind=(--bind-ro=/run/udev)
 systemd-nspawn --boot --quiet --machine="$machine" --directory="$root" \
   --network-veth --resolv-conf=auto --timezone=off --link-journal=no \
   --bind-ro="$work/fstab:/etc/fstab" --bind-ro="$here:/ci" --bind="$run:/ci-run" \
   --bind="$card" --property="DeviceAllow=$card rw" --bind=/dev/fuse --property="DeviceAllow=/dev/fuse rwm" \
-  --bind-ro=/run/udev --set-credential="tryomarchy.host:tryomarchy.timezone=$mac_timezone" ${offer[@]+"${offer[@]}"} \
+  ${udev_bind[@]+"${udev_bind[@]}"} --set-credential="tryomarchy.host:tryomarchy.timezone=$mac_timezone" ${offer[@]+"${offer[@]}"} \
   --console=pipe </dev/null >"$out/console.log" 2>&1 &
 nspawn_pid=$!
 # The host side of the container's network: systemd-networkd's
