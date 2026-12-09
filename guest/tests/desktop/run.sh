@@ -229,7 +229,9 @@ nspawn_extra=()
 if ((host_systemd)); then
   nspawn_extra+=(--property="DeviceAllow=$card rw" --property="DeviceAllow=/dev/fuse rwm")
 else
-  nspawn_extra+=(--register=no)
+  nspawn_extra+=(--register=no --keep-unit)
+  mkdir -p /run/systemd/nspawn
+  mountpoint -q /run/systemd/nspawn || mount -t tmpfs tmpfs /run/systemd/nspawn
   install -d "$root/etc/systemd/network"
   cat >"$root/etc/systemd/network/70-ci-host0.network" <<'NETEOF'
 [Match]
