@@ -168,11 +168,10 @@ jobs:
   # cache when this change leaves its inputs alone; the change's own package
   # is offered the way the app offers its bundled one, so the guest's update
   # service installs it before first login. A change to the factory's inputs
-  # builds a new factory here instead. It stays on a GitHub-hosted runner: the
-  # virtual display needs vkms, which Namespace's kernel lacks.
+  # builds a new factory here instead.
   guest-desktop:
     name: Guest desktop (Linux)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ github.repository_owner == 'omacom' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32;container.privileged=true;kernel.release-channel=bleeding-edge' || 'namespace-profile-untrusted-arm64-apple-12x32;container.privileged=true;kernel.release-channel=bleeding-edge') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
 
     steps:
