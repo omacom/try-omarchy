@@ -232,16 +232,22 @@ else
   nspawn_extra+=(--register=no --keep-unit)
   mkdir -p /run/systemd/nspawn
   mountpoint -q /run/systemd/nspawn || mount -t tmpfs tmpfs /run/systemd/nspawn
-  install -d "$root/etc/systemd/network"
-  cat >"$root/etc/systemd/network/70-ci-host0.network" <<'NETEOF'
-[Match]
-Name=host0
+  install -d -m 0755 "$root/etc/NetworkManager/system-connections"
+  install -m 0600 /dev/stdin "$root/etc/NetworkManager/system-connections/ci-host0.nmconnection" <<'NETEOF'
+[connection]
+id=ci-host0
+type=ethernet
+interface-name=host0
+autoconnect=true
+autoconnect-priority=100
 
-[Network]
-Address=10.77.0.2/30
-Gateway=10.77.0.1
-DNS=1.1.1.1
-DNS=8.8.8.8
+[ipv4]
+method=manual
+address1=10.77.0.2/30,10.77.0.1
+dns=1.1.1.1;8.8.8.8;
+
+[ipv6]
+method=disabled
 NETEOF
 fi
 systemd-nspawn --boot --quiet --machine="$machine" --directory="$root" \
