@@ -250,9 +250,14 @@ def open_port() -> int:
             time.sleep(1)
 
 
-def take_lines(buffer: bytearray) -> list[bytes]:
-    *lines, remainder = buffer.split(b"\n")
-    buffer[:] = remainder
+def take_lines(buffer: bytearray, chunk: bytes) -> list[bytes]:
+    end = chunk.rfind(b"\n")
+    if end < 0:
+        buffer.extend(chunk)
+        return []
+    buffer.extend(chunk[:end])
+    lines = buffer.split(b"\n")
+    buffer[:] = chunk[end + 1:]
     return lines
 
 
@@ -315,8 +320,7 @@ def main() -> int:
                     # Exit non-zero so systemd restarts this agent and it can
                     # re-sync once the launcher brings the host bridge back.
                     raise RuntimeError("host clipboard bridge disconnected")
-                port_buffer.extend(chunk)
-                for line in take_lines(port_buffer):
+                for line in take_lines(port_buffer, chunk):
                     if len(line) > MAX_LINE_BYTES:
                         raise RuntimeError("host clipboard message exceeds the size limit")
                     decoded = decode_message(line)
@@ -330,8 +334,7 @@ def main() -> int:
                 except BlockingIOError:
                     chunk = b""
                 if chunk:
-                    watch_buffer.extend(chunk)
-                    for line in take_lines(watch_buffer):
+                    for line in take_lines(watch_buffer, chunk):
                         parsed = parse_watch_line(line) if len(line) <= MAX_LINE_BYTES else None
                         if parsed is not None:
                             sync.guest_changed(*parsed)

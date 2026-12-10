@@ -11,11 +11,9 @@ from pathlib import Path
 import re
 import select
 import shutil
-import socket
 import stat
 import subprocess
 import tempfile
-import threading
 import unittest
 from unittest import mock
 
@@ -1395,61 +1393,68 @@ class AudioBridge(unittest.TestCase):
 
 
 class ClipboardBridge(unittest.TestCase):
-    def run_bridge(self, bridge, port_bytes, watch_bytes=b"", replies=0):
-        guest_port, host_port = socket.socketpair()
-        watch_read, watch_write = os.pipe()
+    PORT_FD, WATCH_FD = 1000, 1001
+
+    def run_bridge(self, bridge, port_chunks, watch_chunks=()):
+        pending = {self.PORT_FD: list(port_chunks), self.WATCH_FD: list(watch_chunks)}
         copied, sent = [], bytearray()
         watcher = mock.Mock()
-        watcher.stdout = os.fdopen(watch_read, "rb", buffering=0)
+        watcher.stdout.fileno.return_value = self.WATCH_FD
         watcher.poll.return_value = None
 
-        def host():
-            host_port.settimeout(10)
-            try:
-                host_port.sendall(port_bytes)
-                while sent.count(b"\n") < 1 + replies and (chunk := host_port.recv(65536)):
-                    sent.extend(chunk)
-            except OSError:
-                pass
-            finally:
-                host_port.shutdown(socket.SHUT_WR)
+        def select(fds, *_):
+            if pending[self.WATCH_FD]:
+                return [self.WATCH_FD], [], []
+            return [self.PORT_FD], [], []
 
-        def wl_paste():
-            with os.fdopen(watch_write, "wb") as stream:
-                stream.write(watch_bytes)
+        def read(fd, _size):
+            return pending[fd].pop(0) if pending[fd] else b""
 
-        threads = [threading.Thread(target=host), threading.Thread(target=wl_paste)]
-        for thread in threads:
-            thread.start()
-        try:
-            with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}), \
-                 mock.patch.object(bridge.shutil, "which", return_value="/usr/bin/true"), \
-                 mock.patch.object(bridge, "open_port", return_value=guest_port.detach()), \
-                 mock.patch.object(bridge.subprocess, "Popen", return_value=watcher), \
-                 mock.patch.object(bridge, "wl_copy", lambda mime, payload: copied.append((mime, payload))), \
-                 mock.patch.object(bridge.sys, "argv", ["omarchy-native-clipboard-bridge"]):
-                with self.assertRaises(RuntimeError) as raised:
-                    bridge.main()
-        finally:
-            host_port.shutdown(socket.SHUT_RDWR)
-            for thread in threads:
-                thread.join(timeout=10)
-            host_port.close()
-            watcher.stdout.close()
+        def write(fd, data):
+            sent.extend(data)
+            return len(data)
+
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}), \
+             mock.patch.object(bridge.shutil, "which", return_value="/usr/bin/true"), \
+             mock.patch.object(bridge, "open_port", return_value=self.PORT_FD), \
+             mock.patch.object(bridge.subprocess, "Popen", return_value=watcher), \
+             mock.patch.object(bridge.select, "select", select), \
+             mock.patch.object(bridge.os, "read", read), \
+             mock.patch.object(bridge.os, "write", write), \
+             mock.patch.object(bridge.os, "set_blocking"), \
+             mock.patch.object(bridge.os, "close"), \
+             mock.patch.object(bridge, "wl_copy", lambda mime, payload: copied.append((mime, bytes(payload)))), \
+             mock.patch.object(bridge.sys, "argv", ["omarchy-native-clipboard-bridge"]):
+            with self.assertRaises(RuntimeError) as raised:
+                bridge.main()
+        self.assertEqual((pending[self.PORT_FD], pending[self.WATCH_FD]), ([], []))
         return str(raised.exception), copied, bytes(sent)
+
+    def split_across_the_limit(self, bridge, first, second):
+        tail = 10
+        crossing = first[-tail:] + second[:5000]
+        self.assertGreater(len(first) + 5000, bridge.MAX_LINE_BYTES)
+        self.assertLess(len(first), bridge.MAX_LINE_BYTES)
+        head = first[:-tail]
+        return [head[i:i + 65536] for i in range(0, len(head), 65536)] + [crossing, second[5000:]]
 
     def test_applies_a_largest_host_message_that_shares_a_read_with_the_next(self):
         bridge = load(FILES / "usr/bin/omarchy-native-clipboard-bridge", "clipboard_bridge")
         largest = b"a" * bridge.MAX_PAYLOAD_BYTES
         following = b"b" * 5000
-        port = bridge.encode_message(bridge.TEXT_FORMAT, largest) + bridge.encode_message(bridge.TEXT_FORMAT, following)
-        error, copied, _ = self.run_bridge(bridge, port)
+        chunks = self.split_across_the_limit(
+            bridge,
+            bridge.encode_message(bridge.TEXT_FORMAT, largest),
+            bridge.encode_message(bridge.TEXT_FORMAT, following),
+        )
+        error, copied, _ = self.run_bridge(bridge, chunks)
         self.assertEqual(error, "host clipboard bridge disconnected")
         self.assertEqual(copied, [(bridge.TEXT_FORMAT, largest), (bridge.TEXT_FORMAT, following)])
 
     def test_still_stops_on_a_host_line_over_the_limit(self):
         bridge = load(FILES / "usr/bin/omarchy-native-clipboard-bridge", "clipboard_bridge")
-        error, copied, _ = self.run_bridge(bridge, b"x" * (bridge.MAX_LINE_BYTES + 1))
+        line = b"x" * (bridge.MAX_LINE_BYTES + 1)
+        error, copied, _ = self.run_bridge(bridge, [line[i:i + 65536] for i in range(0, len(line), 65536)])
         self.assertEqual(error, "host clipboard message exceeds the size limit")
         self.assertEqual(copied, [])
 
@@ -1457,9 +1462,9 @@ class ClipboardBridge(unittest.TestCase):
         bridge = load(FILES / "usr/bin/omarchy-native-clipboard-bridge", "clipboard_bridge")
         largest = b"a" * bridge.MAX_PAYLOAD_BYTES
         following = b"b" * 5000
-        watch = b"".join(bridge.TEXT_FORMAT.encode() + b"\t" + base64.b64encode(payload) + b"\n"
+        first, second = (bridge.TEXT_FORMAT.encode() + b"\t" + base64.b64encode(payload) + b"\n"
                          for payload in (largest, following))
-        _, _, sent = self.run_bridge(bridge, b"", watch, replies=2)
+        _, _, sent = self.run_bridge(bridge, [], self.split_across_the_limit(bridge, first, second))
         messages = [json.loads(line) for line in sent.splitlines()]
         self.assertEqual([message["type"] for message in messages], ["sync", "clipboard", "clipboard"])
         self.assertEqual([base64.b64decode(message["data"]) for message in messages[1:]], [largest, following])
