@@ -236,7 +236,10 @@ final class NetworkEditor: NSObject {
                     let problem = NSAlert()
                     problem.messageText = "Networking could not be saved"
                     problem.informativeText = error
-                    problem.beginSheetModal(for: window)
+                    // Wait for the closing sheet to detach before presenting the error sheet.
+                    Task { @MainActor in
+                        problem.beginSheetModal(for: window)
+                    }
                 }
             }
             didClose()
