@@ -92,6 +92,10 @@ tr '\0' '\n' <"/proc/$hyprland_pid/environ" 2>/dev/null | grep -qx AQ_NO_ATOMIC=
   ok "Hyprland draws through Aquamarine's legacy DRM interface (AQ_NO_ATOMIC=1)" ||
   bad "Hyprland runs without AQ_NO_ATOMIC=1 from try-omarchy's environment.d"
 
+tr '\0' '\n' <"/proc/$hyprland_pid/environ" 2>/dev/null | grep -qx OMAREEL_CAPTURE_BUFFERS=shm &&
+  ok "The desktop session uses shared-memory capture for Omareel" ||
+  bad "Hyprland did not inherit OMAREEL_CAPTURE_BUFFERS=shm"
+
 wait_for 60 systemctl --user is-active graphical-session.target &&
   ok "graphical-session.target is active (uwsm)" || bad "graphical-session.target never became active"
 

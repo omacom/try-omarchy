@@ -31,6 +31,7 @@ Omarchy runs as it does on any computer. Try Omarchy connects it to your Mac in 
 
 - **No suspend.** Omarchy hides Suspend and Hibernate. When the Mac sleeps, the VM pauses with it.
 - **Video decoding uses the CPU,** so high-resolution playback can stutter.
+- **Omareel uses shared-memory capture** to avoid black screen recordings in the VM.
 - **No Vulkan.** Apps that need it, such as Zed and Steam games, install but don't run.
 - **Some apps draw without the GPU.** Ghostty and Kitty use software rendering. They work, just with less acceleration.
 - **Nested virtualization is off.**
