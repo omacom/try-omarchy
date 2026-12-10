@@ -5,7 +5,7 @@ try-omarchy-package-install.service omarchy-native-battery-bridge.service omarch
 try-omarchy-locale.service try-omarchy-timezone.service try-omarchy-clock-recovery.timer'
 _user_units='omarchy-native-audio-bridge.service omarchy-native-camera-bridge.service
 omarchy-native-clipboard-bridge.service omarchy-native-mac-share-link.service try-omarchy-session.service
-try-omarchy-stay-awake.service'
+try-omarchy-stay-awake.service try-omarchy-mic-echo-cancel.service'
 
 # logind rereads its drop-ins (the power-key policy) on SIGHUP.
 _reload_logind() {
@@ -92,6 +92,9 @@ post_upgrade() {
     fi
   fi
   rm -f /run/try-omarchy/fido-unit-present
+  if [ "$(vercmp "$2" 0.1.0-54)" -lt 0 ]; then
+    systemctl --global preset try-omarchy-mic-echo-cancel.service >/dev/null 2>&1 || true
+  fi
   # The app upgrades the package at boot, after the old host-config ran, and
   # before the desktop starts: run the new one so this boot already has the
   # camera cutouts, the display layout and the panel's output it writes.
