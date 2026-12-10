@@ -11,7 +11,7 @@ import select
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 
 PORT = Path("/dev/virtio-ports/dev.tryomarchy.audio")
@@ -87,26 +87,32 @@ def loaded_module_ids() -> set[str]:
     return {record.split("\t", 1)[0] for record in records if record}
 
 
-def stale_module_ids() -> list[str]:
-    """Remap modules left behind by an earlier bridge process."""
-    stale: list[str] = []
+class EndpointSpec(NamedTuple):
+    direction: str
+    uid: str | None
+    description: str
+    master: str
+
+
+def loaded_remap_modules() -> dict[str, tuple[str, str]]:
+    """Map loaded bridge remap module ids to (module, endpoint_name)."""
+    loaded: dict[str, tuple[str, str]] = {}
     for record in run_pactl("list", "short", "modules").splitlines():
         fields = record.split("\t")
         if len(fields) < 3 or fields[1] not in REMAP_MODULES:
             continue
-        arguments = fields[2].split()
-        if any(
-            argument.startswith((f"sink_name={PREFIX}", f"source_name={PREFIX}"))
-            for argument in arguments
-        ):
-            stale.append(fields[0])
-    return stale
+        for argument in fields[2].split():
+            if argument.startswith((f"sink_name={PREFIX}", f"source_name={PREFIX}")):
+                loaded[fields[0]] = (fields[1], argument.split("=", 1)[1])
+                break
+    return loaded
 
 
 class PipeWireMirror:
     def __init__(self, send: Any) -> None:
         self.send = send
         self.module_ids: list[str] = []
+        self.endpoints: dict[str, tuple[str, EndpointSpec]] = {}
         self.inventory: tuple[Any, ...] | None = None
         self.output_uids: dict[str, str | None] = {}
         self.input_uids: dict[str, str | None] = {}
@@ -123,10 +129,13 @@ class PipeWireMirror:
 
     def forget_graph(self) -> None:
         # PipeWire restarted. The old modules died with it (or, if only pactl
-        # died, the rebuild's stale-module sweep removes them); their ids may
+        # died, the reconcile's stale-module sweep removes them); their ids may
         # now belong to someone else's modules. The checks and their backoff
         # describe the old graph too, so a fresh change must not wait for them.
         self.module_ids.clear()
+        self.endpoints.clear()
+        self.output_uids.clear()
+        self.input_uids.clear()
         self.inventory = None
         self.pending.clear()
         self.retry_delay = None
@@ -139,6 +148,10 @@ class PipeWireMirror:
             except RuntimeError as error:
                 log(str(error))
         self.module_ids.clear()
+        self.endpoints.clear()
+        self.output_uids.clear()
+        self.input_uids.clear()
+        self.inventory = None
 
     def apply(self, message: dict[str, Any]) -> None:
         outputs = self._validated_devices(message.get("outputs"))
@@ -153,7 +166,7 @@ class PipeWireMirror:
         # PipeWire may have restarted while the host was answering, so check
         # the cached graph is still loaded before trusting it.
         if inventory != self.inventory or not set(self.module_ids).issubset(loaded_module_ids()):
-            self._rebuild(outputs, inputs)
+            self._reconcile(outputs, inputs)
             self.inventory = inventory
         self._set_selected("output", selected_output)
         self._set_selected("input", selected_input)
@@ -249,14 +262,40 @@ class PipeWireMirror:
         self.module_ids.append(module_id)
         return module_id
 
-    def _rebuild(
+    def _forget_endpoint(self, name: str) -> str:
+        module_id, spec = self.endpoints.pop(name)
+        if module_id in self.module_ids:
+            self.module_ids.remove(module_id)
+        mapping = self.output_uids if spec.direction == "output" else self.input_uids
+        mapping.pop(name, None)
+        return module_id
+
+    def _load_endpoint(self, name: str, spec: EndpointSpec) -> None:
+        if spec.direction == "output":
+            module, kind, icon = "module-remap-sink", "sink", "audio-card"
+        else:
+            module, kind, icon = "module-remap-source", "source", "audio-input-microphone"
+        properties = pulse_proplist(
+            ("node.virtual", True),
+            ("node.description", spec.description),
+            ("device.description", spec.description),
+            ("device.icon_name", icon),
+        )
+        module_id = self._load(
+            module,
+            f"master={spec.master}",
+            f"{kind}_name={name}",
+            pulse_module_proplist(f"{kind}_properties", properties),
+        )
+        self.endpoints[name] = (module_id, spec)
+        mapping = self.output_uids if spec.direction == "output" else self.input_uids
+        mapping[name] = spec.uid
+
+    def _reconcile(
         self,
         outputs: list[dict[str, str]],
         inputs: list[dict[str, str]],
     ) -> None:
-        self.close()
-        for module_id in stale_module_ids():
-            run_pactl("unload-module", module_id, check=False)
         sinks = [name for name in short_names("sinks") if not name.startswith(PREFIX)]
         sources = [
             name
@@ -268,44 +307,36 @@ class PipeWireMirror:
         transport_sink = next((name for name in sinks if name.startswith("alsa_output.")), sinks[0])
         transport_source = next((name for name in sources if name.startswith("alsa_input.")), sources[0])
 
-        output_records = [{"deviceUID": None, "name": "Mac System Default"}, *outputs]
-        input_records = [{"deviceUID": None, "name": "Mac System Default"}, *inputs]
-        self.output_uids = {}
-        self.input_uids = {}
+        desired: dict[str, EndpointSpec] = {}
+        for direction, master, devices in (
+            ("output", transport_sink, outputs),
+            ("input", transport_source, inputs),
+        ):
+            records = [{"deviceUID": None, "name": "Mac System Default"}, *devices]
+            for record in records:
+                uid = record["deviceUID"]
+                name = endpoint_name(direction, uid)
+                desired[name] = EndpointSpec(direction, uid, record["name"], master)
 
-        for record in output_records:
-            uid = record["deviceUID"]
-            name = endpoint_name("output", uid)
-            properties = pulse_proplist(
-                ("node.virtual", True),
-                ("node.description", record["name"]),
-                ("device.description", record["name"]),
-                ("device.icon_name", "audio-card"),
-            )
-            self._load(
-                "module-remap-sink",
-                f"master={transport_sink}",
-                f"sink_name={name}",
-                pulse_module_proplist("sink_properties", properties),
-            )
-            self.output_uids[name] = uid
+        live = loaded_remap_modules()
+        unloaded: set[str] = set()
+        for name, (module_id, spec) in list(self.endpoints.items()):
+            expected_module = "module-remap-sink" if spec.direction == "output" else "module-remap-source"
+            if live.get(module_id) != (expected_module, name):
+                self._forget_endpoint(name)
+            elif desired.get(name) != spec:
+                self._forget_endpoint(name)
+                run_pactl("unload-module", module_id, check=False)
+                unloaded.add(module_id)
 
-        for record in input_records:
-            uid = record["deviceUID"]
-            name = endpoint_name("input", uid)
-            properties = pulse_proplist(
-                ("node.virtual", True),
-                ("node.description", record["name"]),
-                ("device.description", record["name"]),
-                ("device.icon_name", "audio-input-microphone"),
-            )
-            self._load(
-                "module-remap-source",
-                f"master={transport_source}",
-                f"source_name={name}",
-                pulse_module_proplist("source_properties", properties),
-            )
-            self.input_uids[name] = uid
+        tracked_ids = {module_id for module_id, _ in self.endpoints.values()}
+        for module_id in live:
+            if module_id not in tracked_ids and module_id not in unloaded:
+                run_pactl("unload-module", module_id, check=False)
+
+        for name, spec in desired.items():
+            if name not in self.endpoints:
+                self._load_endpoint(name, spec)
 
     def _set_selected(self, direction: str, uid: str | None) -> None:
         mapping = self.output_uids if direction == "output" else self.input_uids
