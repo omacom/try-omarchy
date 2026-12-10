@@ -250,6 +250,12 @@ def open_port() -> int:
             time.sleep(1)
 
 
+def take_lines(buffer: bytearray) -> list[bytes]:
+    *lines, remainder = buffer.split(b"\n")
+    buffer[:] = remainder
+    return lines
+
+
 def parse_watch_line(line: bytes) -> tuple[str, bytes] | None:
     mime, separator, encoded = line.partition(b"\t")
     if not separator:
@@ -310,14 +316,14 @@ def main() -> int:
                     # re-sync once the launcher brings the host bridge back.
                     raise RuntimeError("host clipboard bridge disconnected")
                 port_buffer.extend(chunk)
-                if len(port_buffer) > MAX_LINE_BYTES:
-                    raise RuntimeError("host clipboard message exceeds the size limit")
-                while b"\n" in port_buffer:
-                    line, _, remainder = port_buffer.partition(b"\n")
-                    port_buffer = bytearray(remainder)
+                for line in take_lines(port_buffer):
+                    if len(line) > MAX_LINE_BYTES:
+                        raise RuntimeError("host clipboard message exceeds the size limit")
                     decoded = decode_message(line)
                     if decoded is not None:
                         sync.host_changed(*decoded)
+                if len(port_buffer) > MAX_LINE_BYTES:
+                    raise RuntimeError("host clipboard message exceeds the size limit")
             if watch_fd in ready:
                 try:
                     chunk = os.read(watch_fd, 65536)
@@ -325,15 +331,13 @@ def main() -> int:
                     chunk = b""
                 if chunk:
                     watch_buffer.extend(chunk)
-                    if len(watch_buffer) > MAX_LINE_BYTES:
-                        log("guest selection exceeds the size limit; skipping")
-                        watch_buffer = bytearray()
-                    while b"\n" in watch_buffer:
-                        line, _, remainder = watch_buffer.partition(b"\n")
-                        watch_buffer = bytearray(remainder)
-                        parsed = parse_watch_line(line)
+                    for line in take_lines(watch_buffer):
+                        parsed = parse_watch_line(line) if len(line) <= MAX_LINE_BYTES else None
                         if parsed is not None:
                             sync.guest_changed(*parsed)
+                    if len(watch_buffer) > MAX_LINE_BYTES:
+                        log("guest selection exceeds the size limit; skipping")
+                        watch_buffer.clear()
     finally:
         if watcher.poll() is None:
             watcher.terminate()
