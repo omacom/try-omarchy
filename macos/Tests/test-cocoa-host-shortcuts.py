@@ -273,7 +273,7 @@ int main(void) {{
         self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(), expected.group(1))
         self.assertIn('verify_file_sha "Try Omarchy Cocoa host-shortcuts patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.M)
-        self.assertEqual(applied[-2:], ["host_shortcuts_patch", "release_key_patch"])
+        self.assertEqual(applied[-3:], ["host_shortcuts_patch", "release_key_patch", "side_buttons_patch"])
         self.assertLess(applied.index("host_keys_patch"), applied.index("host_shortcuts_patch"))
 
 
