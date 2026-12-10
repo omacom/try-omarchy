@@ -279,6 +279,28 @@ host_options="omarchy.qemu_virgl=1 omarchy.virgl_dual_source=1"
 
 source "$script_dir/qemu-port-forwarding.sh"
 source "$script_dir/qemu-networking.sh"
+
+join_network_token() {
+  local token dns
+  local -a servers
+  case ${QEMU_NETWORK_ADDRESSING:-} in
+    dhcp) token=tryomarchy.net=dhcp ;;
+    manual)
+      token="tryomarchy.net=${QEMU_NETWORK_ADDRESS}/${QEMU_NETWORK_PREFIX},${QEMU_NETWORK_GATEWAY}"
+      if [[ -n ${QEMU_NETWORK_DNS:-} ]]; then
+        IFS=',' read -r -a servers <<<"$QEMU_NETWORK_DNS"
+        for dns in "${servers[@]}"; do
+          token+=",$dns"
+        done
+      fi
+      ;;
+    *) fail "join addressing must be DHCP or manual" ;;
+  esac
+  [[ $token != *[[:space:]]* && $token =~ ^tryomarchy\.net=(dhcp|[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2},[0-9]{1,3}(\.[0-9]{1,3}){3}(,[0-9]{1,3}(\.[0-9]{1,3}){3})*)$ ]] ||
+    fail "join network token is not a printable credential"
+  printf '%s\n' "$token"
+}
+
 qemu_network_validate
 network_forwards=${OMARCHY_QEMU_GPU_PORT_FORWARDS:-}
 [[ $QEMU_NETWORK_MODE == nat ]] || network_forwards=
@@ -287,10 +309,19 @@ qemu_netdev=$QEMU_PORT_FORWARDING_NETDEV
 port_forwarding_summary=$QEMU_PORT_FORWARDING_SUMMARY
 if ((QEMU_PORT_FORWARDING_ENABLES_SSH)); then
   host_options+=" tryomarchy.ssh_access=1"
-elif [[ $QEMU_NETWORK_MODE == bridged && ${QEMU_NETWORK_SSH:-0} == 1 ]]; then
+elif [[ ( $QEMU_NETWORK_MODE == bridged || $QEMU_NETWORK_MODE == join ) && ${QEMU_NETWORK_SSH:-0} == 1 ]]; then
   host_options+=" tryomarchy.ssh_access=1 tryomarchy.ssh_from=any"
 fi
-[[ $QEMU_NETWORK_MODE == nat ]] || port_forwarding_summary='inactive in bridged mode'
+join_token=
+if [[ $QEMU_NETWORK_MODE == join ]]; then
+  join_token=$(join_network_token)
+  host_options+=" $join_token"
+fi
+if [[ $QEMU_NETWORK_MODE == bridged ]]; then
+  port_forwarding_summary='inactive in bridged mode'
+elif [[ $QEMU_NETWORK_MODE == join ]]; then
+  port_forwarding_summary='inactive on this network'
+fi
 
 keyboard=$("$native_bridge" --host-keyboard-geometry) || fail "cannot detect the Mac keyboard geometry"
 case $keyboard in ansi | iso | jis) host_options+=" tryomarchy.keyboard=$keyboard" ;; *) fail "invalid keyboard geometry" ;; esac
@@ -795,13 +826,29 @@ console_log="$vm_dir/console.log"
 ((dry_run)) || [[ ! -f $console_log ]] || mv -f "$console_log" "$console_log.1"
 
 network_mac=$(qemu_network_mac) || fail "cannot prepare the VM network identity"
-if [[ $QEMU_NETWORK_MODE == bridged ]]; then
+network_offline=0
+if [[ $QEMU_NETWORK_MODE == bridged || $QEMU_NETWORK_MODE == join ]]; then
   if ((dry_run)); then
     qemu_netdev='stream,id=omarchy-net,server=off,addr.type=unix,addr.path=/private/tmp/bridge-dry-run/network.sock'
   else
     qemu_network_start "$resources_dir" "$work_dir"
-    qemu_netdev=$QEMU_NETWORK_NETDEV
+    if [[ ${QEMU_NETWORK_OFFLINE:-0} == 1 ]]; then
+      network_offline=1
+    else
+      qemu_netdev=$QEMU_NETWORK_NETDEV
+    fi
   fi
+fi
+network_args=()
+if [[ $network_offline == 1 ]]; then
+  if [[ -n $join_token ]]; then
+    host_options=${host_options/" $join_token"/}
+  fi
+else
+  network_args=(
+    -netdev "$qemu_netdev"
+    -device "virtio-net-pci,id=omarchy-nic,netdev=omarchy-net,mac=$network_mac,romfile="
+  )
 fi
 
 host_audio_frequency() { # direction sdl-device-name
@@ -827,8 +874,7 @@ qemu_args=(
   -drive "if=pflash,format=raw,readonly=on,file=${firmware_code//,/,,}"
   -drive "if=pflash,format=raw,file=${working_vars//,/,,}"
   -smbios "type=11,value=$(credential tryomarchy.host "$host_options")"
-  -netdev "$qemu_netdev"
-  -device "virtio-net-pci,id=omarchy-nic,netdev=omarchy-net,mac=$network_mac,romfile="
+  ${network_args[@]+"${network_args[@]}"}
   -audiodev "sdl,id=omarchy-audio,timer-period=1000,out.buffer-count=8,out.frequency=$audio_output_frequency,in.frequency=$audio_input_frequency"
   -device 'intel-hda,id=omarchy-hda,romfile='
   -device 'hda-micro,bus=omarchy-hda.0,audiodev=omarchy-audio'
@@ -998,7 +1044,7 @@ is_running() {
 
 # Bash 3.2 has no `wait -n`; poll QEMU, the bridges and the network session.
 while is_running "$qemu_pid"; do
-  if [[ $QEMU_NETWORK_MODE == bridged ]]; then
+  if [[ $network_offline != 1 && ( $QEMU_NETWORK_MODE == bridged || $QEMU_NETWORK_MODE == join ) ]]; then
     if [[ -f $QEMU_NETWORK_DIRECTORY/failed ]]; then
       cat "$QEMU_NETWORK_DIRECTORY/log" >&2
       fail "the network helper stopped while Omarchy was running"

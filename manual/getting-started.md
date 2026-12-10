@@ -39,4 +39,4 @@ All of these are optional. Omarchy starts without any of them.
 | Accessibility | Lets Command shortcuts that macOS would take, such as Command-Space, reach Omarchy |
 | Microphone | Lets Omarchy apps record. The Mac's microphone turns on only while one is recording |
 | Camera | Shows the Mac's camera to Omarchy. It turns on only while an app is using it |
-| Networking helper | Needed only for bridged networking. You approve it once in System Settings |
+| Networking helper | Needed only for bridged or joined networking. You approve it once in System Settings |

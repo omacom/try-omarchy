@@ -39,13 +39,7 @@ relocation of an existing registration.
 
 ## Ethernet adapter reconnection
 
-The bridge server watches the selected interface once per second, including its
-link state and kernel interface index. Removing a dock invalidates the old
-vmnet attachment even if the returning interface keeps the same name. The
-server recreates that attachment after two stable observations, preserving the
-existing QEMU stream connection and discarding guest packets while disconnected.
-Failed starts are retried at five-second intervals. It never selects a different
-interface or changes the host's bridge membership directly.
+The bridge server watches the selected interface once per second, including its link state and kernel interface index. Removing a dock invalidates the old vmnet attachment even if the returning interface keeps the same name. The server recreates that attachment after two stable observations, preserving the existing QEMU stream connection and discarding guest packets while disconnected. Failed starts are retried at five-second intervals. Bridged mode never selects a different interface or changes the host's bridge membership directly.
 
 A root-owned atomic `link-state` record carries a monotonically increasing
 generation. An unprivileged watcher applies carrier changes through the VM's
@@ -61,3 +55,7 @@ session rather than creating overlapping interfaces with unknown ownership.
 `recovery.test.c` exercises the production stream and lifecycle code against a
 fake vmnet provider, including stale callbacks, failed starts/writes, and repeated
 recreation. These tests do not substitute for physical dock/cable testing.
+
+## Joining an existing host bridge
+
+When started with the `join` attach mode, the supervisor verifies that the requested interface is an active host bridge with an IPv4 address and never enables Wi-Fi compatibility. It launches `socket_vmnet` in `host` mode on `192.0.2.1/24`, waits for the single newly created `vmenet` interface to appear on the temporary host-mode bridge, moves only that `vmenet` onto the chosen bridge, clears its private flag, enables learning and discovery, and exposes `network.sock` once ready. On exit, it removes that `vmenet` from the chosen bridge if it is still attached. Because `host` mode uses `192.0.2.1/24`, joining a host bridge that already owns `192.0.2.0/24` is not supported.

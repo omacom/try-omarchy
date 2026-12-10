@@ -1,0 +1,161 @@
+#!/bin/bash
+# Apply this boot's tryomarchy.net token to the virtio NIC. dhcp, or no token,
+# drops a profile this unit wrote earlier: NetworkManager's own policy then
+# addresses a NAT or bridged boot, and a previous manual address does not stick.
+set -euo pipefail
+
+cmdline=${TRY_OMARCHY_HOST_CMDLINE:-/run/try-omarchy/cmdline}
+connection=${TRY_OMARCHY_NM_CONNECTION:-/etc/NetworkManager/system-connections/try-omarchy.nmconnection}
+sysfs=${TRY_OMARCHY_NET_SYSFS:-/sys/class/net}
+nmcli=${TRY_OMARCHY_NMCLI:-nmcli}
+systemctl=${TRY_OMARCHY_SYSTEMCTL:-systemctl}
+udevadm=${TRY_OMARCHY_UDEVADM:-udevadm}
+
+die() {
+  echo "try-omarchy-net: $*" >&2
+  exit 1
+}
+
+valid_ipv4() {
+  local ip=$1 octet a b c d
+  [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+  for octet in "$a" "$b" "$c" "$d"; do
+    [[ $octet == 0 || $octet =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+    ((10#$octet <= 255)) || return 1
+  done
+}
+
+ip_to_int() {
+  local a b c d
+  IFS=. read -r a b c d <<<"$1"
+  printf '%s\n' $(( (a << 24) + (b << 16) + (c << 8) + d ))
+}
+
+virtio_nic() {
+  local path name target found="" sorted
+  [[ -d "$sysfs" ]] || return 0
+  for path in "$sysfs"/*; do
+    [[ -d "$path" ]] || continue
+    name=${path##*/}
+    [[ $name == lo ]] && continue
+    [[ -L "$path/device/driver" ]] || continue
+    target=$(readlink "$path/device/driver") || continue
+    [[ ${target##*/} == virtio_net ]] || continue
+    found+=$name$'\n'
+  done
+  [[ -n $found ]] || return 0
+  sorted=$(printf '%s' "$found" | LC_ALL=C sort)
+  printf '%s\n' "${sorted%%$'\n'*}"
+}
+
+value=
+seen=0
+if [[ -f "$cmdline" ]]; then
+  read -r -a options <"$cmdline" || true
+  for option in ${options[@]+"${options[@]}"}; do
+    case $option in
+      tryomarchy.net=*) value=${option#tryomarchy.net=}; seen=1 ;;
+    esac
+  done
+fi
+
+if [[ $seen == 0 || $value == dhcp ]]; then
+  had_connection=0
+  [[ -e $connection ]] && had_connection=1
+  rm -f "$connection"
+  if ((had_connection)) && "$systemctl" is-active NetworkManager >/dev/null 2>&1; then
+    "$nmcli" connection reload
+  fi
+  exit 0
+fi
+
+[[ $value =~ ^[0-9.]+/[0-9]+,[0-9.]+(,[0-9.]+)*$ ]] || die "malformed tryomarchy.net"
+ip=${value%%/*}
+rest=${value#*/}
+prefix=${rest%%,*}
+rest=${rest#*,}
+gateway=${rest%%,*}
+if [[ $rest == *,* ]]; then
+  dns_csv=${rest#*,}
+else
+  dns_csv=
+fi
+valid_ipv4 "$ip" || die "malformed tryomarchy.net"
+valid_ipv4 "$gateway" || die "malformed tryomarchy.net"
+[[ $prefix =~ ^([1-9]|[12][0-9]|30)$ ]] || die "prefix outside 1-30"
+
+dns_list=()
+dns_value=
+if [[ -n $dns_csv ]]; then
+  IFS=, read -r -a dns_list <<<"$dns_csv"
+  for dns in "${dns_list[@]}"; do
+    valid_ipv4 "$dns" || die "malformed tryomarchy.net"
+    if [[ -n $dns_value ]]; then
+      dns_value+=';'
+    fi
+    dns_value+=$dns
+  done
+fi
+
+ip_int=$(ip_to_int "$ip")
+gateway_int=$(ip_to_int "$gateway")
+mask=$(( (0xffffffff << (32 - prefix)) & 0xffffffff ))
+network=$(( ip_int & mask ))
+broadcast=$(( network | (0xffffffff ^ mask) ))
+if (( ip_int == network || ip_int == broadcast )); then
+  die "address is the network or broadcast address"
+fi
+if (( gateway_int == network || gateway_int == broadcast )); then
+  die "gateway is the network or broadcast address"
+fi
+if (( ip_int == gateway_int )); then
+  die "address equals the gateway"
+fi
+if (( (gateway_int & mask) != network )); then
+  die "gateway is outside the subnet"
+fi
+
+if [[ -n ${TRY_OMARCHY_UDEVADM:-} || $sysfs == /sys/class/net ]] && command -v "$udevadm" >/dev/null 2>&1; then
+  "$udevadm" settle --timeout=10 >/dev/null 2>&1 || true
+fi
+
+deadline=$((SECONDS + 10))
+iface=
+while true; do
+  iface=$(virtio_nic)
+  [[ -n $iface ]] && break
+  if ((SECONDS >= deadline)); then
+    die "no virtio NIC"
+  fi
+  sleep 0.2
+done
+
+umask 077
+install -d -m 0755 "${connection%/*}"
+tmp=${connection}.tmp
+{
+  printf '%s\n' \
+    '[connection]' \
+    'id=try-omarchy' \
+    'type=ethernet' \
+    "interface-name=${iface}" \
+    'autoconnect=true' \
+    'autoconnect-priority=100' \
+    '' \
+    '[ipv4]' \
+    'method=manual' \
+    "address1=${ip}/${prefix},${gateway}"
+  if [[ -n $dns_value ]]; then
+    printf 'dns=%s\n' "$dns_value"
+  fi
+  printf '%s\n' '' '[ipv6]' 'method=disabled'
+} >"$tmp"
+chmod 0600 "$tmp"
+mv -f "$tmp" "$connection"
+chmod 0600 "$connection"
+
+if "$systemctl" is-active NetworkManager >/dev/null 2>&1; then
+  "$nmcli" connection reload
+  "$nmcli" connection up try-omarchy
+fi
