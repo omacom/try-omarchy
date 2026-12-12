@@ -424,6 +424,10 @@ final class NetworkEditor: NSObject, NSTextFieldDelegate {
     private func install(_ title: String, field: NSTextField, value: String, row: NSStackView) {
         field.stringValue = value
         field.placeholderString = title
+        field.controlSize = .regular
+        field.usesSingleLineMode = true
+        field.cell?.wraps = false
+        field.cell?.isScrollable = true
         field.delegate = self
         field.setAccessibilityLabel(title)
         let label = NSTextField(labelWithString: title)

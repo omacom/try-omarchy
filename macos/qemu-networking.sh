@@ -189,10 +189,14 @@ qemu_network_start() {
     fail 'Bridged networking could not start. Check networking helper approval or use Set Up / Repair Networking in the launch menu.'
   fi
   case "$QEMU_NETWORK_DIRECTORY" in /private/tmp/omarchy-network.??????) ;; *) fail 'Invalid network helper response.' ;; esac
-  local attempt
+  local attempt detail=''
   for ((attempt=0; attempt<200; attempt++)); do
     if [[ -f $QEMU_NETWORK_DIRECTORY/failed ]]; then
       cat "$QEMU_NETWORK_DIRECTORY/log" >&2
+      detail=$(awk 'NF { a = b; b = $0 } END { if (a != "" && b != "") print a " | " b; else if (b != "") print b }' "$QEMU_NETWORK_DIRECTORY/log" 2>/dev/null || true)
+      if [[ -n $detail ]]; then
+        fail "The network helper could not start: $detail"
+      fi
       fail 'The network helper could not start.'
     fi
     if [[ -f $QEMU_NETWORK_DIRECTORY/ready && -S $QEMU_NETWORK_DIRECTORY/network.sock ]]; then

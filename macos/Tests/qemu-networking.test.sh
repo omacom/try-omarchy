@@ -105,6 +105,23 @@ NETWORK_STAGE="$network_stage" /bin/bash -eu -o pipefail -c '
   [[ $action == start && $interface == bridge0 && $owner == $PPID && $stop == $QEMU_NETWORK_STOP ]]
   [[ $compatibility == 0 && $flag == 1 && $attach == join ]]
 ' networking-start-test "$root" "$test_root"
+rm -f "$network_stage/ready"
+printf 'ERROR vmnet_start_interface: [1002] VMNET_INVALID_ARGUMENT\nThe network helper exited unexpectedly.\n' >"$network_stage/log"
+printf 'failed\n' >"$network_stage/failed"
+if failure=$(NETWORK_STAGE="$network_stage" /bin/bash -eu -o pipefail -c '
+  source "$1/qemu-networking.sh"
+  fail() { echo "$*" >&2; exit 1; }
+  export EXPECTED_LAUNCHER_PID=$$
+  OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0
+  OMARCHY_NETWORK_WIFI_COMPATIBILITY=0 OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=dhcp
+  OMARCHY_NETWORK_BRIDGE_READY_FOR_TEST=bridge0
+  qemu_network_validate
+  qemu_network_start "$2/resources" "$2/session"
+' networking-failed-test "$root" "$test_root" 2>&1); then
+  fail 'failed network stage succeeded'
+fi
+[[ $failure == *'The network helper could not start: ERROR vmnet_start_interface: [1002] VMNET_INVALID_ARGUMENT | The network helper exited unexpectedly.'* ]] ||
+  fail "helper failure log was not surfaced: $failure"
 
 offline_join() {
   (

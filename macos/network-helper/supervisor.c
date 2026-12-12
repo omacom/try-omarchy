@@ -4,6 +4,7 @@
 #include <libproc.h>
 #include <limits.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -145,6 +146,46 @@ static bool interface_ready(const char *name) {
     }
     freeifaddrs(addrs);
     return up && has_ipv4;
+}
+static bool subnet_in_use(const struct ifaddrs *addrs, uint32_t network) {
+    for (const struct ifaddrs *ifa = addrs; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        struct sockaddr_in address;
+        memcpy(&address, ifa->ifa_addr, sizeof(address));
+        uint32_t host = ntohl(address.sin_addr.s_addr);
+        uint32_t mask = 0xffffff00u;
+        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+            struct sockaddr_in netmask;
+            memcpy(&netmask, ifa->ifa_netmask, sizeof(netmask));
+            uint32_t value = ntohl(netmask.sin_addr.s_addr);
+            if (value) mask = value;
+        }
+        uint32_t existing = host & mask;
+        if ((network & mask) == existing || (existing & 0xffffff00u) == network) return true;
+    }
+    return false;
+}
+static bool pick_private_slash24(const struct ifaddrs *addrs, int first, int second_hi, int second_lo, char *gateway, size_t size) {
+    for (int second = second_hi; second >= second_lo; --second) {
+        for (int third = 254; third >= 0; --third) {
+            uint32_t network = ((uint32_t)first << 24) | ((uint32_t)second << 16) | ((uint32_t)third << 8);
+            if (subnet_in_use(addrs, network)) continue;
+            int written = snprintf(gateway, size, "%d.%d.%d.1", first, second, third);
+            return written > 0 && (size_t)written < size;
+        }
+    }
+    return false;
+}
+/* vmnet_start_address_key requires an RFC 1918 range; choose an unused /24 so
+   host mode gets a fresh temporary bridge without colliding with host subnets. */
+static bool choose_host_gateway(char *gateway, size_t size) {
+    struct ifaddrs *addrs = NULL;
+    if (getifaddrs(&addrs)) return false;
+    bool found = pick_private_slash24(addrs, 172, 31, 16, gateway, size) ||
+        pick_private_slash24(addrs, 192, 168, 168, gateway, size) ||
+        pick_private_slash24(addrs, 10, 254, 0, gateway, size);
+    freeifaddrs(addrs);
+    return found;
 }
 /* getifaddrs reports bridges as IFT_ETHER. A bridge driver answers
    BRIDGE_GET_FLAGS for a zeroed member struct with ENOENT, whereas non-bridge
@@ -343,6 +384,14 @@ int main(int argc, char **argv) {
             }
         }
     }
+    char gateway_argument[64] = {0};
+    if (joining) {
+        char gateway[32];
+        if (!choose_host_gateway(gateway, sizeof(gateway)) ||
+            snprintf(gateway_argument, sizeof(gateway_argument), "--vmnet-gateway=%s", gateway) >= (int)sizeof(gateway_argument)) {
+            fprintf(stderr, "Could not choose a temporary host network address.\n"); goto finish;
+        }
+    }
     if (joining && (!list_vmenets(&vmenet_before) || !list_bridges(&bridges_before))) {
         fprintf(stderr, "Could not list vmenet interfaces.\n"); goto finish;
     }
@@ -351,7 +400,7 @@ int main(int argc, char **argv) {
     if (child == 0) {
         close(lock); close(directory);
         if (joining)
-            execl(helper, helper, "--vmnet-mode=host", "--vmnet-gateway=192.0.2.1",
+            execl(helper, helper, "--vmnet-mode=host", gateway_argument,
                 "--vmnet-mask=255.255.255.0", socket_path, (char *)NULL);
         else
             execl(helper, helper, "--vmnet-mode=bridged", interface_argument, socket_path, (char *)NULL);
