@@ -38,7 +38,15 @@ By default, Omarchy shares the Mac's connection (NAT). **Bridged** gives Omarchy
 - Port forwards don't apply in bridged mode. Services are reachable on Omarchy's own address. SSH from the network is a separate opt-in.
 - Omarchy keeps the same MAC address across updates and moves, so you can reserve its IP in your router.
 - If you copy a VM to run beside the original, generate a new MAC address for the copy first.
-- Only one bridged VM can run at a time.
+- Only one bridged or joined VM can run at a time.
+
+## Joining an existing network
+
+**Join an existing network** attaches Omarchy to a bridge interface already present on your Mac without changing your Mac's Wi-Fi or Ethernet.
+
+- Choose an active bridge with an IPv4 address, then pick either Automatic (DHCP) or a manual IPv4 address, prefix, gateway, and optional DNS servers.
+- Like bridged mode, joining requires one-time networking helper approval, disables saved port forwards, keeps a stable MAC address, and makes SSH from that network a separate opt-in.
+- If the saved bridge is missing, inactive, or has no address when Omarchy starts, Omarchy starts offline rather than switching to NAT or another adapter.
 
 ## USB devices (experimental)
 

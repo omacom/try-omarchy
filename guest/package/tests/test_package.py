@@ -13,6 +13,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -726,6 +728,212 @@ class SshAccess(unittest.TestCase):
                          "ufw allow in proto tcp from any to any port 22 comment try-omarchy-ssh")
         self.assertEqual(self.check("omarchy.qemu_virgl=1"), [])
         self.assertEqual(self.check(""), [])
+
+
+class NetConfig(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cmdline = self.tmp / "cmdline"
+        self.sysfs = self.tmp / "sys"
+        self.sysfs.mkdir()
+        self.conn = self.tmp / "try-omarchy.nmconnection"
+        self.log = self.tmp / "log"
+        self.systemctl = self.tmp / "systemctl"
+        self.nmcli = self.tmp / "nmcli"
+        self.nmcli.write_text(f'#!/bin/sh\nprintf "nmcli %s\\n" "$*" >>"{self.log}"\n')
+        self.nmcli.chmod(0o755)
+        self.set_networkmanager_active(False)
+
+    def set_networkmanager_active(self, active):
+        check = '[ "$1" = is-active ] && [ "$2" = NetworkManager ] && exit 0\n' if active else ""
+        self.systemctl.write_text(f'#!/bin/sh\nprintf "systemctl %s\\n" "$*" >>"{self.log}"\n{check}exit 1\n')
+        self.systemctl.chmod(0o755)
+
+    def add_nic(self, name, driver):
+        nic = self.sysfs / name
+        nic.mkdir()
+        if driver is None:
+            return
+        device = nic / "device"
+        device.mkdir()
+        (device / "driver").symlink_to(f"../../../../bus/pci/drivers/{driver}")
+
+    def run_net(self, text, check=True, extra_env=None):
+        self.cmdline.write_text(text if text.endswith("\n") else text + "\n")
+        env = {
+            "TRY_OMARCHY_HOST_CMDLINE": str(self.cmdline),
+            "TRY_OMARCHY_NM_CONNECTION": str(self.conn),
+            "TRY_OMARCHY_NET_SYSFS": str(self.sysfs),
+            "TRY_OMARCHY_NMCLI": str(self.nmcli),
+            "TRY_OMARCHY_SYSTEMCTL": str(self.systemctl),
+        }
+        if extra_env:
+            env.update(extra_env)
+        return run(LIB / "net-config", env=env, check=check)
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_dhcp_deletes_an_existing_connection(self):
+        self.conn.write_text("old\n")
+        result = self.run_net("omarchy.qemu_virgl=1 tryomarchy.net=dhcp tryomarchy.keyboard=jis")
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(self.conn.exists())
+        self.assertEqual(self.calls(), ["systemctl is-active NetworkManager"])
+
+    def test_dhcp_reloads_networkmanager_when_removing_an_existing_connection_while_active(self):
+        self.conn.write_text("old\n")
+        self.set_networkmanager_active(True)
+        result = self.run_net("omarchy.qemu_virgl=1 tryomarchy.net=dhcp")
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(self.conn.exists())
+        self.assertEqual(self.calls(), ["systemctl is-active NetworkManager", "nmcli connection reload"])
+
+    def test_absent_token_deletes_an_existing_connection(self):
+        self.conn.write_text("old\n")
+        result = self.run_net("omarchy.qemu_virgl=1 tryomarchy.keyboard=jis")
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(self.conn.exists())
+        self.assertEqual(self.calls(), ["systemctl is-active NetworkManager"])
+
+    def test_manual_writes_address_dns_and_the_virtio_interface(self):
+        self.add_nic("enp7s0", "virtio_net")
+        result = self.run_net("omarchy.qemu_virgl=1 tryomarchy.net=10.99.0.50/24,10.99.0.10,1.1.1.1,8.8.8.8")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.conn.read_text(), """\
+[connection]
+id=try-omarchy
+type=ethernet
+interface-name=enp7s0
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=manual
+address1=10.99.0.50/24,10.99.0.10
+dns=1.1.1.1;8.8.8.8
+
+[ipv6]
+method=disabled
+""")
+        self.assertEqual(stat.S_IMODE(self.conn.stat().st_mode), 0o600)
+        self.assertEqual(self.calls(), ["systemctl is-active NetworkManager"])
+
+    def test_manual_without_dns_omits_the_dns_line(self):
+        self.add_nic("enp7s0", "virtio_net")
+        self.run_net("tryomarchy.net=10.99.0.50/30,10.99.0.49")
+        self.assertEqual(self.conn.read_text(), """\
+[connection]
+id=try-omarchy
+type=ethernet
+interface-name=enp7s0
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=manual
+address1=10.99.0.50/30,10.99.0.49
+
+[ipv6]
+method=disabled
+""")
+        self.assertNotIn("dns=", self.conn.read_text())
+
+    def test_malformed_token_does_not_write(self):
+        for sample in ("tryomarchy.net=10.99.0.50/32,10.99.0.10",
+                       "tryomarchy.net=10.99.0.10/24,10.99.0.10",
+                       "tryomarchy.net=garbage",
+                       "tryomarchy.net=10.99.0.0/24,10.99.0.10",
+                       "tryomarchy.net=10.99.0.255/24,10.99.0.1",
+                       "tryomarchy.net=10.99.0.50/24,10.99.0.0",
+                       "tryomarchy.net=10.99.0.50/24,10.99.0.255",
+                       "tryomarchy.net=10.99.0.50/24,10.99.1.1",
+                       "tryomarchy.net=10.99.0.48/30,10.99.0.49",
+                       "tryomarchy.net=10.99.0.51/30,10.99.0.49"):
+            with self.subTest(sample=sample):
+                self.conn.write_text("keep\n")
+                self.log.unlink(missing_ok=True)
+                result = self.run_net("omarchy.qemu_virgl=1 " + sample, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertNotEqual(result.stderr.strip(), "")
+                self.assertEqual(self.conn.read_text(), "keep\n")
+                self.assertEqual(self.calls(), [])
+
+    def test_a_non_virtio_nic_is_ignored(self):
+        self.add_nic("lo", "virtio_net")
+        self.add_nic("aaa", "e1000")
+        self.add_nic("zzz", "virtio_net")
+        self.add_nic("mmm", "virtio_net")
+        self.run_net("tryomarchy.net=10.99.0.50/24,10.99.0.10,1.1.1.1")
+        self.assertIn("\ninterface-name=mmm\n", self.conn.read_text())
+
+    def test_retries_until_a_virtio_nic_appears(self):
+        self.add_nic("eth0", "e1000")
+
+        def appear():
+            time.sleep(0.4)
+            self.add_nic("enp1s0", "virtio_net")
+
+        thread = threading.Thread(target=appear)
+        thread.start()
+        result = self.run_net("tryomarchy.net=10.99.0.50/24,10.99.0.10")
+        thread.join(timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("\ninterface-name=enp1s0\n", self.conn.read_text())
+
+    def test_waits_for_udev_settle_before_picking_interface_and_creates_connection_dir(self):
+        self.add_nic("eth0", "virtio_net")
+        self.conn = self.tmp / "nested/system-connections/try-omarchy.nmconnection"
+        udevadm = self.tmp / "udevadm"
+        udevadm.write_text(
+            f'#!/bin/sh\nprintf "udevadm %s\\n" "$*" >>"{self.log}"\n'
+            f'mv "{self.sysfs}/eth0" "{self.sysfs}/enp0s2"\n'
+        )
+        udevadm.chmod(0o755)
+        self.run_net("tryomarchy.net=10.99.0.50/24,10.99.0.10", extra_env={"TRY_OMARCHY_UDEVADM": str(udevadm)})
+        self.assertIn("\ninterface-name=enp0s2\n", self.conn.read_text())
+        self.assertEqual(self.calls()[0], "udevadm settle --timeout=10")
+
+    def test_reloads_networkmanager_when_it_is_already_active(self):
+        self.add_nic("enp7s0", "virtio_net")
+        self.set_networkmanager_active(True)
+        self.run_net("tryomarchy.net=10.99.0.50/24,10.99.0.10,1.1.1.1")
+        self.assertEqual(self.calls(), ["systemctl is-active NetworkManager",
+                                        "nmcli connection reload",
+                                        "nmcli connection up try-omarchy"])
+
+    def test_unit_is_enabled_on_upgrade_from_before_53(self):
+        unit = (FILES / "usr/lib/systemd/system/try-omarchy-net.service").read_text()
+        self.assertIn("\nType=oneshot\n", unit)
+        self.assertIn("\nAfter=try-omarchy-host-config.service\n", unit)
+        self.assertIn("\nBefore=NetworkManager.service\n", unit)
+        self.assertIn("\nConditionPathExists=/run/try-omarchy/cmdline\n", unit)
+        self.assertIn("\nExecStart=/usr/lib/try-omarchy/net-config\n", unit)
+        self.assertIn("\nWantedBy=multi-user.target\n", unit)
+        preset = (FILES / "usr/lib/systemd/system-preset/80-try-omarchy.preset").read_text()
+        self.assertIn("\nenable try-omarchy-net.service\n", preset)
+        install = (PACKAGE / "try-omarchy.install").read_text()
+        units = install.split("_units='", 1)[1].split("'", 1)[0].split()
+        self.assertIn("try-omarchy-net.service", units)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "calls"
+            (tmp / "systemctl").write_text('#!/bin/bash\nprintf "%s\\n" "$*" >>"$TEST_LOG"\n')
+            (tmp / "vercmp").write_text('#!/usr/bin/python3\nimport re, sys\n'
+                                        'a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\n'
+                                        'print((a > b) - (a < b))\n')
+            for tool in ("systemctl", "vercmp"):
+                (tmp / tool).chmod(0o755)
+            for old, enabled in (("0.1.0-52", True), ("0.1.0-53", False)):
+                log.write_text("")
+                subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-53 "$2"', "bash",
+                                str(PACKAGE / "try-omarchy.install"), old], check=True, env={
+                    **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "TEST_LOG": str(log)})
+                lines = log.read_text().splitlines()
+                self.assertEqual("daemon-reload" in lines, enabled, old)
+                self.assertEqual("preset try-omarchy-net.service" in lines, enabled, old)
+                self.assertEqual("start try-omarchy-net.service" in lines, enabled, old)
 
 
 class UserSetup(unittest.TestCase):

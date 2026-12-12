@@ -1,5 +1,6 @@
 enable try-omarchy-host-config.service
 enable try-omarchy-ssh-access.service
+enable try-omarchy-net.service
 enable try-omarchy-guest-status.service
 enable try-omarchy-package-install.service
 enable omarchy-native-battery-bridge.service
