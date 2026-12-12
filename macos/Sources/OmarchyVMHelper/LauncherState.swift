@@ -85,7 +85,7 @@ final class LauncherState {
     var usbDevice = StartMenuPresentation.usbDevice(state: .disabled)
     var usbDeviceState = USBDeviceMenuState.disabled
 
-    var networkIsBridged = false
+    var portForwardingInactiveDetail: String?
     var networkDetail = "Shared (NAT) · Uses your Mac’s connection"
     var networkWarning: String?
     var portForwarding = StartMenuPresentation.portForwarding(mappings: [])
@@ -248,17 +248,38 @@ final class LauncherState {
         )
     }
 
-    static func networkSummary(
+    nonisolated static func networkSummary(
         _ network: VMNetworkPreferences,
         bridgeAvailable: Bool,
-        serviceEnabled: Bool
+        serviceEnabled: Bool,
+        hostBridges: [VMHostBridge] = []
     ) -> (detail: String, warning: String?) {
-        guard network.mode == .bridged else {
+        switch network.mode {
+        case .nat:
             return ("Shared (NAT) · Uses your Mac’s connection", nil)
+        case .bridged:
+            let warning = !bridgeAvailable
+                ? "Adapter unavailable — Omarchy will start offline"
+                : (serviceEnabled ? nil : "Networking helper setup required")
+            return ("Bridged via \(network.interface)", warning)
+        case .join:
+            let match = hostBridges.first { $0.name == network.interface }
+            let cidr = match?.cidr ?? (network.addressing == .manual
+                ? VMNetworkPolicy.subnetCIDR(address: network.address, prefix: network.prefix) : nil)
+            let head = cidr.map { "On \($0) via \(network.interface)" } ?? "On \(network.interface)"
+            let suffix = network.addressing == .dhcp ? "DHCP" : "\(network.address)/\(network.prefix)"
+            let warning: String? = if match == nil {
+                "That network is not on this Mac — Omarchy will start offline"
+            } else if match?.isActive != true {
+                "That bridge is inactive — Omarchy will start offline"
+            } else if match?.address == nil {
+                "That bridge has no address — Omarchy will start offline"
+            } else if !serviceEnabled {
+                "Networking helper setup required"
+            } else {
+                nil
+            }
+            return ("\(head) · \(suffix)", warning)
         }
-        let warning = !bridgeAvailable
-            ? "Adapter unavailable — Omarchy will start offline"
-            : (serviceEnabled ? nil : "Networking helper setup required")
-        return ("Bridged via \(network.interface)", warning)
     }
 }

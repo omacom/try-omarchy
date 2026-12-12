@@ -579,10 +579,66 @@ output=$(launch)
 assert_contains "$output" "addr.path=/private/tmp/bridge-dry-run/network.sock"
 assert_contains "$output" "tryomarchy.ssh_access=1 tryomarchy.ssh_from=any"
 assert_not_contains "$output" "hostfwd="
+assert_not_contains "$output" "tryomarchy.net="
 mac=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mac"])' "$state/network-identities/current.json")
 assert_contains "$output" "mac=$mac,"
 output=$(launch)
 assert_contains "$output" "mac=$mac,"
+
+# Join uses the helper socket and the saved MAC, and publishes one net token.
+# Host mode has no link watcher, so the dry run must not ask for one.
+launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_NETWORK_WIFI_COMPATIBILITY=0
+  OMARCHY_NETWORK_BRIDGED_SSH=1 OMARCHY_NETWORK_ADDRESSING=dhcp OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:2222:22)
+output=$(launch)
+assert_contains "$output" "addr.path=/private/tmp/bridge-dry-run/network.sock"
+assert_contains "$output" "tryomarchy.ssh_access=1 tryomarchy.ssh_from=any tryomarchy.net=dhcp tryomarchy.keyboard="
+assert_not_contains "$output" "hostfwd="
+assert_not_contains "$output" "--bridge-network-link"
+assert_contains "$output" "mac=$mac,"
+assert_not_contains "$output" "mac=52:54:00:12:34:56"
+settings=$(grep 'host settings:' <<<"$output")
+[[ $(printf '%s' "$settings" | grep -o 'tryomarchy.net=' | wc -l | tr -d ' ') == 1 ]] ||
+  fail "join dhcp emitted the wrong number of net tokens"
+launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_NETWORK_WIFI_COMPATIBILITY=0
+  OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=manual OMARCHY_NETWORK_ADDRESS=10.99.0.50
+  OMARCHY_NETWORK_PREFIX=24 OMARCHY_NETWORK_GATEWAY=10.99.0.10 OMARCHY_NETWORK_DNS=1.1.1.1)
+output=$(launch)
+settings=$(grep 'host settings:' <<<"$output")
+assert_contains "$settings" "tryomarchy.net=10.99.0.50/24,10.99.0.10,1.1.1.1 tryomarchy.keyboard="
+assert_not_contains "$settings" "tryomarchy.ssh_from=any"
+assert_not_contains "$settings" "tryomarchy.ssh_access="
+[[ $(printf '%s' "$settings" | grep -o 'tryomarchy.net=' | wc -l | tr -d ' ') == 1 ]] ||
+  fail "join manual emitted the wrong number of net tokens"
+launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_NETWORK_WIFI_COMPATIBILITY=0
+  OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=manual OMARCHY_NETWORK_ADDRESS=10.99.0.50
+  OMARCHY_NETWORK_PREFIX=24 OMARCHY_NETWORK_GATEWAY=10.99.0.10 OMARCHY_NETWORK_DNS=1.1.1.1,8.8.8.8)
+output=$(launch)
+settings=$(grep 'host settings:' <<<"$output")
+assert_contains "$settings" "tryomarchy.net=10.99.0.50/24,10.99.0.10,1.1.1.1,8.8.8.8 tryomarchy.keyboard="
+launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_NETWORK_WIFI_COMPATIBILITY=0
+  OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=manual OMARCHY_NETWORK_ADDRESS=10.99.0.50
+  OMARCHY_NETWORK_PREFIX=24 OMARCHY_NETWORK_GATEWAY=10.99.0.10)
+output=$(launch)
+settings=$(grep 'host settings:' <<<"$output")
+assert_contains "$settings" "tryomarchy.net=10.99.0.50/24,10.99.0.10 tryomarchy.keyboard="
+
+# A missing join bridge starts offline with no NIC and no tryomarchy.net token.
+: >"$test_root/qemu-invocations"
+launch_env=(OMARCHY_QEMU_GPU_DRY_RUN=0 OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=notabridge
+  OMARCHY_NETWORK_WIFI_COMPATIBILITY=0 OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=manual
+  OMARCHY_NETWORK_ADDRESS=10.99.0.50 OMARCHY_NETWORK_PREFIX=24 OMARCHY_NETWORK_GATEWAY=10.99.0.10)
+output=$(launch) && fail "fake QEMU unexpectedly succeeded"
+assert_contains "$output" "That network is not on this Mac. Omarchy will start offline."
+assert_contains "$output" "Port forwarding: inactive on this network"
+assert_contains "$output" "QEMU exited before it was ready"
+invocation=$(cat "$test_root/qemu-invocations")
+: >"$test_root/qemu-invocations"
+assert_not_contains "$invocation" "-netdev"
+assert_not_contains "$invocation" "virtio-net-pci"
+encoded_host=$(printf '%s\n' "$invocation" | sed -n 's/.*io\.systemd\.credential\.binary:tryomarchy\.host=\([^ ]*\).*/\1/p')
+[[ -n $encoded_host ]] || fail "offline join did not pass tryomarchy.host"
+decoded_host=$(python3 -c 'import base64, sys; print(base64.b64decode(sys.argv[1]).decode())' "$encoded_host")
+assert_not_contains "$decoded_host" "tryomarchy.net="
 
 # --- invalid inputs are refused before storage is touched ----------------------------------
 untouched="$test_root/untouched"

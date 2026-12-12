@@ -459,7 +459,18 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
                 self?.runContext() ?? VMRunSession.LaunchContext(environment: [:], stateRoot: nil,
                     storageUnavailableReason: "The VM controller is unavailable.", mayCreateFactoryRoot: false)
             }, beforeLaunch: { [weak self] context in
-                if context.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue {
+                let networkMode = context.environment[VMNetworkPolicy.modeKey]
+                let interfaceName = context.environment[VMNetworkPolicy.interfaceKey] ?? ""
+                let hostBridge = networkMode == VMNetworkMode.join.rawValue
+                    ? VMHostBridges.available().first { $0.name == interfaceName } : nil
+                if networkMode == VMNetworkMode.join.rawValue,
+                   let error = VMNetworkPolicy.joinConfigurationError(
+                    self?.resolvedNetworkPreferences() ?? VMNetworkPreferences(),
+                    bridgeAddress: hostBridge?.address) {
+                    throw HelperError.io(error)
+                }
+                let joinAttaches = hostBridge.map { $0.isActive && $0.address != nil } ?? false
+                if networkMode == VMNetworkMode.bridged.rawValue || joinAttaches {
                     try NetworkService.prepare()
                     try NetworkService.verifyConnection()
                 }
@@ -579,6 +590,8 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
            let selected = VMBridgeInterfaces.available().first(where: { $0.name == preferences.interface }) {
             preferences.wifiCompatibility = VMNetworkPolicy.requiresWiFiCompatibility(
                 isWiFi: selected.isWiFi, supported: VMNetworkPolicy.supportsWiFiCompatibility)
+        } else if preferences.mode == .join {
+            preferences.wifiCompatibility = false
         }
         return preferences
     }
