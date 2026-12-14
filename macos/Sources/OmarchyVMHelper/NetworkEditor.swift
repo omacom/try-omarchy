@@ -99,6 +99,7 @@ final class NetworkEditor: NSObject, NSTextFieldDelegate {
         install("IP address", field: addressField, value: preferences.address, row: addressRow)
         install("Prefix", field: prefixField, value: String(preferences.prefix), row: prefixRow)
         install("Gateway", field: gatewayField, value: preferences.gateway, row: gatewayRow)
+        gatewayField.placeholderString = "Optional"
         install("DNS", field: dnsField, value: preferences.dns.joined(separator: ", "), row: dnsRow)
         dnsField.placeholderString = "Comma-separated IPv4 addresses"
         ssh.state = preferences.bridgedSSH ? .on : .off

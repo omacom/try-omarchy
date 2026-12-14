@@ -140,7 +140,8 @@ enum VMNetworkPolicy {
 
     static let joinInterfaceError = "The bridge name is not valid."
     static let joinPrefixError = "The prefix must be from 1 to 30."
-    static let joinAddressFormatError = "Enter an IPv4 address and gateway."
+    static let joinAddressFormatError = "Enter an IPv4 address."
+    static let joinGatewayFormatError = "Enter an IPv4 gateway, or leave it blank."
     static let joinNetworkAddressError = "The address is the network address."
     static let joinBroadcastError = "The address is the broadcast address."
     static let joinGatewayIsAddressError = "The address is the gateway."
@@ -170,20 +171,29 @@ enum VMNetworkPolicy {
         guard preferences.addressing == .manual else { return nil }
         guard (1...30).contains(preferences.prefix) else { return joinPrefixError }
         let addressText = preferences.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let address = ipv4(addressText) else { return joinAddressFormatError }
         let gatewayText = preferences.gateway.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let address = ipv4(addressText), let gateway = ipv4(gatewayText) else { return joinAddressFormatError }
+        let gateway: UInt32?
+        if gatewayText.isEmpty {
+            gateway = nil
+        } else {
+            guard let parsed = ipv4(gatewayText) else { return joinGatewayFormatError }
+            gateway = parsed
+        }
         let mask = ipv4Mask(prefix: preferences.prefix)
         let network = address & mask
         let broadcast = network | ~mask
         if address == network { return joinNetworkAddressError }
         if address == broadcast { return joinBroadcastError }
-        if address == gateway { return joinGatewayIsAddressError }
+        if let gateway, address == gateway { return joinGatewayIsAddressError }
         if let bridgeAddress {
             let host = bridgeAddress.trimmingCharacters(in: .whitespacesAndNewlines)
             if let hostAddress = ipv4(host), address == hostAddress { return joinBridgeAddressError }
         }
-        if gateway & mask != network { return joinGatewayOutsideError }
-        if gateway == network || gateway == broadcast { return joinGatewayHostError }
+        if let gateway {
+            if gateway & mask != network { return joinGatewayOutsideError }
+            if gateway == network || gateway == broadcast { return joinGatewayHostError }
+        }
         if preferences.dns.contains(where: { ipv4($0) == nil }) { return joinDNSError }
         return nil
     }
@@ -268,7 +278,10 @@ enum VMNetworkPolicy {
             if preferences.addressing == .manual {
                 result[addressKey] = preferences.address
                 result[prefixKey] = String(preferences.prefix)
-                result[gatewayKey] = preferences.gateway
+                let gateway = preferences.gateway.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !gateway.isEmpty {
+                    result[gatewayKey] = gateway
+                }
                 if !preferences.dns.isEmpty {
                     result[dnsKey] = preferences.dns.joined(separator: ",")
                 }

@@ -840,10 +840,51 @@ method=disabled
 """)
         self.assertNotIn("dns=", self.conn.read_text())
 
+    def test_manual_without_gateway_omits_default_route(self):
+        self.add_nic("enp7s0", "virtio_net")
+        self.run_net("tryomarchy.net=10.99.0.50/24")
+        self.assertEqual(self.conn.read_text(), """\
+[connection]
+id=try-omarchy
+type=ethernet
+interface-name=enp7s0
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=manual
+address1=10.99.0.50/24
+
+[ipv6]
+method=disabled
+""")
+        self.run_net("tryomarchy.net=10.99.0.50/24,,1.1.1.1,8.8.8.8")
+        self.assertEqual(self.conn.read_text(), """\
+[connection]
+id=try-omarchy
+type=ethernet
+interface-name=enp7s0
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=manual
+address1=10.99.0.50/24
+dns=1.1.1.1;8.8.8.8
+
+[ipv6]
+method=disabled
+""")
+
     def test_malformed_token_does_not_write(self):
         for sample in ("tryomarchy.net=10.99.0.50/32,10.99.0.10",
                        "tryomarchy.net=10.99.0.10/24,10.99.0.10",
                        "tryomarchy.net=garbage",
+                       "tryomarchy.net=10.99.0.50/24,",
+                       "tryomarchy.net=10.99.0.50/24,,",
+                       "tryomarchy.net=10.99.0.50/24,,1.1.1.1,",
+                       "tryomarchy.net=10.99.0.0/24",
+                       "tryomarchy.net=10.99.0.255/24",
                        "tryomarchy.net=10.99.0.0/24,10.99.0.10",
                        "tryomarchy.net=10.99.0.255/24,10.99.0.1",
                        "tryomarchy.net=10.99.0.50/24,10.99.0.0",

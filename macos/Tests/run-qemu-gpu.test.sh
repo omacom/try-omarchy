@@ -621,6 +621,18 @@ launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_
 output=$(launch)
 settings=$(grep 'host settings:' <<<"$output")
 assert_contains "$settings" "tryomarchy.net=10.99.0.50/24,10.99.0.10 tryomarchy.keyboard="
+launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_NETWORK_WIFI_COMPATIBILITY=0
+  OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=manual OMARCHY_NETWORK_ADDRESS=10.99.0.50
+  OMARCHY_NETWORK_PREFIX=24)
+output=$(launch)
+settings=$(grep 'host settings:' <<<"$output")
+assert_contains "$settings" "tryomarchy.net=10.99.0.50/24 tryomarchy.keyboard="
+launch_env=(OMARCHY_NETWORK_MODE=join OMARCHY_NETWORK_INTERFACE=bridge0 OMARCHY_NETWORK_WIFI_COMPATIBILITY=0
+  OMARCHY_NETWORK_BRIDGED_SSH=0 OMARCHY_NETWORK_ADDRESSING=manual OMARCHY_NETWORK_ADDRESS=10.99.0.50
+  OMARCHY_NETWORK_PREFIX=24 OMARCHY_NETWORK_DNS=1.1.1.1,8.8.8.8)
+output=$(launch)
+settings=$(grep 'host settings:' <<<"$output")
+assert_contains "$settings" "tryomarchy.net=10.99.0.50/24,,1.1.1.1,8.8.8.8 tryomarchy.keyboard="
 
 # A missing join bridge starts offline with no NIC and no tryomarchy.net token.
 : >"$test_root/qemu-invocations"

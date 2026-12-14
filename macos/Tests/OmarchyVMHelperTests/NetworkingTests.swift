@@ -119,20 +119,32 @@ struct NetworkingTests {
                 gateway: gateway, dns: dns), bridgeAddress: bridge)
         }
         #expect(error("192.0.2.50") == nil)
+        #expect(error("192.0.2.50", gateway: "") == nil)
+        #expect(error("192.0.2.50", gateway: "", dns: ["192.0.2.53"]) == nil)
         #expect(error("192.0.2.50", dns: ["192.0.2.1", "192.0.2.53"]) == nil)
         #expect(error("192.0.2.2", bridge: nil) == nil)
+        #expect(error("not-an-ip", gateway: "") == VMNetworkPolicy.joinAddressFormatError)
+        #expect(error("192.0.2.50", gateway: "not-a-gateway") == VMNetworkPolicy.joinGatewayFormatError)
         #expect(error("192.0.2.0") == VMNetworkPolicy.joinNetworkAddressError)
+        #expect(error("192.0.2.0", gateway: "") == VMNetworkPolicy.joinNetworkAddressError)
         #expect(error("192.0.2.255") == VMNetworkPolicy.joinBroadcastError)
         #expect(error("192.0.2.50", prefix: 0) == VMNetworkPolicy.joinPrefixError)
         #expect(error("192.0.2.50", prefix: 31) == VMNetworkPolicy.joinPrefixError)
         #expect(error("192.0.2.1") == VMNetworkPolicy.joinGatewayIsAddressError)
         #expect(error("192.0.2.2") == VMNetworkPolicy.joinBridgeAddressError)
+        #expect(error("192.0.2.2", gateway: "") == VMNetworkPolicy.joinBridgeAddressError)
         #expect(error("192.0.2.50", gateway: "198.51.100.1") == VMNetworkPolicy.joinGatewayOutsideError)
         #expect(error("192.0.2.50", gateway: "192.0.2.0") == VMNetworkPolicy.joinGatewayHostError)
         #expect(error("192.0.2.50", gateway: "192.0.2.255") == VMNetworkPolicy.joinGatewayHostError)
         #expect(error("192.0.2.50", dns: ["names.example"]) == VMNetworkPolicy.joinDNSError)
         #expect(error("192.0.2.50", interface: "1bad") == VMNetworkPolicy.joinInterfaceError)
 
+        #expect(VMNetworkPolicy.joinFieldError(interface: "bridge0", addressing: .manual, address: "192.0.2.50",
+                                               prefixText: "24", gateway: "", dnsText: "192.0.2.53",
+                                               bridgeAddress: "192.0.2.2") == nil)
+        #expect(VMNetworkPolicy.joinFieldError(interface: "bridge0", addressing: .manual, address: "192.0.2.50",
+                                               prefixText: "24", gateway: "bad", dnsText: "",
+                                               bridgeAddress: "192.0.2.2") == VMNetworkPolicy.joinGatewayFormatError)
         let dhcp = VMNetworkPreferences(mode: .join, interface: "bridge0", addressing: .dhcp, address: "", prefix: 0)
         #expect(VMNetworkPolicy.joinConfigurationError(dhcp, bridgeAddress: nil) == nil)
         #expect(VMNetworkPolicy.subnetCIDR(address: "192.0.2.50", prefix: 24) == "192.0.2.0/24")
@@ -146,7 +158,8 @@ struct NetworkingTests {
         var preferences = VMNetworkPreferences(
             mode: .join, interface: "bridge0", wifiCompatibility: true, bridgedSSH: true, addressing: .manual,
             address: "192.0.2.50", prefix: 24, gateway: "192.0.2.1", dns: ["192.0.2.1", "192.0.2.53"])
-        let base = [PortForwardPolicy.environmentKey: "tcp:2222:22", VMNetworkPolicy.addressingKey: "stale"]
+        let base = [PortForwardPolicy.environmentKey: "tcp:2222:22", VMNetworkPolicy.addressingKey: "stale",
+                    VMNetworkPolicy.gatewayKey: "198.51.100.1"]
         let result = VMNetworkPolicy.environment(base: base, preferences: preferences)
         #expect(result[VMNetworkPolicy.modeKey] == "join")
         #expect(result[VMNetworkPolicy.interfaceKey] == "bridge0")
@@ -158,8 +171,15 @@ struct NetworkingTests {
         #expect(result[VMNetworkPolicy.gatewayKey] == "192.0.2.1")
         #expect(result[VMNetworkPolicy.dnsKey] == "192.0.2.1,192.0.2.53")
         #expect(result[PortForwardPolicy.environmentKey] == nil)
+        preferences.gateway = "   "
+        let routerFreeWithDNS = VMNetworkPolicy.environment(base: base, preferences: preferences)
+        #expect(routerFreeWithDNS[VMNetworkPolicy.gatewayKey] == nil)
+        #expect(routerFreeWithDNS[VMNetworkPolicy.dnsKey] == "192.0.2.1,192.0.2.53")
+        preferences.gateway = ""
         preferences.dns = []
-        #expect(VMNetworkPolicy.environment(base: base, preferences: preferences)[VMNetworkPolicy.dnsKey] == nil)
+        let routerFree = VMNetworkPolicy.environment(base: base, preferences: preferences)
+        #expect(routerFree[VMNetworkPolicy.gatewayKey] == nil)
+        #expect(routerFree[VMNetworkPolicy.dnsKey] == nil)
         preferences.addressing = .dhcp
         let dhcp = VMNetworkPolicy.environment(base: base, preferences: preferences)
         #expect(dhcp[VMNetworkPolicy.addressingKey] == "dhcp")
@@ -242,6 +262,11 @@ struct NetworkingTests {
         #expect(store.load() == VMNetworkPreferences(mode: .join, interface: "notabridge", addressing: .manual,
                                                      address: "192.0.2.50", prefix: 24, gateway: "192.0.2.1",
                                                      dns: ["1.1.1.1"]))
+        let routerFree = VMNetworkPreferences(mode: .join, interface: " notabridge ", addressing: .manual,
+                                              address: " 192.0.2.50 ", prefix: 24, gateway: "   ", dns: [])
+        try store.save(routerFree)
+        #expect(store.load() == VMNetworkPreferences(mode: .join, interface: "notabridge", addressing: .manual,
+                                                     address: "192.0.2.50", prefix: 24, gateway: "", dns: []))
     }
 
     @Test("Join confirmation triggers when switching bridges, changing addresses, or leaving join")

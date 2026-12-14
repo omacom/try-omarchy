@@ -165,25 +165,29 @@ static bool subnet_in_use(const struct ifaddrs *addrs, uint32_t network) {
     }
     return false;
 }
-static bool pick_private_slash24(const struct ifaddrs *addrs, int first, int second_hi, int second_lo, char *gateway, size_t size) {
+static bool pick_private_slash24(const struct ifaddrs *addrs, int first, int second_hi, int second_lo, char *gateway, size_t size, uint32_t *gateway_addr) {
     for (int second = second_hi; second >= second_lo; --second) {
         for (int third = 254; third >= 0; --third) {
             uint32_t network = ((uint32_t)first << 24) | ((uint32_t)second << 16) | ((uint32_t)third << 8);
             if (subnet_in_use(addrs, network)) continue;
             int written = snprintf(gateway, size, "%d.%d.%d.1", first, second, third);
-            return written > 0 && (size_t)written < size;
+            if (written > 0 && (size_t)written < size) {
+                *gateway_addr = network | 1u;
+                return true;
+            }
+            return false;
         }
     }
     return false;
 }
 /* vmnet_start_address_key requires an RFC 1918 range; choose an unused /24 so
    host mode gets a fresh temporary bridge without colliding with host subnets. */
-static bool choose_host_gateway(char *gateway, size_t size) {
+static bool choose_host_gateway(char *gateway, size_t size, uint32_t *gateway_addr) {
     struct ifaddrs *addrs = NULL;
     if (getifaddrs(&addrs)) return false;
-    bool found = pick_private_slash24(addrs, 172, 31, 16, gateway, size) ||
-        pick_private_slash24(addrs, 192, 168, 168, gateway, size) ||
-        pick_private_slash24(addrs, 10, 254, 0, gateway, size);
+    bool found = pick_private_slash24(addrs, 172, 31, 16, gateway, size, gateway_addr) ||
+        pick_private_slash24(addrs, 192, 168, 168, gateway, size, gateway_addr) ||
+        pick_private_slash24(addrs, 10, 254, 0, gateway, size, gateway_addr);
     freeifaddrs(addrs);
     return found;
 }
@@ -261,15 +265,56 @@ static bool clear_private(const char *bridge, const char *member) {
     if (!bridge_command(bridge, BRIDGE_GET_FLAGS, &request, sizeof(request), false)) return false;
     return (request.flags & BRIDGE_PRIVATE) == 0;
 }
-/* 1 moved, 0 not on a bridge yet, -1 do not continue. A vmenet already on a
-   bridge that existed before this session is left where it is. */
-static int move_vmenet(const char *user_bridge, const char *member, const struct name_list *bridges_before, char *added) {
+/* 1 found, 0 not ready yet, -1 inspection failed or ambiguous. Identify this
+   child's temporary host bridge by the unique gateway /24 chosen for it. */
+static int find_host_bridge(const struct name_list *bridges_before, const char *user_bridge, uint32_t expected_gateway, char *owner, size_t owner_size) {
+    struct ifaddrs *addrs = NULL;
+    size_t matches = 0;
+    bool ok = true;
+    owner[0] = 0;
+    if (getifaddrs(&addrs)) {
+        fprintf(stderr, "Could not list host interfaces.\n");
+        return -1;
+    }
+    for (struct ifaddrs *ifa = addrs; ifa && ok; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!ifa->ifa_netmask || ifa->ifa_netmask->sa_family != AF_INET) continue;
+        if (!strcmp(ifa->ifa_name, user_bridge) || name_known(bridges_before, ifa->ifa_name)) continue;
+        struct sockaddr_in address, netmask;
+        memcpy(&address, ifa->ifa_addr, sizeof(address));
+        memcpy(&netmask, ifa->ifa_netmask, sizeof(netmask));
+        if (ntohl(address.sin_addr.s_addr) != expected_gateway || ntohl(netmask.sin_addr.s_addr) != 0xffffff00u) continue;
+        bool is_bridge = false;
+        if (!bridge_named(ifa->ifa_name, &is_bridge)) { ok = false; break; }
+        if (!is_bridge) continue;
+        if (matches && !strcmp(owner, ifa->ifa_name)) continue;
+        if (!matches && strlcpy(owner, ifa->ifa_name, owner_size) >= owner_size) { ok = false; break; }
+        matches++;
+    }
+    freeifaddrs(addrs);
+    if (!ok) {
+        fprintf(stderr, "Could not inspect temporary host bridges.\n");
+        return -1;
+    }
+    if (!matches) return 0;
+    if (matches != 1) {
+        fprintf(stderr, "Expected one temporary host bridge, found %zu.\n", matches);
+        return -1;
+    }
+    return 1;
+}
+/* 1 moved, 0 not on a bridge yet, -1 do not continue. Only a vmenet attached
+   solely to this child's temporary host bridge is moved. */
+static int move_vmenet(const char *user_bridge, const char *expected_owner, const char *member, const struct name_list *bridges_before, char *added) {
     char owner[IFNAMSIZ];
     struct name_list bridges = {0};
     size_t matches = 0;
     added[0] = 0;
     if (!vmenet_name(member)) {
         fprintf(stderr, "Refusing to move %s.\n", member); return -1;
+    }
+    if (!safe_name(expected_owner) || name_known(bridges_before, expected_owner) || !strcmp(expected_owner, user_bridge)) {
+        fprintf(stderr, "Refusing bridge name %s.\n", expected_owner); return -1;
     }
     if (!list_bridges(&bridges)) {
         fprintf(stderr, "Could not list bridges.\n"); return -1;
@@ -286,9 +331,8 @@ static int move_vmenet(const char *user_bridge, const char *member, const struct
         fprintf(stderr, "%s is a member of %zu bridges; expected one.\n", member, matches);
         return -1;
     }
-    if (!safe_name(owner)) { fprintf(stderr, "Refusing bridge name %s.\n", owner); return -1; }
-    if (name_known(bridges_before, owner)) {
-        fprintf(stderr, "Refusing to take %s from %s.\n", member, owner);
+    if (strcmp(owner, expected_owner)) {
+        fprintf(stderr, "Refusing to take %s from %s; expected %s.\n", member, owner, expected_owner);
         return -1;
     }
     if (!run_ifconfig(owner, "deletem", member)) {
@@ -335,7 +379,7 @@ int main(int argc, char **argv) {
     pid_t child = -1;
     pid_t owner = parse_pid(argv[4]), app = parse_pid(argv[5]);
     struct proc_bsdinfo owner_info, app_info;
-    struct name_list vmenet_before = {0}, bridges_before = {0};
+    struct name_list bridges_before = {0};
     char added[IFNAMSIZ] = {0};
     if (owner < 0 || app < 0 || !process_info(owner, &owner_info) ||
         !process_info(app, &app_info) || !owner_info.pbi_uid || owner_info.pbi_uid != app_info.pbi_uid) {
@@ -385,15 +429,16 @@ int main(int argc, char **argv) {
         }
     }
     char gateway_argument[64] = {0};
+    uint32_t host_gateway = 0;
     if (joining) {
         char gateway[32];
-        if (!choose_host_gateway(gateway, sizeof(gateway)) ||
+        if (!choose_host_gateway(gateway, sizeof(gateway), &host_gateway) ||
             snprintf(gateway_argument, sizeof(gateway_argument), "--vmnet-gateway=%s", gateway) >= (int)sizeof(gateway_argument)) {
             fprintf(stderr, "Could not choose a temporary host network address.\n"); goto finish;
         }
     }
-    if (joining && (!list_vmenets(&vmenet_before) || !list_bridges(&bridges_before))) {
-        fprintf(stderr, "Could not list vmenet interfaces.\n"); goto finish;
+    if (joining && !list_bridges(&bridges_before)) {
+        fprintf(stderr, "Could not list bridges.\n"); goto finish;
     }
     child = fork();
     if (child < 0) goto finish;
@@ -406,7 +451,7 @@ int main(int argc, char **argv) {
             execl(helper, helper, "--vmnet-mode=bridged", interface_argument, socket_path, (char *)NULL);
         _exit(127);
     }
-    bool ready = false, vmenet_seen = false;
+    bool ready = false, temp_bridge_seen = false;
     struct timespec started, now;
     clock_gettime(CLOCK_MONOTONIC, &started);
     while (!stopping && same_process(owner, &owner_info) && same_process(app, &app_info) && access(stop_path, F_OK)) {
@@ -418,33 +463,39 @@ int main(int argc, char **argv) {
         if (!ready && fstatat(directory, "network.sock", &statbuf, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(statbuf.st_mode)) {
             bool settled = true;
             if (joining) {
-                struct name_list now_list;
-                size_t found = 0;
-                char member[IFNAMSIZ] = {0};
+                char temp_bridge[IFNAMSIZ] = {0};
                 settled = false;
-                /* socket_vmnet binds network.sock before vmnet creates the interface. */
-                if (!list_vmenets(&now_list)) {
-                    fprintf(stderr, "Could not list vmenet interfaces.\n"); goto finish;
-                }
-                for (size_t i = 0; i < now_list.count; ++i) {
-                    bool seen = false;
-                    for (size_t j = 0; j < vmenet_before.count; ++j)
-                        if (!strcmp(now_list.names[i], vmenet_before.names[j])) seen = true;
-                    if (seen) continue;
-                    if (!vmenet_name(now_list.names[i])) {
-                        fprintf(stderr, "Refusing unexpected interface %s.\n", now_list.names[i]); goto finish;
+                /* socket_vmnet binds network.sock before vmnet creates the bridge and vmenet. */
+                int bridge_found = find_host_bridge(&bridges_before, interface, host_gateway, temp_bridge, sizeof(temp_bridge));
+                if (bridge_found < 0) goto finish;
+                if (bridge_found == 1) {
+                    struct name_list now_list;
+                    size_t found = 0;
+                    char member[IFNAMSIZ] = {0};
+                    temp_bridge_seen = true;
+                    if (!list_vmenets(&now_list)) {
+                        fprintf(stderr, "Could not list vmenet interfaces.\n"); goto finish;
                     }
-                    if (!found) memcpy(member, now_list.names[i], IFNAMSIZ);
-                    found++;
-                }
-                if (found > 1) {
-                    fprintf(stderr, "Expected one new vmenet interface, found %zu.\n", found); goto finish;
-                }
-                if (found == 1) {
-                    vmenet_seen = true;
-                    int moved = move_vmenet(interface, member, &bridges_before, added);
-                    if (moved < 0) goto finish;
-                    if (moved == 1) settled = true;
+                    for (size_t i = 0; i < now_list.count; ++i) {
+                        int membership = member_of(temp_bridge, now_list.names[i]);
+                        if (membership < 0) {
+                            fprintf(stderr, "Could not inspect %s.\n", temp_bridge); goto finish;
+                        }
+                        if (!membership) continue;
+                        if (!vmenet_name(now_list.names[i])) {
+                            fprintf(stderr, "Refusing unexpected interface %s.\n", now_list.names[i]); goto finish;
+                        }
+                        if (!found) memcpy(member, now_list.names[i], IFNAMSIZ);
+                        found++;
+                    }
+                    if (found > 1) {
+                        fprintf(stderr, "Expected one vmenet interface on %s, found %zu.\n", temp_bridge, found); goto finish;
+                    }
+                    if (found == 1) {
+                        int moved = move_vmenet(interface, temp_bridge, member, &bridges_before, added);
+                        if (moved < 0) goto finish;
+                        if (moved == 1) settled = true;
+                    }
                 }
             }
             if (settled) {
@@ -458,7 +509,7 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (!ready && now.tv_sec - started.tv_sec > 15) {
             fprintf(stderr, joining
-                ? (vmenet_seen ? "The new vmenet interface did not join a bridge.\n" : "No new vmenet interface appeared.\n")
+                ? (temp_bridge_seen ? "No vmenet interface joined the temporary bridge.\n" : "The temporary host bridge did not appear.\n")
                 : "The bridge did not become ready.\n");
             goto finish;
         }

@@ -44,7 +44,7 @@ By default, Omarchy shares the Mac's connection (NAT). **Bridged** gives Omarchy
 
 **Join an existing network** attaches Omarchy to a bridge interface already present on your Mac without changing your Mac's Wi-Fi or Ethernet.
 
-- Choose an active bridge with an IPv4 address, then pick either Automatic (DHCP) or a manual IPv4 address, prefix, gateway, and optional DNS servers.
+- Choose an active bridge with an IPv4 address, then pick either Automatic (DHCP) or a manual IPv4 address, prefix, optional gateway, and optional DNS servers.
 - Like bridged mode, joining requires one-time networking helper approval, disables saved port forwards, keeps a stable MAC address, and makes SSH from that network a separate opt-in.
 - If the saved bridge is missing, inactive, or has no address when Omarchy starts, Omarchy starts offline rather than switching to NAT or another adapter.
 

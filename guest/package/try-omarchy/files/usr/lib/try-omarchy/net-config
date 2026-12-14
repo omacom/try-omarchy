@@ -70,19 +70,27 @@ if [[ $seen == 0 || $value == dhcp ]]; then
   exit 0
 fi
 
-[[ $value =~ ^[0-9.]+/[0-9]+,[0-9.]+(,[0-9.]+)*$ ]] || die "malformed tryomarchy.net"
+[[ $value =~ ^[0-9.]+/[0-9]+(,[0-9.]+(,[0-9.]+)*|,(,[0-9.]+)+)?$ ]] || die "malformed tryomarchy.net"
 ip=${value%%/*}
 rest=${value#*/}
-prefix=${rest%%,*}
-rest=${rest#*,}
-gateway=${rest%%,*}
 if [[ $rest == *,* ]]; then
-  dns_csv=${rest#*,}
+  prefix=${rest%%,*}
+  rest=${rest#*,}
+  gateway=${rest%%,*}
+  if [[ $rest == *,* ]]; then
+    dns_csv=${rest#*,}
+  else
+    dns_csv=
+  fi
 else
+  prefix=$rest
+  gateway=
   dns_csv=
 fi
 valid_ipv4 "$ip" || die "malformed tryomarchy.net"
-valid_ipv4 "$gateway" || die "malformed tryomarchy.net"
+if [[ -n $gateway ]]; then
+  valid_ipv4 "$gateway" || die "malformed tryomarchy.net"
+fi
 [[ $prefix =~ ^([1-9]|[12][0-9]|30)$ ]] || die "prefix outside 1-30"
 
 dns_list=()
@@ -99,21 +107,23 @@ if [[ -n $dns_csv ]]; then
 fi
 
 ip_int=$(ip_to_int "$ip")
-gateway_int=$(ip_to_int "$gateway")
 mask=$(( (0xffffffff << (32 - prefix)) & 0xffffffff ))
 network=$(( ip_int & mask ))
 broadcast=$(( network | (0xffffffff ^ mask) ))
 if (( ip_int == network || ip_int == broadcast )); then
   die "address is the network or broadcast address"
 fi
-if (( gateway_int == network || gateway_int == broadcast )); then
-  die "gateway is the network or broadcast address"
-fi
-if (( ip_int == gateway_int )); then
-  die "address equals the gateway"
-fi
-if (( (gateway_int & mask) != network )); then
-  die "gateway is outside the subnet"
+if [[ -n $gateway ]]; then
+  gateway_int=$(ip_to_int "$gateway")
+  if (( gateway_int == network || gateway_int == broadcast )); then
+    die "gateway is the network or broadcast address"
+  fi
+  if (( ip_int == gateway_int )); then
+    die "address equals the gateway"
+  fi
+  if (( (gateway_int & mask) != network )); then
+    die "gateway is outside the subnet"
+  fi
 fi
 
 if [[ -n ${TRY_OMARCHY_UDEVADM:-} || $sysfs == /sys/class/net ]] && command -v "$udevadm" >/dev/null 2>&1; then
@@ -131,6 +141,11 @@ while true; do
   sleep 0.2
 done
 
+address_line="address1=${ip}/${prefix}"
+if [[ -n $gateway ]]; then
+  address_line+=",${gateway}"
+fi
+
 umask 077
 install -d -m 0755 "${connection%/*}"
 tmp=${connection}.tmp
@@ -145,7 +160,7 @@ tmp=${connection}.tmp
     '' \
     '[ipv4]' \
     'method=manual' \
-    "address1=${ip}/${prefix},${gateway}"
+    "$address_line"
   if [[ -n $dns_value ]]; then
     printf 'dns=%s\n' "$dns_value"
   fi

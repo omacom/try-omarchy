@@ -286,7 +286,10 @@ join_network_token() {
   case ${QEMU_NETWORK_ADDRESSING:-} in
     dhcp) token=tryomarchy.net=dhcp ;;
     manual)
-      token="tryomarchy.net=${QEMU_NETWORK_ADDRESS}/${QEMU_NETWORK_PREFIX},${QEMU_NETWORK_GATEWAY}"
+      token="tryomarchy.net=${QEMU_NETWORK_ADDRESS}/${QEMU_NETWORK_PREFIX}"
+      if [[ -n ${QEMU_NETWORK_GATEWAY:-} || -n ${QEMU_NETWORK_DNS:-} ]]; then
+        token+=",${QEMU_NETWORK_GATEWAY:-}"
+      fi
       if [[ -n ${QEMU_NETWORK_DNS:-} ]]; then
         IFS=',' read -r -a servers <<<"$QEMU_NETWORK_DNS"
         for dns in "${servers[@]}"; do
@@ -296,7 +299,7 @@ join_network_token() {
       ;;
     *) fail "join addressing must be DHCP or manual" ;;
   esac
-  [[ $token != *[[:space:]]* && $token =~ ^tryomarchy\.net=(dhcp|[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2},[0-9]{1,3}(\.[0-9]{1,3}){3}(,[0-9]{1,3}(\.[0-9]{1,3}){3})*)$ ]] ||
+  [[ $token != *[[:space:]]* && $token =~ ^tryomarchy\.net=(dhcp|[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}(,[0-9]{1,3}(\.[0-9]{1,3}){3}(,[0-9]{1,3}(\.[0-9]{1,3}){3})*|,(,[0-9]{1,3}(\.[0-9]{1,3}){3})+)?)$ ]] ||
     fail "join network token is not a printable credential"
   printf '%s\n' "$token"
 }

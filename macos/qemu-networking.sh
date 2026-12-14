@@ -25,20 +25,24 @@ qemu_network_dns_list_ok() { # comma-separated IPv4
   done
 }
 
-# The guest address is a host on the gateway's subnet. The bridge's own address
-# is rejected by the app; this launcher cannot see it.
-qemu_network_manual_consistent() { # address prefix gateway
-  local address=$1 prefix=$2 gateway=$3
+# The guest address is a host on its subnet, and any gateway is another host on
+# the same subnet. The bridge's own address is rejected by the app; this
+# launcher cannot see it.
+qemu_network_manual_consistent() { # address prefix [gateway]
+  local address=$1 prefix=$2 gateway=${3:-}
   local address_int gateway_int shift mask network broadcast
   [[ $prefix =~ ^([1-9]|[12][0-9]|30)$ ]] || return 1
   address_int=$(qemu_network_ipv4_integer "$address") || return 1
-  gateway_int=$(qemu_network_ipv4_integer "$gateway") || return 1
   shift=$((32 - prefix))
   mask=$(( (0xffffffff << shift) & 0xffffffff ))
   network=$((address_int & mask))
   broadcast=$((network | (mask ^ 0xffffffff)))
-  (( (gateway_int & mask) == network )) || return 1
-  (( address_int != network && address_int != broadcast && gateway_int != network && gateway_int != broadcast && address_int != gateway_int )) || return 1
+  (( address_int != network && address_int != broadcast )) || return 1
+  if [[ -n $gateway ]]; then
+    gateway_int=$(qemu_network_ipv4_integer "$gateway") || return 1
+    (( (gateway_int & mask) == network )) || return 1
+    (( gateway_int != network && gateway_int != broadcast && address_int != gateway_int )) || return 1
+  fi
 }
 
 qemu_network_validate() {
@@ -64,7 +68,7 @@ qemu_network_validate() {
       dhcp) ;;
       manual)
         qemu_network_manual_consistent "$QEMU_NETWORK_ADDRESS" "$QEMU_NETWORK_PREFIX" "$QEMU_NETWORK_GATEWAY" ||
-          fail 'Join address, prefix, and gateway must be one IPv4 subnet.'
+          fail 'Join address, prefix, and any gateway must be one IPv4 subnet.'
         if [[ -n $QEMU_NETWORK_DNS ]]; then
           qemu_network_dns_list_ok "$QEMU_NETWORK_DNS" ||
             fail 'Join DNS must be a comma-separated list of IPv4 addresses.'
