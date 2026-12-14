@@ -18,10 +18,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PATCHES = ROOT / "macos/patches"
 QEMU_VIDEO_PATCH = PATCHES / "qemu-virgl-video.patch"
 VIRGL_VT_PATCH = PATCHES / "virgl-videotoolbox.patch"
+VIRGL_TEX_SWIZZLE_PATCH = PATCHES / "virgl-tex-swizzle-writemask.patch"
 BUILDER = ROOT / "macos/build-qemu-gpu-runtime.sh"
 PREPARER = ROOT / "macos/prepare-qemu-gpu-runtime.sh"
 REGRESSIONS = ROOT / "macos/Tests/virgl/run-regressions.py"
 VT_C_TEST = ROOT / "macos/Tests/virgl/test-videotoolbox-video.c"
+TEX_SWIZZLE_C_TEST = ROOT / "macos/Tests/virgl/test-tex-swizzle-writemask.c"
 
 FRAMEWORKS = ("VideoToolbox", "CoreMedia", "CoreVideo", "IOSurface", "OpenGL")
 
@@ -348,6 +350,32 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertTrue(VT_C_TEST.is_file())
         regressions = REGRESSIONS.read_text(encoding="utf-8")
         self.assertIn('run_test("test-videotoolbox-video", "vrend_renderer.c")', regressions)
+
+    def test_builder_pins_applies_and_tests_tex_swizzle_writemask_patch(self) -> None:
+        self.assertTrue(VIRGL_TEX_SWIZZLE_PATCH.is_file())
+        self.assertTrue(TEX_SWIZZLE_C_TEST.is_file())
+        builder = BUILDER.read_text(encoding="utf-8")
+
+        variable = "virgl_tex_swizzle_writemask_patch"
+        self.assertIn(f'{variable}="$native_dir/patches/{VIRGL_TEX_SWIZZLE_PATCH.name}"', builder)
+        pinned = re.search(rf"^{variable}_sha256=([a-f0-9]{{64}})$", builder, re.M)
+        self.assertIsNotNone(pinned, variable)
+        self.assertEqual(
+            hashlib.sha256(VIRGL_TEX_SWIZZLE_PATCH.read_bytes()).hexdigest(),
+            pinned.group(1),
+            VIRGL_TEX_SWIZZLE_PATCH.name,
+        )
+        self.assertIn(f'"${variable}" "${variable}_sha256"', builder)
+        self.assertIn(f'patch -d "$virgl_source" -p1 -f -i "${variable}"', builder)
+
+        virgl_applied = re.findall(r'^patch -d "\$virgl_source" -p1 -f -i "\$(\w+)"$', builder, re.M)
+        self.assertLess(
+            virgl_applied.index("virgl_videotoolbox_patch"),
+            virgl_applied.index(variable),
+        )
+
+        regressions = REGRESSIONS.read_text(encoding="utf-8")
+        self.assertIn('run_test("test-tex-swizzle-writemask", "vrend_shader.c")', regressions)
 
     def test_qemu_patch_and_runtime_scripts_share_opt_in_contract(self) -> None:
         patch_text = QEMU_VIDEO_PATCH.read_text(encoding="utf-8")

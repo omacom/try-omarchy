@@ -100,6 +100,7 @@ virgl_native_patch="$native_dir/patches/virgl-native-opengl.patch"
 virgl_upload_flush_patch="$native_dir/patches/virgl-ctx0-upload-flush.patch"
 virgl_core_profile_bit_patch="$native_dir/patches/virgl-core-profile-bit.patch"
 virgl_videotoolbox_patch="$native_dir/patches/virgl-videotoolbox.patch"
+virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writemask.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
 pinned_bottles="$native_dir/pinned-runtime-bottles.sh"
 
@@ -139,6 +140,7 @@ virgl_native_patch_sha256=692ed73cf88780b4c0e04c56e3cfb21cec761768dea909d755624e
 virgl_upload_flush_patch_sha256=e5de1617bfeeb2e0ea0fa5cc5c4192f34c896c86efc51e0f68cfa14057afcac0
 virgl_core_profile_bit_patch_sha256=4a701285eaa7c1139167369bd9574d8cbb9ed477c165ec420d5f431f03dc672d
 virgl_videotoolbox_patch_sha256=551d0806d4c4b378d487e2a25bbe6e789b14be4786bb63a864c8f7a058deff56
+virgl_tex_swizzle_writemask_patch_sha256=27a6e8e23d0540455f6df69a6524e4114a7b317e829ef207bd791f3732e5d4c8
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
 usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa47373b00ae697ec
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
@@ -328,6 +330,8 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing VirGL video acceleration patch: $virgl_video_patch"
 [[ -f $virgl_videotoolbox_patch && ! -L $virgl_videotoolbox_patch ]] || \
   die "missing VideoToolbox video acceleration patch: $virgl_videotoolbox_patch"
+[[ -f $virgl_tex_swizzle_writemask_patch && ! -L $virgl_tex_swizzle_writemask_patch ]] || \
+  die "missing TEX swizzle writemask patch: $virgl_tex_swizzle_writemask_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
 if [[ -n $archive_cache ]]; then
@@ -764,6 +768,8 @@ verify_file_sha "Core profile capability bit patch" "$virgl_core_profile_bit_pat
 patch -d "$virgl_source" -p1 -f -i "$virgl_core_profile_bit_patch"
 verify_file_sha "VideoToolbox video acceleration patch" "$virgl_videotoolbox_patch" "$virgl_videotoolbox_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_videotoolbox_patch"
+verify_file_sha "TEX swizzle writemask patch" "$virgl_tex_swizzle_writemask_patch" "$virgl_tex_swizzle_writemask_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_tex_swizzle_writemask_patch"
 virgl_build="$virgl_source/build"
 meson="$tool_root/$meson_root/meson.py"
 # Optimize the graphics command path while retaining assertions and diagnostics.
