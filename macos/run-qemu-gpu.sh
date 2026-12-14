@@ -551,14 +551,16 @@ esac
 if [[ -n $gpu_video ]]; then
   LC_ALL=C grep -aFq 'virgl video acceleration' "$qemu_bin" ||
     fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
-  if command -v otool >/dev/null 2>&1; then
-    for virgl_lib in "$resources_dir/runtime/lib"/libvirglrenderer*.dylib; do
-      [[ -f $virgl_lib ]] || continue
-      virgl_links=$(otool -L "$virgl_lib" 2>/dev/null) || virgl_links=""
-      [[ $virgl_links == *VideoToolbox.framework* ]] ||
-        fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
-    done
-  fi
+  virgl_video_linked=0
+  for virgl_lib in "$resources_dir/runtime/lib"/libvirglrenderer*.dylib; do
+    [[ -f $virgl_lib ]] || continue
+    if LC_ALL=C grep -aFq 'VideoToolbox.framework' "$virgl_lib"; then
+      virgl_video_linked=1
+      break
+    fi
+  done
+  ((virgl_video_linked)) ||
+    fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
 fi
 
 open_storage

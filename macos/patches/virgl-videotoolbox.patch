@@ -184,10 +184,10 @@ index e954559..1900dc3 100644
      struct virgl_video_dma_buf_plane {
 diff --git a/src/vrend/virgl_video_vt.c b/src/vrend/virgl_video_vt.c
 new file mode 100644
-index 0000000..075f09c
+index 0000000..94e4545
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt.c
-@@ -0,0 +1,1551 @@
+@@ -0,0 +1,1563 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -787,6 +787,7 @@ index 0000000..075f09c
 +    codec->dec_session = session;
 +    codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
 +    codec->dec_is_16bit = want_16bit;
++    memset(&codec->hevc_rps, 0, sizeof(codec->hevc_rps));
 +    return 0;
 +}
 +
@@ -897,6 +898,17 @@ index 0000000..075f09c
 +    } else {
 +        const uint8_t *ptrs[3];
 +        size_t sizes[3];
++        bool is_irap = false;
++
++        if (vt_parse_hevc_first_vcl_slice(codec->frame_avcc_buf,
++                                          codec->frame_avcc_len,
++                                          NULL,
++                                          NULL, &is_irap,
++                                          NULL, NULL) != 0)
++            is_irap = (codec->frame_desc.h265.IDRPicFlag ||
++                       codec->frame_desc.h265.RAPPicFlag);
++        if (is_irap)
++            memset(&codec->hevc_rps, 0, sizeof(codec->hevc_rps));
 +
 +        if (vt_synthesize_hevc_param_sets(&codec->frame_desc.h265,
 +                                          codec->profile,
@@ -3719,7 +3731,7 @@ index 02dfdfd..779fa0c 100644
  
     vrend_destroy_context(vrend_state.ctx0);
 diff --git a/src/vrend/vrend_video.c b/src/vrend/vrend_video.c
-index 57341d8..3de8a96 100644
+index 57341d8..64a821d 100644
 --- a/src/vrend/vrend_video.c
 +++ b/src/vrend/vrend_video.c
 @@ -66,6 +66,15 @@
@@ -4180,7 +4192,7 @@ index 57341d8..3de8a96 100644
 +                GLint dy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
 +                GLint dy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
 +
-+                while (glGetError() != GL_NO_ERROR) {}
++                for (unsigned err_i = 0; err_i < 64 && glGetError() != GL_NO_ERROR; err_i++) {}
 +                glBlitFramebuffer(0, 0, copy_w, copy_h,
 +                                  0, dy0, copy_w, dy1,
 +                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -4348,7 +4360,7 @@ index 57341d8..3de8a96 100644
 +                GLint sy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
 +                GLint sy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
 +
-+                while (glGetError() != GL_NO_ERROR) {}
++                for (unsigned err_i = 0; err_i < 64 && glGetError() != GL_NO_ERROR; err_i++) {}
 +                glBlitFramebuffer(0, sy0, copy_w, sy1,
 +                                  0, 0, copy_w, copy_h,
 +                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);

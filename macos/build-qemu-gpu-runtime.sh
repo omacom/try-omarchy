@@ -138,7 +138,7 @@ virgl_video_patch_sha256=d7682253994826b551cf840f66f7eca67d24feffde71a7379c9b44a
 virgl_native_patch_sha256=692ed73cf88780b4c0e04c56e3cfb21cec761768dea909d755624e07d82fc60c
 virgl_upload_flush_patch_sha256=e5de1617bfeeb2e0ea0fa5cc5c4192f34c896c86efc51e0f68cfa14057afcac0
 virgl_core_profile_bit_patch_sha256=4a701285eaa7c1139167369bd9574d8cbb9ed477c165ec420d5f431f03dc672d
-virgl_videotoolbox_patch_sha256=eb47809feb747b67a9dbbf489eec17291e58e8c9885c03f29a2ef10a0b7ba097
+virgl_videotoolbox_patch_sha256=551d0806d4c4b378d487e2a25bbe6e789b14be4786bb63a864c8f7a058deff56
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
 usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa47373b00ae697ec
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
@@ -789,7 +789,11 @@ env DYLD_LIBRARY_PATH="$private_libraries" \
     -lobjc \
     "-Wl,-rpath,$epoxy_root/lib" "-Wl,-rpath,$angle_root/lib"
 # Probe real format-selection code with controlled GL availability and failures.
-env DYLD_LIBRARY_PATH="$private_libraries" \
+require_vt=${OMARCHY_REQUIRE_VT:-}
+if [[ -z $require_vt && $(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 1) == 0 ]]; then
+  require_vt=1
+fi
+env DYLD_LIBRARY_PATH="$private_libraries" OMARCHY_REQUIRE_VT="${require_vt:-0}" \
   python3 "$native_dir/Tests/virgl/run-regressions.py" \
     "$virgl_build" "$work_dir/virgl-regressions" -- \
     "-L$epoxy_root/lib" -lepoxy \
