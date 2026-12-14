@@ -1,0 +1,4235 @@
+diff --git c/meson.build i/meson.build
+index 5cf89e7..ced7373 100644
+--- c/meson.build
++++ i/meson.build
+@@ -135,7 +135,7 @@ if with_drm_renderers
+   conf_data.set('ENABLE_DRM', 1)
+ endif
+ 
+-libdrm_dep = dependency('libdrm', version : '>=2.4.50', required: with_drm_renderers or get_option('video'))
++libdrm_dep = dependency('libdrm', version : '>=2.4.50', required: with_drm_renderers or (get_option('video') and not with_host_darwin))
+ libdrm_amdgpu_dep = dependency('libdrm_amdgpu', version : '>=2.4.121', required: with_drm_amdgpu)
+ conf_data.set('ENABLE_LIBDRM', libdrm_dep.found())
+ drm_uapi_dep = declare_dependency(
+@@ -407,12 +407,17 @@ endif
+ 
+ with_video = get_option('video')
+ if with_video
+-  if not have_egl
+-     error('video require EGL, but it is not available')
++  if with_host_darwin
++    conf_data.set('ENABLE_VIDEO', 1)
++    videotoolbox_dep = dependency('appleframeworks', modules : ['VideoToolbox', 'CoreMedia', 'CoreVideo', 'IOSurface', 'OpenGL', 'CoreFoundation'])
++  else
++    if not have_egl
++       error('video require EGL, but it is not available')
++    endif
++    conf_data.set('ENABLE_VIDEO', 1)
++    libva_dep = dependency('libva')
++    libvadrm_dep = dependency('libva-drm')
+   endif
+-  conf_data.set('ENABLE_VIDEO', 1)
+-  libva_dep = dependency('libva')
+-  libvadrm_dep = dependency('libva-drm')
+ endif
+ 
+ with_tests = get_option('tests')
+diff --git c/src/gallium/include/pipe/p_video_enums.h i/src/gallium/include/pipe/p_video_enums.h
+index f785352..01bead3 100644
+--- c/src/gallium/include/pipe/p_video_enums.h
++++ i/src/gallium/include/pipe/p_video_enums.h
+@@ -51,8 +51,6 @@ enum pipe_video_profile
+    PIPE_VIDEO_PROFILE_MPEG1,
+    PIPE_VIDEO_PROFILE_MPEG2_SIMPLE,
+    PIPE_VIDEO_PROFILE_MPEG2_MAIN,
+-   PIPE_VIDEO_PROFILE_MPEG4_SIMPLE,
+-   PIPE_VIDEO_PROFILE_MPEG4_ADVANCED_SIMPLE,
+    PIPE_VIDEO_PROFILE_VC1_SIMPLE,
+    PIPE_VIDEO_PROFILE_VC1_MAIN,
+    PIPE_VIDEO_PROFILE_VC1_ADVANCED,
+@@ -68,11 +66,15 @@ enum pipe_video_profile
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL,
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_12,
++   PIPE_VIDEO_PROFILE_HEVC_MAIN10_444,
++   PIPE_VIDEO_PROFILE_HEVC_MAIN_422,
++   PIPE_VIDEO_PROFILE_HEVC_MAIN10_422,
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_444,
+    PIPE_VIDEO_PROFILE_JPEG_BASELINE,
+    PIPE_VIDEO_PROFILE_VP9_PROFILE0,
+    PIPE_VIDEO_PROFILE_VP9_PROFILE2,
+    PIPE_VIDEO_PROFILE_AV1_MAIN,
++   PIPE_VIDEO_PROFILE_AV1_PROFILE2,
+    PIPE_VIDEO_PROFILE_MAX
+ };
+ 
+@@ -138,7 +140,8 @@ enum pipe_video_entrypoint
+    PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+    PIPE_VIDEO_ENTRYPOINT_IDCT,
+    PIPE_VIDEO_ENTRYPOINT_MC,
+-   PIPE_VIDEO_ENTRYPOINT_ENCODE
++   PIPE_VIDEO_ENTRYPOINT_ENCODE,
++   PIPE_VIDEO_ENTRYPOINT_PROCESSING
+ };
+ 
+ #if defined(__cplusplus)
+diff --git c/src/meson.build i/src/meson.build
+index 951f48e..fea4205 100644
+--- c/src/meson.build
++++ i/src/meson.build
+@@ -172,6 +172,12 @@ video_sources = [
+    'vrend/vrend_video.c',
+ ]
+ 
++video_darwin_sources = [
++   'vrend/virgl_video_vt.c',
++   'vrend/virgl_video_vt_syntax.c',
++   'vrend/vrend_video.c',
++]
++
+ virgl_depends = [
+    gallium_dep,
+    epoxy_dep,
+@@ -254,8 +260,13 @@ if with_render_server_worker == 'thread'
+ endif
+ 
+ if with_video
+-  virgl_sources += video_sources
+-  virgl_depends += [libva_dep, libvadrm_dep]
++  if with_host_darwin
++    virgl_sources += video_darwin_sources
++    virgl_depends += [videotoolbox_dep]
++  else
++    virgl_sources += video_sources
++    virgl_depends += [libva_dep, libvadrm_dep]
++  endif
+ endif
+ 
+ if with_host_windows
+diff --git c/src/vrend/virgl_video.c i/src/vrend/virgl_video.c
+index dc1e8cd..aeaac7b 100644
+--- c/src/vrend/virgl_video.c
++++ i/src/vrend/virgl_video.c
+@@ -132,9 +132,8 @@ static enum pipe_video_profile pipe_profile_from_va(VAProfile profile)
+    case VAProfileMPEG2Main:
+       return PIPE_VIDEO_PROFILE_MPEG2_MAIN;
+    case VAProfileMPEG4Simple:
+-      return PIPE_VIDEO_PROFILE_MPEG4_SIMPLE;
+    case VAProfileMPEG4AdvancedSimple:
+-      return PIPE_VIDEO_PROFILE_MPEG4_ADVANCED_SIMPLE;
++      return PIPE_VIDEO_PROFILE_UNKNOWN;
+    case VAProfileVC1Simple:
+       return PIPE_VIDEO_PROFILE_VC1_SIMPLE;
+    case VAProfileVC1Main:
+@@ -224,10 +223,6 @@ static VAProfile va_profile_from_pipe(enum pipe_video_profile profile)
+       return VAProfileMPEG2Simple;
+    case PIPE_VIDEO_PROFILE_MPEG2_MAIN:
+       return VAProfileMPEG2Main;
+-   case PIPE_VIDEO_PROFILE_MPEG4_SIMPLE:
+-      return VAProfileMPEG4Simple;
+-   case PIPE_VIDEO_PROFILE_MPEG4_ADVANCED_SIMPLE:
+-      return VAProfileMPEG4AdvancedSimple;
+    case PIPE_VIDEO_PROFILE_VC1_SIMPLE:
+       return VAProfileVC1Simple;
+    case PIPE_VIDEO_PROFILE_VC1_MAIN:
+@@ -259,7 +254,11 @@ static VAProfile va_profile_from_pipe(enum pipe_video_profile profile)
+    case PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE:
+    case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
+    case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
++   case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
++   case PIPE_VIDEO_PROFILE_HEVC_MAIN_422:
++   case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+    case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
++   case PIPE_VIDEO_PROFILE_AV1_PROFILE2:
+    case PIPE_VIDEO_PROFILE_UNKNOWN:
+       return VAProfileNone;
+    default:
+diff --git c/src/vrend/virgl_video.h i/src/vrend/virgl_video.h
+index e954559..2e23807 100644
+--- c/src/vrend/virgl_video.h
++++ i/src/vrend/virgl_video.h
+@@ -87,6 +87,10 @@ struct virgl_video_dma_buf {
+     uint32_t width;
+     uint32_t height;
+     uint32_t flags;
++#ifdef __APPLE__
++    void *iosurface;
++    bool is_16bit;
++#endif
+ 
+     uint32_t num_planes;
+     struct virgl_video_dma_buf_plane {
+diff --git c/src/vrend/virgl_video_vt.c i/src/vrend/virgl_video_vt.c
+new file mode 100644
+index 0000000..cac3de6
+--- /dev/null
++++ i/src/vrend/virgl_video_vt.c
+@@ -0,0 +1,1458 @@
++/**************************************************************************
++ *
++ * Copyright (C) 2026 Omarchy
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++#ifndef GL_SILENCE_DEPRECATION
++#define GL_SILENCE_DEPRECATION 1
++#endif
++
++#include <limits.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreMedia/CoreMedia.h>
++#include <CoreVideo/CoreVideo.h>
++#include <IOSurface/IOSurface.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++#include "pipe/p_video_state.h"
++#include "util/u_formats.h"
++#include "util/u_math.h"
++#include "virgl_hw.h"
++#include "virgl_util.h"
++#include "virgl_video.h"
++#include "virgl_video_hw.h"
++#include "virgl_video_vt_syntax.h"
++#include "vrend_debug.h"
++
++#define VIRGL_VIDEO_VT_ALLOW_SW_CAPS (1u << 0)
++
++struct virgl_video_buffer {
++    uint32_t id;
++    enum pipe_format format;
++    uint32_t width;
++    uint32_t height;
++    bool interlaced;
++    struct virgl_video_dma_buf dmabuf;
++    void *opaque;
++};
++
++struct virgl_video_codec {
++    enum pipe_video_profile profile;
++    enum pipe_video_entrypoint entrypoint;
++    enum pipe_video_chroma_format chroma_format;
++    uint32_t level;
++    uint32_t width;
++    uint32_t height;
++    uint32_t max_references;
++    void *opaque;
++
++    struct virgl_video_buffer *current_buffer;
++    int64_t frame_index;
++
++    uint8_t *frame_avcc_buf;
++    size_t frame_avcc_len;
++    size_t frame_avcc_cap;
++    union virgl_picture_desc frame_desc;
++    bool frame_has_desc;
++
++    VTDecompressionSessionRef dec_session;
++    CMVideoFormatDescriptionRef dec_fmt;
++    bool dec_is_16bit;
++    struct vt_hevc_rps_state hevc_rps;
++    uint8_t last_vps[256];
++    size_t last_vps_len;
++    uint8_t last_sps[VT_MAX_PARAM_SET_BYTES];
++    size_t last_sps_len;
++    uint8_t last_pps[VT_MAX_PARAM_SET_BYTES];
++    size_t last_pps_len;
++
++    VTCompressionSessionRef enc_session;
++    CMFormatDescriptionRef enc_last_fmt;
++    CVPixelBufferRef enc_pending_pb;
++    union virgl_picture_desc enc_desc;
++    bool enc_has_desc;
++    uint32_t enc_width;
++    uint32_t enc_height;
++    OSType enc_pix_fmt;
++    bool enc_is_16bit;
++    int32_t enc_fps_int;
++    CFStringRef enc_ycbcr_matrix;
++    CFStringRef enc_color_primaries;
++    CFStringRef enc_transfer_fn;
++};
++
++struct vt_decode_frame_ctx {
++    CVPixelBufferRef pixel_buffer;
++    OSStatus status;
++};
++
++struct vt_encode_frame_ctx {
++    struct virgl_video_codec *codec;
++    bool force_param_sets;
++    bool ok;
++    uint8_t *annexb_buf;
++    size_t annexb_len;
++};
++
++static bool vt_initialized = false;
++static unsigned int vt_init_flags = 0;
++static struct virgl_video_callbacks *vt_callbacks = NULL;
++static uint32_t vt_active_codecs = 0;
++static uint32_t vt_active_buffers = 0;
++static uint32_t vt_next_buffer_id = 1;
++
++static void vt_release_cf(CFTypeRef ref)
++{
++    if (ref)
++        CFRelease(ref);
++}
++
++static void vt_destroy_dec_session(struct virgl_video_codec *codec)
++{
++    if (codec->dec_session) {
++        VTDecompressionSessionInvalidate(codec->dec_session);
++        CFRelease(codec->dec_session);
++        codec->dec_session = NULL;
++    }
++    if (codec->dec_fmt) {
++        CFRelease(codec->dec_fmt);
++        codec->dec_fmt = NULL;
++    }
++    codec->last_vps_len = 0;
++    codec->last_sps_len = 0;
++    codec->last_pps_len = 0;
++}
++
++static void vt_destroy_enc_session(struct virgl_video_codec *codec)
++{
++    if (codec->enc_pending_pb) {
++        CVPixelBufferRelease(codec->enc_pending_pb);
++        codec->enc_pending_pb = NULL;
++    }
++    if (codec->enc_session) {
++        VTCompressionSessionInvalidate(codec->enc_session);
++        CFRelease(codec->enc_session);
++        codec->enc_session = NULL;
++    }
++    if (codec->enc_last_fmt) {
++        CFRelease(codec->enc_last_fmt);
++        codec->enc_last_fmt = NULL;
++    }
++}
++
++int virgl_video_init(int drm_fd,
++                     struct virgl_video_callbacks *cbs,
++                     unsigned int flags)
++{
++    (void)drm_fd;
++    vt_callbacks = cbs;
++    vt_init_flags = flags;
++    vt_initialized = true;
++    return 0;
++}
++
++void virgl_video_destroy(void)
++{
++    vt_initialized = false;
++    vt_init_flags = 0;
++    vt_callbacks = NULL;
++}
++
++static void add_vcap_entry(union virgl_caps *caps,
++                           enum pipe_video_profile profile,
++                           enum pipe_video_entrypoint entrypoint,
++                           uint32_t max_level,
++                           uint32_t max_width,
++                           uint32_t max_height,
++                           enum pipe_format fmt)
++{
++    struct virgl_video_caps *vc;
++    uint32_t mbs;
++
++    if (caps->v2.num_video_caps >= ARRAY_SIZE(caps->v2.video_caps))
++        return;
++
++    vc = &caps->v2.video_caps[caps->v2.num_video_caps++];
++    memset(vc, 0, sizeof(*vc));
++    mbs = (max_width / 16u) * (max_height / 16u);
++    if (mbs > 65535u)
++        mbs = 65535u;
++
++    vc->profile = profile;
++    vc->entrypoint = entrypoint;
++    vc->max_level = max_level;
++    vc->stacked_frames = 0;
++    vc->max_width = max_width;
++    vc->max_height = max_height;
++    vc->prefered_format = fmt;
++    vc->max_macroblocks = mbs;
++    vc->npot_texture = 1;
++    vc->supports_progressive = 1;
++    vc->supports_interlaced = 0;
++    vc->prefers_interlaced = 0;
++    vc->max_temporal_layers = 0;
++}
++
++int virgl_video_fill_caps(union virgl_caps *caps)
++{
++    bool allow_sw;
++    bool h264_ok;
++    bool hevc_ok;
++
++    if (!caps)
++        return -1;
++
++    caps->v2.num_video_caps = 0;
++    if (!vt_initialized)
++        return 0;
++
++    allow_sw = (vt_init_flags & VIRGL_VIDEO_VT_ALLOW_SW_CAPS) != 0;
++    h264_ok = allow_sw || VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
++    hevc_ok = allow_sw || VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
++
++    if (h264_ok) {
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE,
++                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 52u,
++                       VT_H264_MAX_DIM, VT_H264_MAX_DIM, PIPE_FORMAT_NV12);
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
++                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 52u,
++                       VT_H264_MAX_DIM, VT_H264_MAX_DIM, PIPE_FORMAT_NV12);
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
++                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 52u,
++                       VT_H264_MAX_DIM, VT_H264_MAX_DIM, PIPE_FORMAT_NV12);
++    }
++
++    if (hevc_ok) {
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_HEVC_MAIN,
++                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 186u,
++                       VT_HEVC_MAX_WIDTH, VT_HEVC_MAX_DEC_HEIGHT, PIPE_FORMAT_NV12);
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
++                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 186u,
++                       VT_HEVC_MAX_WIDTH, VT_HEVC_MAX_DEC_HEIGHT, PIPE_FORMAT_P010);
++    }
++
++    if (h264_ok) {
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE,
++                       PIPE_VIDEO_ENTRYPOINT_ENCODE, 52u,
++                       VT_H264_MAX_DIM, VT_H264_MAX_DIM, PIPE_FORMAT_NV12);
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
++                       PIPE_VIDEO_ENTRYPOINT_ENCODE, 52u,
++                       VT_H264_MAX_DIM, VT_H264_MAX_DIM, PIPE_FORMAT_NV12);
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
++                       PIPE_VIDEO_ENTRYPOINT_ENCODE, 52u,
++                       VT_H264_MAX_DIM, VT_H264_MAX_DIM, PIPE_FORMAT_NV12);
++    }
++
++    if (hevc_ok) {
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_HEVC_MAIN,
++                       PIPE_VIDEO_ENTRYPOINT_ENCODE, 186u,
++                       VT_HEVC_MAX_WIDTH, VT_HEVC_MAX_ENC_HEIGHT, PIPE_FORMAT_NV12);
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
++                       PIPE_VIDEO_ENTRYPOINT_ENCODE, 186u,
++                       VT_HEVC_MAX_WIDTH, VT_HEVC_MAX_ENC_HEIGHT, PIPE_FORMAT_P010);
++    }
++
++    return 0;
++}
++
++struct virgl_video_codec *virgl_video_create_codec(
++        const struct virgl_video_create_codec_args *args)
++{
++    struct virgl_video_codec *codec;
++
++    if (!vt_initialized || !args)
++        return NULL;
++
++    if (vt_active_codecs >= VT_MAX_ACTIVE_CODECS)
++        return NULL;
++
++    if (args->chroma_format != PIPE_VIDEO_CHROMA_FORMAT_420 &&
++        args->chroma_format != PIPE_VIDEO_CHROMA_FORMAT_400 &&
++        args->chroma_format != PIPE_VIDEO_CHROMA_FORMAT_NONE) {
++        fprintf(stderr, "virgl_video_vt: create_codec unsupported chroma_format=%d\n",
++                (int)args->chroma_format);
++        return NULL;
++    }
++
++    if (!vt_validate_codec_args(args->profile, args->entrypoint,
++                                VT_CHROMA_FORMAT_420,
++                                args->width, args->height)) {
++        fprintf(stderr, "virgl_video_vt: create_codec rejected profile=%d ep=%d size=%ux%u\n",
++                (int)args->profile, (int)args->entrypoint, args->width, args->height);
++        return NULL;
++    }
++
++    codec = calloc(1, sizeof(*codec));
++    if (!codec)
++        return NULL;
++
++    codec->profile = args->profile;
++    codec->entrypoint = args->entrypoint;
++    codec->chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420;
++    codec->level = args->level;
++    codec->width = args->width;
++    codec->height = args->height;
++    codec->max_references = args->max_references;
++    codec->opaque = args->opaque;
++    codec->enc_fps_int = 30;
++
++    vt_active_codecs++;
++    fprintf(stderr, "virgl_video_vt: create_codec ok profile=%d ep=%d chroma=%d size=%ux%u\n",
++            (int)args->profile, (int)args->entrypoint, (int)args->chroma_format, args->width, args->height);
++    return codec;
++}
++
++void virgl_video_destroy_codec(struct virgl_video_codec *codec)
++{
++    if (!codec)
++        return;
++
++    vt_destroy_dec_session(codec);
++    vt_destroy_enc_session(codec);
++    free(codec->frame_avcc_buf);
++    free(codec);
++
++    if (vt_active_codecs > 0)
++        vt_active_codecs--;
++}
++
++enum pipe_video_profile virgl_video_codec_profile(
++        const struct virgl_video_codec *codec)
++{
++    return codec ? codec->profile : PIPE_VIDEO_PROFILE_UNKNOWN;
++}
++
++void *virgl_video_codec_opaque_data(struct virgl_video_codec *codec)
++{
++    return codec ? codec->opaque : NULL;
++}
++
++struct virgl_video_buffer *virgl_video_create_buffer(
++        const struct virgl_video_create_buffer_args *args)
++{
++    struct virgl_video_buffer *buf;
++
++    if (!vt_initialized || !args)
++        return NULL;
++
++    if (vt_active_buffers >= VT_MAX_ACTIVE_BUFFERS)
++        return NULL;
++
++    if (args->format != PIPE_FORMAT_NV12 && args->format != PIPE_FORMAT_P010)
++        return NULL;
++
++    if (!vt_validate_buffer_dims(args->width, args->height))
++        return NULL;
++
++    buf = calloc(1, sizeof(*buf));
++    if (!buf)
++        return NULL;
++
++    if (vt_next_buffer_id == 0 || vt_next_buffer_id == 0xffffffffu)
++        vt_next_buffer_id = 1;
++    buf->id = vt_next_buffer_id++;
++    buf->format = args->format;
++    buf->width = args->width;
++    buf->height = args->height;
++    buf->interlaced = args->interlaced;
++    buf->opaque = args->opaque;
++    buf->dmabuf.buf = buf;
++    buf->dmabuf.width = args->width;
++    buf->dmabuf.height = args->height;
++    buf->dmabuf.num_planes = 2;
++    buf->dmabuf.is_16bit = (args->format == PIPE_FORMAT_P010);
++
++    vt_active_buffers++;
++    return buf;
++}
++
++void virgl_video_destroy_buffer(struct virgl_video_buffer *buffer)
++{
++    if (!buffer)
++        return;
++
++    free(buffer);
++    if (vt_active_buffers > 0)
++        vt_active_buffers--;
++}
++
++uint32_t virgl_video_buffer_id(const struct virgl_video_buffer *buffer)
++{
++    return buffer ? buffer->id : 0xffffffffu;
++}
++
++void *virgl_video_buffer_opaque_data(struct virgl_video_buffer *buffer)
++{
++    return buffer ? buffer->opaque : NULL;
++}
++
++int virgl_video_begin_frame(struct virgl_video_codec *codec,
++                            struct virgl_video_buffer *target)
++{
++    if (!vt_initialized || !codec || !target)
++        return -1;
++
++    codec->current_buffer = target;
++    if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM) {
++        codec->frame_avcc_len = 0;
++        codec->frame_has_desc = false;
++    } else if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
++        if (codec->enc_pending_pb) {
++            CVPixelBufferRelease(codec->enc_pending_pb);
++            codec->enc_pending_pb = NULL;
++        }
++        codec->enc_has_desc = false;
++    } else {
++        return -1;
++    }
++
++    return 0;
++}
++
++int virgl_video_decode_bitstream(struct virgl_video_codec *codec,
++                                 struct virgl_video_buffer *target,
++                                 const union virgl_picture_desc *desc,
++                                 unsigned num_buffers,
++                                 const void * const *buffers,
++                                 const unsigned *sizes)
++{
++    if (!vt_initialized || !codec || !target || !desc)
++        return -1;
++
++    if (codec->entrypoint != PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
++        return -1;
++
++    if (desc->base.profile != PIPE_VIDEO_PROFILE_UNKNOWN &&
++        desc->base.profile != codec->profile)
++        return -1;
++
++    codec->current_buffer = target;
++    codec->frame_desc = *desc;
++    codec->frame_has_desc = true;
++
++    for (unsigned i = 0; i < num_buffers; i++) {
++        if (!buffers || !sizes || sizes[i] == 0)
++            continue;
++        if (!buffers[i] || sizes[i] > VT_MAX_BITSTREAM_BYTES)
++            return -1;
++        if (vt_annexb_to_length_prefixed((const uint8_t *)buffers[i],
++                                         sizes[i],
++                                         &codec->frame_avcc_buf,
++                                         &codec->frame_avcc_len,
++                                         &codec->frame_avcc_cap,
++                                         VT_MAX_BITSTREAM_BYTES) != 0)
++            return -1;
++    }
++
++    return 0;
++}
++
++static void vt_decompress_output_cb(void *decompressionOutputRefCon,
++                                    void *sourceFrameRefCon,
++                                    OSStatus status,
++                                    VTDecodeInfoFlags infoFlags,
++                                    CVImageBufferRef imageBuffer,
++                                    CMTime presentationTimeStamp,
++                                    CMTime presentationDuration)
++{
++    struct vt_decode_frame_ctx *fctx = sourceFrameRefCon;
++
++    (void)decompressionOutputRefCon;
++    (void)infoFlags;
++    (void)presentationTimeStamp;
++    (void)presentationDuration;
++
++    if (!fctx)
++        return;
++
++    fctx->status = status;
++    if (status == noErr && imageBuffer && !fctx->pixel_buffer)
++        fctx->pixel_buffer = CVPixelBufferRetain(imageBuffer);
++}
++
++static int vt_create_decompression_session(struct virgl_video_codec *codec,
++                                           CMVideoFormatDescriptionRef fmt,
++                                           bool want_16bit)
++{
++    OSType pix_fmt = want_16bit
++        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
++        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
++    int32_t pix_fmt_i32 = (int32_t)pix_fmt;
++    CFNumberRef pix_fmt_num = NULL;
++    CFDictionaryRef empty_ios_props = NULL;
++    CFDictionaryRef dest_attrs = NULL;
++    CFDictionaryRef dec_spec = NULL;
++    VTDecompressionSessionRef session = NULL;
++    VTDecompressionOutputCallbackRecord cb_rec = {
++        .decompressionOutputCallback = vt_decompress_output_cb,
++        .decompressionOutputRefCon = NULL,
++    };
++    OSStatus status;
++
++    pix_fmt_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type,
++                                 &pix_fmt_i32);
++    empty_ios_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
++                                         &kCFTypeDictionaryKeyCallBacks,
++                                         &kCFTypeDictionaryValueCallBacks);
++    if (!pix_fmt_num || !empty_ios_props) {
++        vt_release_cf(pix_fmt_num);
++        vt_release_cf(empty_ios_props);
++        return -1;
++    }
++
++    {
++        const void *dest_keys[3] = {
++            kCVPixelBufferPixelFormatTypeKey,
++            kCVPixelBufferIOSurfacePropertiesKey,
++            kCVPixelBufferOpenGLCompatibilityKey,
++        };
++        const void *dest_vals[3] = {
++            pix_fmt_num,
++            empty_ios_props,
++            kCFBooleanTrue,
++        };
++        dest_attrs = CFDictionaryCreate(kCFAllocatorDefault,
++                                        dest_keys, dest_vals, 3,
++                                        &kCFTypeDictionaryKeyCallBacks,
++                                        &kCFTypeDictionaryValueCallBacks);
++    }
++
++    {
++        const void *spec_keys[1] = {
++            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
++        };
++        const void *spec_vals[1] = {
++            kCFBooleanTrue,
++        };
++        dec_spec = CFDictionaryCreate(kCFAllocatorDefault,
++                                      spec_keys, spec_vals, 1,
++                                      &kCFTypeDictionaryKeyCallBacks,
++                                      &kCFTypeDictionaryValueCallBacks);
++    }
++
++    vt_release_cf(pix_fmt_num);
++    vt_release_cf(empty_ios_props);
++
++    if (!dest_attrs || !dec_spec) {
++        vt_release_cf(dest_attrs);
++        vt_release_cf(dec_spec);
++        return -1;
++    }
++
++    status = VTDecompressionSessionCreate(kCFAllocatorDefault,
++                                          fmt,
++                                          dec_spec,
++                                          dest_attrs,
++                                          &cb_rec,
++                                          &session);
++    vt_release_cf(dest_attrs);
++    vt_release_cf(dec_spec);
++
++    if (status != noErr || !session) {
++        fprintf(stderr, "virgl_video_vt: VTDecompressionSessionCreate failed (status=%d)\n", (int)status);
++        return -1;
++    }
++
++    if (codec->dec_session) {
++        VTDecompressionSessionInvalidate(codec->dec_session);
++        CFRelease(codec->dec_session);
++    }
++    if (codec->dec_fmt)
++        CFRelease(codec->dec_fmt);
++
++    codec->dec_session = session;
++    codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
++    codec->dec_is_16bit = want_16bit;
++    return 0;
++}
++
++static bool bytes_differ(const uint8_t *a, size_t a_len,
++                         const uint8_t *b, size_t b_len)
++{
++    return a_len != b_len || (a_len > 0 && memcmp(a, b, a_len) != 0);
++}
++
++static int vt_decode_end_frame(struct virgl_video_codec *codec,
++                               struct virgl_video_buffer *target)
++{
++    bool is_hevc = vt_profile_is_hevc(codec->profile);
++    bool want_16bit = (target->format == PIPE_FORMAT_P010);
++    CMFormatDescriptionRef new_fmt = NULL;
++    const uint8_t *vps_ptr = NULL;
++    size_t vps_len = 0;
++    const uint8_t *sps_ptr = NULL;
++    size_t sps_len = 0;
++    const uint8_t *pps_ptr = NULL;
++    size_t pps_len = 0;
++    bool is_sync = false;
++    struct vt_h264_param_sets h264_ps;
++    struct vt_hevc_param_sets hevc_ps;
++    bool vps_changed, sps_changed, pps_changed;
++    CMBlockBufferRef block_buf = NULL;
++    CMSampleBufferRef sample_buf = NULL;
++    struct vt_decode_frame_ctx fctx = { .pixel_buffer = NULL, .status = noErr };
++    VTDecodeInfoFlags info_flags = 0;
++    OSStatus status;
++
++    if (!codec->frame_has_desc || !codec->frame_avcc_buf ||
++        codec->frame_avcc_len == 0)
++        return -1;
++
++    if (vt_strip_inband_param_sets(is_hevc, codec->frame_avcc_buf,
++                                   &codec->frame_avcc_len) != 0 ||
++        codec->frame_avcc_len == 0)
++        return -1;
++
++    if (!is_hevc) {
++        const uint8_t *ptrs[2];
++        size_t sizes[2];
++
++        if (vt_synthesize_h264_param_sets(&codec->frame_desc.h264,
++                                          codec->profile,
++                                          codec->level,
++                                          codec->width,
++                                          codec->height,
++                                          codec->max_references,
++                                          codec->frame_avcc_buf,
++                                          codec->frame_avcc_len,
++                                          &h264_ps) != 0)
++            return -1;
++
++        sps_ptr = h264_ps.sps;
++        sps_len = h264_ps.sps_len;
++        pps_ptr = h264_ps.pps;
++        pps_len = h264_ps.pps_len;
++        is_sync = h264_ps.is_idr;
++
++        ptrs[0] = sps_ptr;
++        ptrs[1] = pps_ptr;
++        sizes[0] = sps_len;
++        sizes[1] = pps_len;
++        status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
++            kCFAllocatorDefault, 2, ptrs, sizes, 4, &new_fmt);
++        if (status != noErr || !new_fmt) {
++            fprintf(stderr, "virgl_video_vt: CMVideoFormatDescriptionCreateFromH264ParameterSets failed (status=%d sps=%zu pps=%zu)\n", (int)status, sps_len, pps_len);
++            return -1;
++        }
++    } else {
++        const uint8_t *ptrs[3];
++        size_t sizes[3];
++
++        if (vt_synthesize_hevc_param_sets(&codec->frame_desc.h265,
++                                          codec->profile,
++                                          codec->level,
++                                          codec->width,
++                                          codec->height,
++                                          codec->max_references,
++                                          codec->frame_avcc_buf,
++                                          codec->frame_avcc_len,
++                                          &codec->hevc_rps,
++                                          &hevc_ps) != 0)
++            return -1;
++
++        vps_ptr = hevc_ps.vps;
++        vps_len = hevc_ps.vps_len;
++        sps_ptr = hevc_ps.sps;
++        sps_len = hevc_ps.sps_len;
++        pps_ptr = hevc_ps.pps;
++        pps_len = hevc_ps.pps_len;
++        is_sync = hevc_ps.is_irap;
++
++        ptrs[0] = vps_ptr;
++        ptrs[1] = sps_ptr;
++        ptrs[2] = pps_ptr;
++        sizes[0] = vps_len;
++        sizes[1] = sps_len;
++        sizes[2] = pps_len;
++        status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
++            kCFAllocatorDefault, 3, ptrs, sizes, 4, NULL, &new_fmt);
++        if (status != noErr || !new_fmt) {
++            fprintf(stderr, "virgl_video_vt: CMVideoFormatDescriptionCreateFromHEVCParameterSets failed (status=%d vps=%zu sps=%zu pps=%zu)\n", (int)status, vps_len, sps_len, pps_len);
++            return -1;
++        }
++    }
++
++    vps_changed = bytes_differ(vps_ptr, vps_len, codec->last_vps, codec->last_vps_len);
++    sps_changed = bytes_differ(sps_ptr, sps_len, codec->last_sps, codec->last_sps_len);
++    pps_changed = bytes_differ(pps_ptr, pps_len, codec->last_pps, codec->last_pps_len);
++
++    if (!codec->dec_session || !codec->dec_fmt || want_16bit != codec->dec_is_16bit) {
++        if (vt_create_decompression_session(codec, new_fmt, want_16bit) != 0) {
++            CFRelease(new_fmt);
++            return -1;
++        }
++    } else if (vps_changed || sps_changed || pps_changed) {
++        if (VTDecompressionSessionCanAcceptFormatDescription(codec->dec_session, new_fmt)) {
++            CFRelease(codec->dec_fmt);
++            codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(new_fmt);
++            if (!is_sync) {
++                if (pps_changed) {
++                    (void)vt_prepend_length_prefixed_nalu(
++                        pps_ptr, pps_len,
++                        &codec->frame_avcc_buf, &codec->frame_avcc_len,
++                        &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
++                }
++                if (sps_changed) {
++                    (void)vt_prepend_length_prefixed_nalu(
++                        sps_ptr, sps_len,
++                        &codec->frame_avcc_buf, &codec->frame_avcc_len,
++                        &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
++                }
++            }
++        } else if (is_sync) {
++            if (vt_create_decompression_session(codec, new_fmt, want_16bit) != 0) {
++                CFRelease(new_fmt);
++                return -1;
++            }
++        } else {
++            /* Keep the active session so mid-GOP DPB reference frames stay intact. */
++            if (pps_changed) {
++                (void)vt_prepend_length_prefixed_nalu(
++                    pps_ptr, pps_len,
++                    &codec->frame_avcc_buf, &codec->frame_avcc_len,
++                    &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
++            }
++            if (sps_changed) {
++                (void)vt_prepend_length_prefixed_nalu(
++                    sps_ptr, sps_len,
++                    &codec->frame_avcc_buf, &codec->frame_avcc_len,
++                    &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
++            }
++        }
++    }
++
++    CFRelease(new_fmt);
++
++    if (vps_len > 0 && vps_len <= sizeof(codec->last_vps))
++        memcpy(codec->last_vps, vps_ptr, vps_len);
++    codec->last_vps_len = vps_len;
++    memcpy(codec->last_sps, sps_ptr, sps_len);
++    codec->last_sps_len = sps_len;
++    memcpy(codec->last_pps, pps_ptr, pps_len);
++    codec->last_pps_len = pps_len;
++
++    status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,
++                                                NULL,
++                                                codec->frame_avcc_len,
++                                                kCFAllocatorDefault,
++                                                NULL,
++                                                0,
++                                                codec->frame_avcc_len,
++                                                kCMBlockBufferAssureMemoryNowFlag,
++                                                &block_buf);
++    if (status != kCMBlockBufferNoErr || !block_buf)
++        return -1;
++
++    status = CMBlockBufferReplaceDataBytes(codec->frame_avcc_buf,
++                                           block_buf,
++                                           0,
++                                           codec->frame_avcc_len);
++    if (status != kCMBlockBufferNoErr) {
++        CFRelease(block_buf);
++        return -1;
++    }
++
++    {
++        const size_t sample_size = codec->frame_avcc_len;
++        CMSampleTimingInfo timing = {
++            .duration = kCMTimeInvalid,
++            .presentationTimeStamp = CMTimeMake(codec->frame_index++, 30),
++            .decodeTimeStamp = kCMTimeInvalid,
++        };
++        status = CMSampleBufferCreateReady(kCFAllocatorDefault,
++                                           block_buf,
++                                           codec->dec_fmt,
++                                           1,
++                                           1, &timing,
++                                           1, &sample_size,
++                                           &sample_buf);
++    }
++    CFRelease(block_buf);
++
++    if (status != noErr || !sample_buf) {
++        fprintf(stderr, "virgl_video_vt: CMSampleBufferCreateReady failed (status=%d)\n", (int)status);
++        return -1;
++    }
++
++    status = VTDecompressionSessionDecodeFrame(codec->dec_session,
++                                               sample_buf,
++                                               0,
++                                               &fctx,
++                                               &info_flags);
++    if (status == noErr)
++        VTDecompressionSessionWaitForAsynchronousFrames(codec->dec_session);
++
++    CFRelease(sample_buf);
++
++    if (status == kVTVideoDecoderReferenceMissingErr ||
++        fctx.status == kVTVideoDecoderReferenceMissingErr) {
++        if (fctx.pixel_buffer)
++            CVPixelBufferRelease(fctx.pixel_buffer);
++        return 0;
++    }
++
++    if (status != noErr || !fctx.pixel_buffer) {
++        fprintf(stderr, "virgl_video_vt: VTDecompressionSessionDecodeFrame failed (status=%d cb_status=%d info=0x%x has_pb=%d avcc_len=%zu)\n",
++                (int)status, (int)fctx.status, (unsigned)info_flags, fctx.pixel_buffer != NULL ? 1 : 0, codec->frame_avcc_len);
++        if (fctx.pixel_buffer)
++            CVPixelBufferRelease(fctx.pixel_buffer);
++        return -1;
++    }
++
++    {
++        IOSurfaceRef ios = CVPixelBufferGetIOSurface(fctx.pixel_buffer);
++        if (ios && vt_callbacks && vt_callbacks->decode_completed) {
++            target->dmabuf.buf = target;
++            target->dmabuf.iosurface = (void *)ios;
++            target->dmabuf.is_16bit = want_16bit;
++            target->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(fctx.pixel_buffer);
++            target->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(fctx.pixel_buffer);
++            target->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
++            target->dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
++            vt_callbacks->decode_completed(codec, &target->dmabuf);
++            target->dmabuf.iosurface = NULL;
++        }
++    }
++
++    CVPixelBufferRelease(fctx.pixel_buffer);
++    return 0;
++}
++
++static bool vt_sample_is_sync(CMSampleBufferRef sbuf)
++{
++    CFArrayRef arr = CMSampleBufferGetSampleAttachmentsArray(sbuf, false);
++    CFDictionaryRef dict;
++    CFBooleanRef not_sync;
++
++    if (!arr || CFArrayGetCount(arr) == 0)
++        return true;
++
++    dict = CFArrayGetValueAtIndex(arr, 0);
++    if (!dict)
++        return true;
++
++    not_sync = CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
++    return !(not_sync && CFBooleanGetValue(not_sync));
++}
++
++static void vt_compress_output_cb(void *outputCallbackRefCon,
++                                  void *sourceFrameRefCon,
++                                  OSStatus status,
++                                  VTEncodeInfoFlags infoFlags,
++                                  CMSampleBufferRef sampleBuffer)
++{
++    struct vt_encode_frame_ctx *ectx = sourceFrameRefCon;
++    struct virgl_video_codec *codec;
++    CMFormatDescriptionRef fmt;
++    CMBlockBufferRef bb;
++    bool is_hevc, need_ps;
++    const uint8_t *ps_ptrs[16];
++    size_t ps_sizes[16];
++    unsigned ps_count = 0;
++    int nal_len_size = 4;
++    size_t total_len = 0, len_at_offset = 0;
++    char *data_ptr = NULL;
++    uint8_t *scratch = NULL;
++    const uint8_t *sample_bytes = NULL;
++
++    (void)outputCallbackRefCon;
++    (void)infoFlags;
++
++    if (!ectx || status != noErr || !sampleBuffer ||
++        !CMSampleBufferDataIsReady(sampleBuffer)) {
++        fprintf(stderr, "virgl_video_vt: vt_compress_output_cb skipped (status=%d info=0x%x has_sbuf=%d)\n",
++                (int)status, (unsigned)infoFlags, sampleBuffer != NULL ? 1 : 0);
++        return;
++    }
++
++    codec = ectx->codec;
++    is_hevc = vt_profile_is_hevc(codec->profile);
++    fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
++    bb = CMSampleBufferGetDataBuffer(sampleBuffer);
++    if (!fmt || !bb)
++        return;
++
++    need_ps = ectx->force_param_sets ||
++              vt_sample_is_sync(sampleBuffer) ||
++              !codec->enc_last_fmt ||
++              !CMFormatDescriptionEqual(fmt, codec->enc_last_fmt);
++
++    if (!codec->enc_last_fmt || !CMFormatDescriptionEqual(fmt, codec->enc_last_fmt)) {
++        if (codec->enc_last_fmt)
++            CFRelease(codec->enc_last_fmt);
++        codec->enc_last_fmt = (CMFormatDescriptionRef)CFRetain(fmt);
++    }
++
++    {
++        size_t total_ps = 0;
++        OSStatus pstat = is_hevc
++            ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
++                  fmt, 0, NULL, NULL, &total_ps, &nal_len_size)
++            : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
++                  fmt, 0, NULL, NULL, &total_ps, &nal_len_size);
++        if (pstat != noErr) {
++            total_ps = 0;
++            nal_len_size = 4;
++        }
++
++        if (need_ps && total_ps > 0) {
++            if (total_ps > ARRAY_SIZE(ps_ptrs))
++                total_ps = ARRAY_SIZE(ps_ptrs);
++            for (size_t i = 0; i < total_ps; i++) {
++                const uint8_t *p = NULL;
++                size_t sz = 0;
++                OSStatus st = is_hevc
++                    ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
++                          fmt, i, &p, &sz, NULL, NULL)
++                    : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
++                          fmt, i, &p, &sz, NULL, NULL);
++                if (st == noErr && p && sz > 0) {
++                    ps_ptrs[ps_count] = p;
++                    ps_sizes[ps_count] = sz;
++                    ps_count++;
++                }
++            }
++        }
++    }
++
++    total_len = CMBlockBufferGetDataLength(bb);
++    if (total_len == 0 || total_len > VT_MAX_CODED_BYTES)
++        return;
++
++    if (CMBlockBufferGetDataPointer(bb, 0, &len_at_offset,
++                                    &total_len, &data_ptr) == kCMBlockBufferNoErr &&
++        data_ptr && len_at_offset == total_len) {
++        sample_bytes = (const uint8_t *)data_ptr;
++    } else {
++        scratch = malloc(total_len);
++        if (!scratch)
++            return;
++        if (CMBlockBufferCopyDataBytes(bb, 0, total_len, scratch) != kCMBlockBufferNoErr) {
++            free(scratch);
++            return;
++        }
++        sample_bytes = scratch;
++    }
++
++    if (vt_avcc_to_annexb(ps_count, ps_ptrs, ps_sizes,
++                          sample_bytes, total_len,
++                          (unsigned)nal_len_size,
++                          &ectx->annexb_buf, &ectx->annexb_len) == 0) {
++        ectx->ok = true;
++    }
++
++    free(scratch);
++}
++
++static void vt_set_int32_prop(VTSessionRef session, CFStringRef key, int32_t val)
++{
++    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &val);
++    if (num) {
++        (void)VTSessionSetProperty(session, key, num);
++        CFRelease(num);
++    }
++}
++
++static void vt_set_f64_prop(VTSessionRef session, CFStringRef key, double val)
++{
++    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &val);
++    if (num) {
++        (void)VTSessionSetProperty(session, key, num);
++        CFRelease(num);
++    }
++}
++
++static void vt_apply_rate_control(VTCompressionSessionRef session,
++                                  uint8_t rc_method,
++                                  uint32_t target_bitrate,
++                                  uint32_t peak_bitrate,
++                                  uint32_t qp_i)
++{
++    if (rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT ||
++        rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT_SKIP) {
++        uint32_t br = target_bitrate ? target_bitrate : 4000000u;
++        int32_t br_i32 = (int32_t)CLAMP(br, 64000u, 200000000u);
++
++        vt_set_int32_prop(session, kVTCompressionPropertyKey_AverageBitRate, br_i32);
++        vt_set_int32_prop(session, kVTCompressionPropertyKey_ConstantBitRate, br_i32);
++    } else if (rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE ||
++               rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE_SKIP ||
++               (rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE &&
++                target_bitrate > 0 && qp_i == 0)) {
++        uint32_t avg = target_bitrate ? target_bitrate : 4000000u;
++        int32_t avg_i32 = (int32_t)CLAMP(avg, 64000u, 200000000u);
++        uint32_t peak = (peak_bitrate >= (uint32_t)avg_i32)
++            ? peak_bitrate
++            : ((uint32_t)avg_i32 * 2u);
++        int32_t peak_bytes = (int32_t)(CLAMP(peak, (uint32_t)avg_i32, 400000000u) / 8u);
++        double one_sec = 1.0;
++        CFNumberRef bytes_num;
++        CFNumberRef sec_num;
++
++        vt_set_int32_prop(session, kVTCompressionPropertyKey_AverageBitRate, avg_i32);
++        bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &peak_bytes);
++        sec_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &one_sec);
++        if (bytes_num && sec_num) {
++            const void *items[2] = { bytes_num, sec_num };
++            CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, items, 2,
++                                              &kCFTypeArrayCallBacks);
++            if (limits) {
++                (void)VTSessionSetProperty(session,
++                                           kVTCompressionPropertyKey_DataRateLimits,
++                                           limits);
++                CFRelease(limits);
++            }
++        }
++        vt_release_cf(bytes_num);
++        vt_release_cf(sec_num);
++    } else {
++        uint32_t qp = (qp_i > 0 && qp_i <= 51u) ? qp_i : 26u;
++        double quality = CLAMP((51.0 - (double)qp) / 51.0, 0.05, 1.0);
++        vt_set_f64_prop(session, kVTCompressionPropertyKey_Quality, quality);
++    }
++}
++
++static int vt_ensure_compression_session(struct virgl_video_codec *codec,
++                                         struct virgl_video_buffer *source,
++                                         const union virgl_picture_desc *desc)
++{
++    bool is_hevc = vt_profile_is_hevc(codec->profile);
++    bool is_16bit = (source->format == PIPE_FORMAT_P010 ||
++                     codec->profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10);
++    uint32_t enc_w = codec->width;
++    uint32_t enc_h = codec->height;
++    double fps = 30.0;
++    uint32_t gop = 60u;
++    uint8_t rc_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
++    uint32_t target_br = 0, peak_br = 0, qp_i = 26u;
++    bool cabac = true;
++    CMVideoCodecType codec_type = is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
++    OSType pix_fmt = is_16bit
++        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
++        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
++    int32_t pix_fmt_i32 = (int32_t)pix_fmt;
++    CFNumberRef pix_fmt_num = NULL;
++    CFDictionaryRef empty_ios_props = NULL;
++    CFDictionaryRef src_attrs = NULL;
++    CFDictionaryRef enc_spec = NULL;
++    VTCompressionSessionRef session = NULL;
++    CFStringRef profile_level;
++    OSStatus status;
++
++    if (codec->enc_session)
++        return 0;
++
++    if (!is_hevc) {
++        const struct virgl_h264_enc_picture_desc *h = &desc->h264_enc;
++        const struct virgl_h264_enc_rate_control *rc = &h->rate_ctrl[0];
++
++        if (h->seq.enc_frame_cropping_flag) {
++            uint64_t crop_x = 2ULL * ((uint64_t)h->seq.enc_frame_crop_left_offset +
++                                      (uint64_t)h->seq.enc_frame_crop_right_offset);
++            uint64_t crop_y = 2ULL * ((uint64_t)h->seq.enc_frame_crop_top_offset +
++                                      (uint64_t)h->seq.enc_frame_crop_bottom_offset);
++            if (crop_x < enc_w && enc_w - (uint32_t)crop_x >= VT_MIN_DIM &&
++                ((enc_w - (uint32_t)crop_x) & 1u) == 0)
++                enc_w -= (uint32_t)crop_x;
++            if (crop_y < enc_h && enc_h - (uint32_t)crop_y >= VT_MIN_DIM &&
++                ((enc_h - (uint32_t)crop_y) & 1u) == 0)
++                enc_h -= (uint32_t)crop_y;
++        }
++
++        if (rc->frame_rate_num > 0 && rc->frame_rate_den > 0) {
++            fps = (double)rc->frame_rate_num / (double)rc->frame_rate_den;
++        } else if (h->seq.vui_parameters_present_flag &&
++                   h->seq.vui_flags.timing_info_present_flag &&
++                   h->seq.num_units_in_tick > 0 && h->seq.time_scale > 0) {
++            fps = (double)h->seq.time_scale / (2.0 * (double)h->seq.num_units_in_tick);
++        }
++
++        gop = h->intra_idr_period ? h->intra_idr_period : (h->gop_size ? h->gop_size : 60u);
++        rc_method = rc->rate_ctrl_method;
++        target_br = rc->target_bitrate;
++        peak_br = rc->peak_bitrate;
++        qp_i = h->quant_i_frames;
++        cabac = (h->pic_ctrl.enc_cabac_enable != 0);
++    } else {
++        const struct virgl_h265_enc_picture_desc *h = &desc->h265_enc;
++        const struct virgl_h265_enc_rate_control *rc = &h->rc;
++
++        if (h->seq.pic_width_in_luma_samples >= VT_MIN_DIM &&
++            h->seq.pic_width_in_luma_samples <= VT_HEVC_MAX_WIDTH &&
++            (h->seq.pic_width_in_luma_samples & 1u) == 0)
++            enc_w = h->seq.pic_width_in_luma_samples;
++        if (h->seq.pic_height_in_luma_samples >= VT_MIN_DIM &&
++            h->seq.pic_height_in_luma_samples <= VT_HEVC_MAX_ENC_HEIGHT &&
++            (h->seq.pic_height_in_luma_samples & 1u) == 0)
++            enc_h = h->seq.pic_height_in_luma_samples;
++
++        if (h->seq.conformance_window_flag) {
++            uint64_t crop_x = 2ULL * ((uint64_t)h->seq.conf_win_left_offset +
++                                      (uint64_t)h->seq.conf_win_right_offset);
++            uint64_t crop_y = 2ULL * ((uint64_t)h->seq.conf_win_top_offset +
++                                      (uint64_t)h->seq.conf_win_bottom_offset);
++            if (crop_x < enc_w && enc_w - (uint32_t)crop_x >= VT_MIN_DIM &&
++                ((enc_w - (uint32_t)crop_x) & 1u) == 0)
++                enc_w -= (uint32_t)crop_x;
++            if (crop_y < enc_h && enc_h - (uint32_t)crop_y >= VT_MIN_DIM &&
++                ((enc_h - (uint32_t)crop_y) & 1u) == 0)
++                enc_h -= (uint32_t)crop_y;
++        }
++
++        if (rc->frame_rate_num > 0 && rc->frame_rate_den > 0) {
++            fps = (double)rc->frame_rate_num / (double)rc->frame_rate_den;
++        } else if (h->seq.vui_parameters_present_flag &&
++                   h->seq.vui_flags.timing_info_present_flag &&
++                   h->seq.num_units_in_tick > 0 && h->seq.time_scale > 0) {
++            fps = (double)h->seq.time_scale / (double)h->seq.num_units_in_tick;
++        }
++
++        gop = h->seq.intra_period ? h->seq.intra_period : 60u;
++        rc_method = rc->rate_ctrl_method;
++        target_br = rc->target_bitrate;
++        peak_br = rc->peak_bitrate;
++        qp_i = rc->quant_i_frames;
++    }
++
++    fps = CLAMP(fps, 1.0, 240.0);
++    gop = CLAMP(gop, 1u, 600u);
++
++    pix_fmt_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt_i32);
++    empty_ios_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
++                                         &kCFTypeDictionaryKeyCallBacks,
++                                         &kCFTypeDictionaryValueCallBacks);
++    if (!pix_fmt_num || !empty_ios_props) {
++        vt_release_cf(pix_fmt_num);
++        vt_release_cf(empty_ios_props);
++        return -1;
++    }
++
++    {
++        const void *src_keys[3] = {
++            kCVPixelBufferPixelFormatTypeKey,
++            kCVPixelBufferIOSurfacePropertiesKey,
++            kCVPixelBufferOpenGLCompatibilityKey,
++        };
++        const void *src_vals[3] = {
++            pix_fmt_num,
++            empty_ios_props,
++            kCFBooleanTrue,
++        };
++        src_attrs = CFDictionaryCreate(kCFAllocatorDefault,
++                                       src_keys, src_vals, 3,
++                                       &kCFTypeDictionaryKeyCallBacks,
++                                       &kCFTypeDictionaryValueCallBacks);
++    }
++
++    {
++        const void *spec_keys[1] = {
++            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
++        };
++        const void *spec_vals[1] = {
++            kCFBooleanTrue,
++        };
++        enc_spec = CFDictionaryCreate(kCFAllocatorDefault,
++                                      spec_keys, spec_vals, 1,
++                                      &kCFTypeDictionaryKeyCallBacks,
++                                      &kCFTypeDictionaryValueCallBacks);
++    }
++
++    vt_release_cf(pix_fmt_num);
++    vt_release_cf(empty_ios_props);
++
++    if (!src_attrs || !enc_spec) {
++        vt_release_cf(src_attrs);
++        vt_release_cf(enc_spec);
++        return -1;
++    }
++
++    status = VTCompressionSessionCreate(kCFAllocatorDefault,
++                                        (int32_t)enc_w,
++                                        (int32_t)enc_h,
++                                        codec_type,
++                                        enc_spec,
++                                        src_attrs,
++                                        kCFAllocatorDefault,
++                                        vt_compress_output_cb,
++                                        NULL,
++                                        &session);
++    vt_release_cf(src_attrs);
++    vt_release_cf(enc_spec);
++
++    if (status != noErr || !session) {
++        fprintf(stderr, "virgl_video_vt: VTCompressionSessionCreate failed (status=%d)\n", (int)status);
++        return -1;
++    }
++
++    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
++                               kCFBooleanFalse);
++    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime,
++                               kCFBooleanTrue);
++
++    switch (codec->profile) {
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE:
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE:
++        profile_level = kVTProfileLevel_H264_Baseline_AutoLevel;
++        break;
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN:
++        profile_level = kVTProfileLevel_H264_Main_AutoLevel;
++        break;
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH:
++        profile_level = kVTProfileLevel_H264_High_AutoLevel;
++        break;
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
++        profile_level = kVTProfileLevel_HEVC_Main10_AutoLevel;
++        break;
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN:
++    default:
++        profile_level = kVTProfileLevel_HEVC_Main_AutoLevel;
++        break;
++    }
++    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
++                               profile_level);
++
++    if (!is_hevc &&
++        codec->profile != PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE &&
++        codec->profile != PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE) {
++        (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode,
++                                   cabac ? kVTH264EntropyMode_CABAC : kVTH264EntropyMode_CAVLC);
++    }
++
++    if (enc_w < 1280u && enc_h <= 576u && !is_16bit) {
++        codec->enc_ycbcr_matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
++        codec->enc_color_primaries = kCVImageBufferColorPrimaries_SMPTE_C;
++        codec->enc_transfer_fn = kCVImageBufferTransferFunction_ITU_R_709_2;
++    } else {
++        codec->enc_ycbcr_matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
++        codec->enc_color_primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
++        codec->enc_transfer_fn = kCVImageBufferTransferFunction_ITU_R_709_2;
++    }
++
++    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix,
++                               codec->enc_ycbcr_matrix);
++    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries,
++                               codec->enc_color_primaries);
++    (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction,
++                               codec->enc_transfer_fn);
++
++    vt_set_f64_prop(session, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
++    vt_set_int32_prop(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (int32_t)gop);
++    vt_apply_rate_control(session, rc_method, target_br, peak_br, qp_i);
++
++    (void)VTCompressionSessionPrepareToEncodeFrames(session);
++
++    codec->enc_session = session;
++    codec->enc_width = enc_w;
++    codec->enc_height = enc_h;
++    codec->enc_pix_fmt = pix_fmt;
++    codec->enc_is_16bit = is_16bit;
++    codec->enc_fps_int = (int32_t)(fps + 0.5);
++    if (codec->enc_fps_int < 1)
++        codec->enc_fps_int = 30;
++    return 0;
++}
++
++static CVPixelBufferRef vt_alloc_encode_pixel_buffer(struct virgl_video_codec *codec)
++{
++    CVPixelBufferRef pb = NULL;
++    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(codec->enc_session);
++
++    if (pool && CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) == kCVReturnSuccess && pb)
++        return pb;
++
++    {
++        CFDictionaryRef empty_ios_props = CFDictionaryCreate(
++            kCFAllocatorDefault, NULL, NULL, 0,
++            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        if (empty_ios_props) {
++            const void *keys[2] = {
++                kCVPixelBufferIOSurfacePropertiesKey,
++                kCVPixelBufferOpenGLCompatibilityKey,
++            };
++            const void *vals[2] = {
++                empty_ios_props,
++                kCFBooleanTrue,
++            };
++            CFDictionaryRef attrs = CFDictionaryCreate(
++                kCFAllocatorDefault, keys, vals, 2,
++                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++            CFRelease(empty_ios_props);
++            if (attrs) {
++                (void)CVPixelBufferCreate(kCFAllocatorDefault,
++                                          codec->enc_width,
++                                          codec->enc_height,
++                                          codec->enc_pix_fmt,
++                                          attrs,
++                                          &pb);
++                CFRelease(attrs);
++            }
++        }
++    }
++
++    return pb;
++}
++
++int virgl_video_encode_bitstream(struct virgl_video_codec *codec,
++                                 struct virgl_video_buffer *source,
++                                 const union virgl_picture_desc *desc)
++{
++    CVPixelBufferRef pb;
++    IOSurfaceRef ios;
++
++    if (!vt_initialized || !codec || !source || !desc)
++        return -1;
++
++    if (codec->entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE)
++        return -1;
++
++    if (desc->base.profile != PIPE_VIDEO_PROFILE_UNKNOWN &&
++        desc->base.profile != codec->profile) {
++        fprintf(stderr, "virgl_video_vt: encode profile mismatch (desc=%d codec=%d)\n",
++                (int)desc->base.profile, (int)codec->profile);
++        return -1;
++    }
++
++    if (vt_ensure_compression_session(codec, source, desc) != 0) {
++        fprintf(stderr, "virgl_video_vt: vt_ensure_compression_session failed\n");
++        return -1;
++    }
++
++    if (codec->enc_pending_pb) {
++        CVPixelBufferRelease(codec->enc_pending_pb);
++        codec->enc_pending_pb = NULL;
++    }
++
++    pb = vt_alloc_encode_pixel_buffer(codec);
++    if (!pb)
++        return -1;
++
++    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
++                          codec->enc_ycbcr_matrix, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
++                          codec->enc_color_primaries, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
++                          codec->enc_transfer_fn, kCVAttachmentMode_ShouldPropagate);
++
++    ios = CVPixelBufferGetIOSurface(pb);
++    if (!ios) {
++        CVPixelBufferRelease(pb);
++        return -1;
++    }
++
++    source->dmabuf.buf = source;
++    source->dmabuf.iosurface = (void *)ios;
++    source->dmabuf.is_16bit = codec->enc_is_16bit;
++    source->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(pb);
++    source->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(pb);
++    source->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
++    source->dmabuf.flags = VIRGL_VIDEO_DMABUF_WRITE_ONLY;
++
++    if (vt_callbacks && vt_callbacks->encode_upload_picture)
++        vt_callbacks->encode_upload_picture(codec, &source->dmabuf);
++
++    source->dmabuf.iosurface = NULL;
++    codec->current_buffer = source;
++    codec->enc_desc = *desc;
++    codec->enc_has_desc = true;
++    codec->enc_pending_pb = pb;
++    return 0;
++}
++
++static int vt_encode_end_frame(struct virgl_video_codec *codec,
++                               struct virgl_video_buffer *target)
++{
++    bool is_hevc = vt_profile_is_hevc(codec->profile);
++    uint8_t pic_type;
++    bool force_keyframe;
++    CFDictionaryRef frame_props = NULL;
++    struct vt_encode_frame_ctx ectx;
++    CMTime pts, dur;
++    VTEncodeInfoFlags info_flags = 0;
++    OSStatus status;
++
++    if (!codec->enc_session || !codec->enc_pending_pb || !codec->enc_has_desc) {
++        fprintf(stderr, "virgl_video_vt: vt_encode_end_frame missing state (session=%d pb=%d desc=%d)\n",
++                codec->enc_session != NULL, codec->enc_pending_pb != NULL, codec->enc_has_desc);
++        if (vt_callbacks && vt_callbacks->encode_completed)
++            vt_callbacks->encode_completed(codec, &target->dmabuf, NULL, 0, NULL, NULL);
++        return -1;
++    }
++
++    pic_type = is_hevc
++        ? codec->enc_desc.h265_enc.picture_type
++        : codec->enc_desc.h264_enc.picture_type;
++    force_keyframe = (codec->frame_index == 0 ||
++                      pic_type == PIPE_H2645_ENC_PICTURE_TYPE_IDR ||
++                      pic_type == PIPE_H2645_ENC_PICTURE_TYPE_I);
++
++    if (force_keyframe) {
++        const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
++        const void *vals[1] = { kCFBooleanTrue };
++        frame_props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
++                                         &kCFTypeDictionaryKeyCallBacks,
++                                         &kCFTypeDictionaryValueCallBacks);
++    }
++
++    memset(&ectx, 0, sizeof(ectx));
++    ectx.codec = codec;
++    ectx.force_param_sets = force_keyframe;
++
++    pts = CMTimeMake(codec->frame_index, codec->enc_fps_int);
++    dur = CMTimeMake(1, codec->enc_fps_int);
++    codec->frame_index++;
++
++    status = VTCompressionSessionEncodeFrame(codec->enc_session,
++                                             codec->enc_pending_pb,
++                                             pts,
++                                             dur,
++                                             frame_props,
++                                             &ectx,
++                                             &info_flags);
++    if (status == noErr)
++        status = VTCompressionSessionCompleteFrames(codec->enc_session,
++                                                    kCMTimePositiveInfinity);
++
++    vt_release_cf(frame_props);
++    CVPixelBufferRelease(codec->enc_pending_pb);
++    codec->enc_pending_pb = NULL;
++    codec->enc_has_desc = false;
++
++    if (status == noErr && ectx.ok && ectx.annexb_buf &&
++        ectx.annexb_len > 0 && ectx.annexb_len <= UINT_MAX) {
++        const void *bufs[1] = { ectx.annexb_buf };
++        unsigned sizes[1] = { (unsigned)ectx.annexb_len };
++
++        if (vt_callbacks && vt_callbacks->encode_completed)
++            vt_callbacks->encode_completed(codec, &target->dmabuf, NULL, 1, bufs, sizes);
++        free(ectx.annexb_buf);
++        return 0;
++    }
++
++    fprintf(stderr, "virgl_video_vt: vt_encode_end_frame failed (status=%d ok=%d len=%zu info=0x%x)\n",
++            (int)status, ectx.ok ? 1 : 0, ectx.annexb_len, (unsigned)info_flags);
++    free(ectx.annexb_buf);
++    if (vt_callbacks && vt_callbacks->encode_completed)
++        vt_callbacks->encode_completed(codec, &target->dmabuf, NULL, 0, NULL, NULL);
++    return -1;
++}
++
++int virgl_video_end_frame(struct virgl_video_codec *codec,
++                          struct virgl_video_buffer *target)
++{
++    if (!vt_initialized || !codec || !target)
++        return -1;
++
++    if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
++        return vt_decode_end_frame(codec, target);
++    if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
++        return vt_encode_end_frame(codec, target);
++    return -1;
++}
+diff --git c/src/vrend/virgl_video_vt_syntax.c i/src/vrend/virgl_video_vt_syntax.c
+new file mode 100644
+index 0000000..85e9de8
+--- /dev/null
++++ i/src/vrend/virgl_video_vt_syntax.c
+@@ -0,0 +1,1707 @@
++/**************************************************************************
++ *
++ * Copyright (C) 2026 Omarchy
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++#include "virgl_video_vt_syntax.h"
++
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++
++static const uint8_t h264_zigzag_4x4[16] = {
++    0,  1,  4,  8,
++    5,  2,  3,  6,
++    9, 12, 13, 10,
++    7, 11, 14, 15
++};
++
++static const uint8_t h264_zigzag_8x8[64] = {
++     0,  1,  8, 16,  9,  2,  3, 10,
++    17, 24, 32, 25, 18, 11,  4,  5,
++    12, 19, 26, 33, 40, 48, 41, 34,
++    27, 20, 13,  6,  7, 14, 21, 28,
++    35, 42, 49, 56, 57, 50, 43, 36,
++    29, 22, 15, 23, 30, 37, 44, 51,
++    58, 59, 52, 45, 38, 31, 39, 46,
++    53, 60, 61, 54, 47, 55, 62, 63
++};
++
++static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
++{
++    if (v < lo)
++        return lo;
++    if (v > hi)
++        return hi;
++    return v;
++}
++
++static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
++{
++    if (v < lo)
++        return lo;
++    if (v > hi)
++        return hi;
++    return v;
++}
++
++static unsigned ceil_log2_u32(uint32_t n)
++{
++    unsigned bits = 0;
++    uint32_t v;
++
++    if (n <= 1)
++        return 0;
++
++    v = n - 1u;
++    while (v > 0) {
++        bits++;
++        v >>= 1;
++    }
++    return bits;
++}
++
++bool vt_profile_is_h264(enum pipe_video_profile profile)
++{
++    switch (profile) {
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE:
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE:
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN:
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH:
++        return true;
++    default:
++        return false;
++    }
++}
++
++bool vt_profile_is_hevc(enum pipe_video_profile profile)
++{
++    switch (profile) {
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN:
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
++        return true;
++    default:
++        return false;
++    }
++}
++
++bool vt_validate_codec_args(enum pipe_video_profile profile,
++                            enum pipe_video_entrypoint entrypoint,
++                            uint32_t chroma_format,
++                            uint32_t width,
++                            uint32_t height)
++{
++    if (entrypoint != PIPE_VIDEO_ENTRYPOINT_BITSTREAM &&
++        entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE)
++        return false;
++
++    if (chroma_format != VT_CHROMA_FORMAT_420)
++        return false;
++
++    if (width < VT_MIN_DIM || height < VT_MIN_DIM)
++        return false;
++
++    if ((width & 1u) != 0 || (height & 1u) != 0)
++        return false;
++
++    if (vt_profile_is_h264(profile))
++        return width <= VT_H264_MAX_DIM && height <= VT_H264_MAX_DIM;
++
++    if (vt_profile_is_hevc(profile)) {
++        uint32_t max_h = (entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
++            ? VT_HEVC_MAX_ENC_HEIGHT
++            : VT_HEVC_MAX_DEC_HEIGHT;
++        return width <= VT_HEVC_MAX_WIDTH && height <= max_h;
++    }
++
++    return false;
++}
++
++bool vt_validate_buffer_dims(uint32_t width, uint32_t height)
++{
++    if (width < 16u || height < 16u)
++        return false;
++    if ((width & 1u) != 0 || (height & 1u) != 0)
++        return false;
++    if (width > VT_HEVC_MAX_WIDTH || height > VT_HEVC_MAX_DEC_HEIGHT)
++        return false;
++    return true;
++}
++
++void vt_rbsp_init(struct vt_rbsp_writer *w, uint8_t *buf, size_t cap)
++{
++    w->buf = buf;
++    w->cap = cap;
++    w->bit_pos = 0;
++    w->overflow = false;
++    if (buf && cap > 0)
++        memset(buf, 0, cap);
++}
++
++void vt_rbsp_put_bit(struct vt_rbsp_writer *w, uint32_t bit)
++{
++    size_t byte_idx = w->bit_pos >> 3;
++
++    if (w->overflow || !w->buf || byte_idx >= w->cap) {
++        w->overflow = true;
++        return;
++    }
++
++    if (bit & 1u)
++        w->buf[byte_idx] |= (uint8_t)(1u << (7u - (w->bit_pos & 7u)));
++    w->bit_pos++;
++}
++
++void vt_rbsp_put_u(struct vt_rbsp_writer *w, uint32_t val, unsigned num_bits)
++{
++    for (unsigned i = num_bits; i > 0; i--)
++        vt_rbsp_put_bit(w, (val >> (i - 1u)) & 1u);
++}
++
++void vt_rbsp_put_ue(struct vt_rbsp_writer *w, uint32_t val)
++{
++    uint64_t code_num = (uint64_t)val + 1ULL;
++    unsigned leading_zeros = 0;
++
++    while ((code_num >> (leading_zeros + 1u)) != 0)
++        leading_zeros++;
++
++    for (unsigned i = 0; i < leading_zeros; i++)
++        vt_rbsp_put_bit(w, 0);
++    vt_rbsp_put_bit(w, 1);
++    for (unsigned i = leading_zeros; i > 0; i--)
++        vt_rbsp_put_bit(w, (uint32_t)((code_num >> (i - 1u)) & 1ULL));
++}
++
++void vt_rbsp_put_se(struct vt_rbsp_writer *w, int32_t val)
++{
++    uint64_t abs_v = (val < 0) ? (uint64_t)(-(int64_t)val) : (uint64_t)val;
++    uint64_t mapped = (val <= 0) ? (2ULL * abs_v) : (2ULL * abs_v - 1ULL);
++
++    if (mapped > UINT32_MAX) {
++        w->overflow = true;
++        return;
++    }
++    vt_rbsp_put_ue(w, (uint32_t)mapped);
++}
++
++void vt_rbsp_trailing_bits(struct vt_rbsp_writer *w)
++{
++    vt_rbsp_put_bit(w, 1);
++    while ((w->bit_pos & 7u) != 0 && !w->overflow)
++        vt_rbsp_put_bit(w, 0);
++}
++
++size_t vt_rbsp_byte_len(const struct vt_rbsp_writer *w)
++{
++    return (w->bit_pos + 7u) >> 3;
++}
++
++int vt_rbsp_to_ebsp_nalu(const uint8_t *nal_hdr,
++                         size_t nal_hdr_len,
++                         const uint8_t *rbsp,
++                         size_t rbsp_len,
++                         uint8_t *out,
++                         size_t out_cap,
++                         size_t *out_len)
++{
++    size_t pos = 0;
++    unsigned zero_run = 0;
++
++    if (!nal_hdr || nal_hdr_len == 0 || !rbsp || rbsp_len == 0 ||
++        !out || !out_len || out_cap < nal_hdr_len)
++        return -1;
++
++    memcpy(out, nal_hdr, nal_hdr_len);
++    pos = nal_hdr_len;
++
++    for (size_t i = 0; i < rbsp_len; i++) {
++        uint8_t b = rbsp[i];
++
++        if (zero_run == 2 && b <= 0x03u) {
++            if (pos >= out_cap)
++                return -1;
++            out[pos++] = 0x03u;
++            zero_run = 0;
++        }
++
++        if (pos >= out_cap)
++            return -1;
++        out[pos++] = b;
++
++        if (b == 0x00u)
++            zero_run++;
++        else
++            zero_run = 0;
++    }
++
++    *out_len = pos;
++    return 0;
++}
++
++void vt_ebsp_reader_init(struct vt_ebsp_reader *r,
++                         const uint8_t *ebsp_payload,
++                         size_t size)
++{
++    r->data = ebsp_payload;
++    r->size = ebsp_payload ? size : 0;
++    r->byte_pos = 0;
++    r->bit_idx = 0;
++    r->zero_run = 0;
++    r->eof = (r->size == 0);
++}
++
++uint32_t vt_ebsp_get_bit(struct vt_ebsp_reader *r)
++{
++    uint8_t cur;
++    uint32_t bit;
++
++    if (r->eof)
++        return 0;
++
++    if (r->bit_idx == 0) {
++        if (r->zero_run == 2 && r->byte_pos < r->size &&
++            r->data[r->byte_pos] == 0x03u) {
++            r->byte_pos++;
++            r->zero_run = 0;
++        }
++        if (r->byte_pos >= r->size) {
++            r->eof = true;
++            return 0;
++        }
++    }
++
++    cur = r->data[r->byte_pos];
++    bit = (cur >> (7u - r->bit_idx)) & 1u;
++    r->bit_idx++;
++
++    if (r->bit_idx == 8u) {
++        if (cur == 0x00u)
++            r->zero_run++;
++        else
++            r->zero_run = 0;
++        r->byte_pos++;
++        r->bit_idx = 0;
++    }
++
++    return bit;
++}
++
++uint32_t vt_ebsp_get_u(struct vt_ebsp_reader *r, unsigned num_bits)
++{
++    uint32_t val = 0;
++
++    if (num_bits > 32u) {
++        r->eof = true;
++        return 0;
++    }
++
++    for (unsigned i = 0; i < num_bits; i++) {
++        val = (val << 1) | vt_ebsp_get_bit(r);
++        if (r->eof)
++            return 0;
++    }
++
++    return val;
++}
++
++uint32_t vt_ebsp_get_ue(struct vt_ebsp_reader *r)
++{
++    unsigned leading_zeros = 0;
++    uint64_t suffix = 0;
++    uint64_t code_num;
++
++    while (!r->eof && vt_ebsp_get_bit(r) == 0) {
++        leading_zeros++;
++        if (leading_zeros > 32u) {
++            r->eof = true;
++            return 0;
++        }
++    }
++
++    if (r->eof)
++        return 0;
++
++    if (leading_zeros > 0)
++        suffix = vt_ebsp_get_u(r, leading_zeros);
++
++    if (r->eof)
++        return 0;
++
++    code_num = ((1ULL << leading_zeros) - 1ULL) + suffix;
++    if (code_num > UINT32_MAX) {
++        r->eof = true;
++        return 0;
++    }
++
++    return (uint32_t)code_num;
++}
++
++int32_t vt_ebsp_get_se(struct vt_ebsp_reader *r)
++{
++    uint32_t code_num = vt_ebsp_get_ue(r);
++    uint32_t mag;
++
++    if (r->eof || code_num == 0)
++        return 0;
++
++    mag = (code_num + 1u) >> 1;
++    if (code_num & 1u)
++        return (mag > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)mag;
++
++    if (mag > (uint32_t)INT32_MAX)
++        return INT32_MIN;
++    return -(int32_t)mag;
++}
++
++static int ensure_buf_capacity(uint8_t **buf,
++                               size_t *cap,
++                               size_t needed,
++                               size_t max_bytes)
++{
++    size_t new_cap;
++    uint8_t *new_buf;
++
++    if (needed > max_bytes)
++        return -1;
++    if (needed <= *cap)
++        return 0;
++
++    new_cap = (*cap == 0) ? 4096u : *cap;
++    while (new_cap < needed) {
++        if (new_cap > max_bytes / 2u) {
++            new_cap = max_bytes;
++            break;
++        }
++        new_cap *= 2u;
++    }
++    if (new_cap < needed)
++        return -1;
++
++    new_buf = realloc(*buf, new_cap);
++    if (!new_buf)
++        return -1;
++
++    *buf = new_buf;
++    *cap = new_cap;
++    return 0;
++}
++
++static int append_length_prefixed_nalu(const uint8_t *nalu,
++                                       size_t nalu_len,
++                                       uint8_t **dst_buf,
++                                       size_t *dst_len,
++                                       size_t *dst_cap,
++                                       size_t max_total_bytes)
++{
++    uint8_t *p;
++
++    if (nalu_len == 0)
++        return 0;
++    if (nalu_len > UINT32_MAX || nalu_len > max_total_bytes ||
++        *dst_len > max_total_bytes - 4u ||
++        nalu_len > max_total_bytes - 4u - *dst_len)
++        return -1;
++
++    if (ensure_buf_capacity(dst_buf, dst_cap, *dst_len + 4u + nalu_len,
++                            max_total_bytes) != 0)
++        return -1;
++
++    p = *dst_buf + *dst_len;
++    p[0] = (uint8_t)((nalu_len >> 24) & 0xffu);
++    p[1] = (uint8_t)((nalu_len >> 16) & 0xffu);
++    p[2] = (uint8_t)((nalu_len >> 8) & 0xffu);
++    p[3] = (uint8_t)(nalu_len & 0xffu);
++    memcpy(p + 4u, nalu, nalu_len);
++    *dst_len += 4u + nalu_len;
++    return 0;
++}
++
++int vt_prepend_length_prefixed_nalu(const uint8_t *nalu,
++                                    size_t nalu_len,
++                                    uint8_t **dst_buf,
++                                    size_t *dst_len,
++                                    size_t *dst_cap,
++                                    size_t max_total_bytes)
++{
++    uint8_t *p;
++
++    if (!nalu || nalu_len == 0 || !dst_buf || !dst_len || !dst_cap)
++        return -1;
++    if (nalu_len > UINT32_MAX || nalu_len > max_total_bytes ||
++        *dst_len > max_total_bytes - 4u ||
++        nalu_len > max_total_bytes - 4u - *dst_len)
++        return -1;
++
++    if (ensure_buf_capacity(dst_buf, dst_cap, *dst_len + 4u + nalu_len,
++                            max_total_bytes) != 0)
++        return -1;
++
++    p = *dst_buf;
++    if (*dst_len > 0)
++        memmove(p + 4u + nalu_len, p, *dst_len);
++    p[0] = (uint8_t)((nalu_len >> 24) & 0xffu);
++    p[1] = (uint8_t)((nalu_len >> 16) & 0xffu);
++    p[2] = (uint8_t)((nalu_len >> 8) & 0xffu);
++    p[3] = (uint8_t)(nalu_len & 0xffu);
++    memcpy(p + 4u, nalu, nalu_len);
++    *dst_len += 4u + nalu_len;
++    return 0;
++}
++
++int vt_strip_inband_param_sets(bool is_hevc,
++                               uint8_t *buf,
++                               size_t *inout_len)
++{
++    size_t rpos = 0, wpos = 0, len;
++
++    if (!buf || !inout_len)
++        return -1;
++
++    len = *inout_len;
++    while (rpos < len) {
++        uint32_t nalu_len;
++        bool drop = false;
++
++        if (len - rpos < 4u)
++            return -1;
++        nalu_len = ((uint32_t)buf[rpos] << 24) |
++                   ((uint32_t)buf[rpos + 1u] << 16) |
++                   ((uint32_t)buf[rpos + 2u] << 8) |
++                   (uint32_t)buf[rpos + 3u];
++        if (nalu_len > len - rpos - 4u)
++            return -1;
++
++        if (nalu_len == 0) {
++            drop = true;
++        } else if (!is_hevc) {
++            uint8_t nal_type = buf[rpos + 4u] & 0x1fu;
++            if (nal_type == 7u || nal_type == 8u || nal_type == 9u)
++                drop = true;
++        } else if (nalu_len >= 2u) {
++            uint8_t nal_type = (buf[rpos + 4u] >> 1) & 0x3fu;
++            if (nal_type == 32u || nal_type == 33u ||
++                nal_type == 34u || nal_type == 35u)
++                drop = true;
++        }
++
++        if (!drop) {
++            if (wpos != rpos)
++                memmove(buf + wpos, buf + rpos, 4u + (size_t)nalu_len);
++            wpos += 4u + (size_t)nalu_len;
++        }
++        rpos += 4u + (size_t)nalu_len;
++    }
++
++    *inout_len = wpos;
++    return 0;
++}
++
++static bool find_annexb_start_code(const uint8_t *buf,
++                                   size_t len,
++                                   size_t from,
++                                   size_t *sc_start,
++                                   size_t *sc_after)
++{
++    if (len < 3u || from > len - 3u)
++        return false;
++
++    for (size_t i = from; i <= len - 3u; i++) {
++        if (buf[i] == 0x00u && buf[i + 1u] == 0x00u && buf[i + 2u] == 0x01u) {
++            if (i > from && buf[i - 1u] == 0x00u)
++                *sc_start = i - 1u;
++            else
++                *sc_start = i;
++            *sc_after = i + 3u;
++            return true;
++        }
++    }
++
++    return false;
++}
++
++static bool range_has_nonzero(const uint8_t *buf, size_t start, size_t end)
++{
++    for (size_t i = start; i < end; i++) {
++        if (buf[i] != 0x00u)
++            return true;
++    }
++    return false;
++}
++
++int vt_annexb_to_length_prefixed(const uint8_t *src,
++                                 size_t src_len,
++                                 uint8_t **dst_buf,
++                                 size_t *dst_len,
++                                 size_t *dst_cap,
++                                 size_t max_total_bytes)
++{
++    size_t sc_start = 0, sc_after = 0;
++
++    if (!dst_buf || !dst_len || !dst_cap)
++        return -1;
++    if (!src || src_len == 0)
++        return 0;
++    if (src_len > max_total_bytes)
++        return -1;
++
++    if (!find_annexb_start_code(src, src_len, 0, &sc_start, &sc_after)) {
++        if (!range_has_nonzero(src, 0, src_len))
++            return 0;
++        return append_length_prefixed_nalu(src, src_len, dst_buf, dst_len,
++                                           dst_cap, max_total_bytes);
++    }
++
++    if (sc_start > 0 && range_has_nonzero(src, 0, sc_start)) {
++        if (append_length_prefixed_nalu(src, sc_start, dst_buf, dst_len,
++                                        dst_cap, max_total_bytes) != 0)
++            return -1;
++    }
++
++    while (sc_after <= src_len) {
++        size_t next_start = 0, next_after = 0;
++        size_t nalu_start = sc_after;
++        size_t nalu_end;
++
++        if (find_annexb_start_code(src, src_len, nalu_start,
++                                   &next_start, &next_after)) {
++            nalu_end = next_start;
++            if (nalu_end > nalu_start) {
++                if (append_length_prefixed_nalu(src + nalu_start,
++                                                nalu_end - nalu_start,
++                                                dst_buf, dst_len, dst_cap,
++                                                max_total_bytes) != 0)
++                    return -1;
++            }
++            sc_start = next_start;
++            sc_after = next_after;
++        } else {
++            nalu_end = src_len;
++            if (nalu_end > nalu_start) {
++                if (append_length_prefixed_nalu(src + nalu_start,
++                                                nalu_end - nalu_start,
++                                                dst_buf, dst_len, dst_cap,
++                                                max_total_bytes) != 0)
++                    return -1;
++            }
++            break;
++        }
++    }
++
++    return 0;
++}
++
++static uint32_t read_be_len(const uint8_t *p, unsigned len_size)
++{
++    uint32_t v = 0;
++
++    for (unsigned i = 0; i < len_size; i++)
++        v = (v << 8) | p[i];
++    return v;
++}
++
++int vt_avcc_to_annexb(unsigned num_param_sets,
++                      const uint8_t * const *param_sets,
++                      const size_t *param_set_sizes,
++                      const uint8_t *sample_data,
++                      size_t sample_len,
++                      unsigned nal_len_size,
++                      uint8_t **out_buf,
++                      size_t *out_len)
++{
++    size_t total_out = 0;
++    size_t offset = 0;
++    unsigned nalu_count = 0;
++    uint8_t *buf;
++    size_t pos = 0;
++
++    if (!out_buf || !out_len || !sample_data || sample_len == 0 ||
++        sample_len > VT_MAX_CODED_BYTES)
++        return -1;
++
++    if (nal_len_size != 1u && nal_len_size != 2u && nal_len_size != 4u)
++        return -1;
++
++    if (num_param_sets > 0 && (!param_sets || !param_set_sizes))
++        return -1;
++
++    for (unsigned i = 0; i < num_param_sets; i++) {
++        if (!param_sets[i] || param_set_sizes[i] == 0 ||
++            param_set_sizes[i] > VT_MAX_CODED_BYTES ||
++            total_out > VT_MAX_CODED_BYTES - 4u - param_set_sizes[i])
++            return -1;
++        total_out += 4u + param_set_sizes[i];
++    }
++
++    while (offset < sample_len) {
++        uint32_t nalu_len;
++
++        if (sample_len - offset < nal_len_size)
++            return -1;
++
++        nalu_len = read_be_len(sample_data + offset, nal_len_size);
++        offset += nal_len_size;
++
++        if (nalu_len > sample_len - offset)
++            return -1;
++
++        if (nalu_len > 0) {
++            if (total_out > VT_MAX_CODED_BYTES - 4u - (size_t)nalu_len)
++                return -1;
++            total_out += 4u + (size_t)nalu_len;
++            nalu_count++;
++        }
++
++        offset += nalu_len;
++    }
++
++    if (nalu_count == 0 || total_out == 0)
++        return -1;
++
++    buf = malloc(total_out);
++    if (!buf)
++        return -1;
++
++    for (unsigned i = 0; i < num_param_sets; i++) {
++        buf[pos++] = 0x00u;
++        buf[pos++] = 0x00u;
++        buf[pos++] = 0x00u;
++        buf[pos++] = 0x01u;
++        memcpy(buf + pos, param_sets[i], param_set_sizes[i]);
++        pos += param_set_sizes[i];
++    }
++
++    offset = 0;
++    while (offset < sample_len) {
++        uint32_t nalu_len = read_be_len(sample_data + offset, nal_len_size);
++        offset += nal_len_size;
++        if (nalu_len > 0) {
++            buf[pos++] = 0x00u;
++            buf[pos++] = 0x00u;
++            buf[pos++] = 0x00u;
++            buf[pos++] = 0x01u;
++            memcpy(buf + pos, sample_data + offset, nalu_len);
++            pos += nalu_len;
++        }
++        offset += nalu_len;
++    }
++
++    *out_buf = buf;
++    *out_len = pos;
++    return 0;
++}
++
++int vt_parse_h264_first_vcl_slice(const uint8_t *avcc_data,
++                                  size_t avcc_len,
++                                  uint32_t *out_pps_id,
++                                  bool *out_is_idr)
++{
++    size_t offset = 0;
++
++    if (out_pps_id)
++        *out_pps_id = 0;
++    if (out_is_idr)
++        *out_is_idr = false;
++    if (!avcc_data || avcc_len < 6u)
++        return -1;
++
++    while (offset + 4u <= avcc_len) {
++        uint32_t nalu_len = read_be_len(avcc_data + offset, 4u);
++        const uint8_t *nalu;
++        uint8_t nal_type;
++
++        offset += 4u;
++        if (nalu_len > avcc_len - offset)
++            return -1;
++
++        nalu = avcc_data + offset;
++        offset += nalu_len;
++        if (nalu_len < 2u || (nalu[0] & 0x80u) != 0)
++            continue;
++
++        nal_type = nalu[0] & 0x1fu;
++        if (nal_type >= 1u && nal_type <= 5u) {
++            struct vt_ebsp_reader r;
++            uint32_t pps_id;
++
++            vt_ebsp_reader_init(&r, nalu + 1u, nalu_len - 1u);
++            (void)vt_ebsp_get_ue(&r);
++            (void)vt_ebsp_get_ue(&r);
++            pps_id = vt_ebsp_get_ue(&r);
++            if (r.eof || pps_id > 255u)
++                return -1;
++
++            if (out_pps_id)
++                *out_pps_id = pps_id;
++            if (out_is_idr)
++                *out_is_idr = (nal_type == 5u);
++            return 0;
++        }
++    }
++
++    return -1;
++}
++
++static bool h264_matrix_is_custom(const uint8_t *list, size_t len)
++{
++    bool any_nonzero = false;
++    bool any_nonflat = false;
++
++    for (size_t i = 0; i < len; i++) {
++        if (list[i] != 0)
++            any_nonzero = true;
++        if (list[i] != 16u)
++            any_nonflat = true;
++    }
++
++    return any_nonzero && any_nonflat;
++}
++
++static bool h264_scaling_lists_are_custom(const uint8_t lists4x4[6][16],
++                                          const uint8_t lists8x8[6][64],
++                                          bool check_8x8)
++{
++    for (unsigned i = 0; i < 6u; i++) {
++        if (h264_matrix_is_custom(lists4x4[i], 16u))
++            return true;
++    }
++    if (check_8x8) {
++        for (unsigned i = 0; i < 2u; i++) {
++            if (h264_matrix_is_custom(lists8x8[i], 64u))
++                return true;
++        }
++    }
++    return false;
++}
++
++static void write_h264_scaling_list(struct vt_rbsp_writer *w,
++                                    const uint8_t *raster_list,
++                                    const uint8_t *zigzag_map,
++                                    unsigned size)
++{
++    int32_t last_scale = 8;
++
++    for (unsigned j = 0; j < size; j++) {
++        int32_t cur = raster_list[zigzag_map[j]];
++        int32_t delta;
++
++        if (cur <= 0)
++            cur = 16;
++        delta = (cur - last_scale) & 0xff;
++        if (delta > 127)
++            delta -= 256;
++        vt_rbsp_put_se(w, delta);
++        last_scale = cur;
++    }
++}
++
++static uint8_t infer_h264_level_idc(uint32_t mbs, uint32_t max_refs)
++{
++    uint32_t dpb_mbs = mbs * max_refs;
++
++    if (mbs <= 1620u && dpb_mbs <= 8100u)
++        return 30u;
++    if (mbs <= 3600u && dpb_mbs <= 18000u)
++        return 31u;
++    if (mbs <= 8192u && dpb_mbs <= 32768u)
++        return 41u;
++    if (mbs <= 22080u && dpb_mbs <= 110400u)
++        return 50u;
++    if (mbs <= 36864u && dpb_mbs <= 184320u)
++        return 51u;
++    return 52u;
++}
++
++int vt_synthesize_h264_param_sets(const struct virgl_h264_picture_desc *desc,
++                                  enum pipe_video_profile codec_profile,
++                                  uint32_t codec_level,
++                                  uint32_t codec_width,
++                                  uint32_t codec_height,
++                                  uint32_t codec_max_refs,
++                                  const uint8_t *avcc_data,
++                                  size_t avcc_len,
++                                  struct vt_h264_param_sets *out)
++{
++    const struct virgl_h264_sps *sps;
++    const struct virgl_h264_pps *pps;
++    uint8_t rbsp[VT_MAX_PARAM_SET_BYTES];
++    struct vt_rbsp_writer w;
++    uint32_t slice_pps_id = 0;
++    bool is_idr = false;
++    enum pipe_video_profile eff_profile;
++    uint8_t profile_idc;
++    uint8_t constraint_byte = 0;
++    uint8_t level_idc;
++    bool sps_has_custom_scaling;
++    bool pps_has_custom_scaling;
++    bool emit_sps_scaling = false;
++    bool emit_pps_scaling = false;
++    uint32_t frame_mbs_only;
++    uint32_t map_unit_h, aligned_w, aligned_h;
++    uint32_t mb_w, mb_h;
++    uint32_t max_refs;
++    uint32_t l0_active, l1_active;
++    uint8_t nal_hdr;
++
++    if (!desc || !out || codec_width < 16u || codec_height < 16u ||
++        codec_width > VT_H264_MAX_DIM || codec_height > VT_H264_MAX_DIM ||
++        (codec_width & 1u) != 0 || (codec_height & 1u) != 0)
++        return -1;
++
++    memset(out, 0, sizeof(*out));
++    sps = &desc->pps.sps;
++    pps = &desc->pps;
++
++    if (avcc_data && avcc_len >= 6u)
++        (void)vt_parse_h264_first_vcl_slice(avcc_data, avcc_len,
++                                            &slice_pps_id, &is_idr);
++
++    eff_profile = (desc->base.profile != PIPE_VIDEO_PROFILE_UNKNOWN)
++        ? (enum pipe_video_profile)desc->base.profile
++        : codec_profile;
++
++    switch (eff_profile) {
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE:
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE:
++        profile_idc = 66u;
++        constraint_byte = 0x40u;
++        break;
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN:
++        profile_idc = 77u;
++        break;
++    case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH:
++    default:
++        profile_idc = 100u;
++        break;
++    }
++
++    if (profile_idc == 66u &&
++        (pps->entropy_coding_mode_flag || pps->weighted_pred_flag ||
++         pps->weighted_bipred_idc != 0)) {
++        profile_idc = 77u;
++        constraint_byte = 0;
++    }
++
++    sps_has_custom_scaling =
++        h264_scaling_lists_are_custom(sps->ScalingList4x4, sps->ScalingList8x8,
++                                      true);
++    pps_has_custom_scaling =
++        h264_scaling_lists_are_custom(pps->ScalingList4x4, pps->ScalingList8x8,
++                                      pps->transform_8x8_mode_flag != 0);
++
++    if (sps->seq_scaling_matrix_present_flag ||
++        pps_has_custom_scaling ||
++        pps->transform_8x8_mode_flag ||
++        pps->second_chroma_qp_index_offset != pps->chroma_qp_index_offset ||
++        sps->bit_depth_luma_minus8 != 0 ||
++        sps->bit_depth_chroma_minus8 != 0) {
++        profile_idc = 100u;
++        constraint_byte = 0;
++    }
++
++    if (profile_idc == 100u) {
++        if (sps->seq_scaling_matrix_present_flag) {
++            emit_sps_scaling = true;
++            if (pps_has_custom_scaling && sps_has_custom_scaling &&
++                (memcmp(pps->ScalingList4x4, sps->ScalingList4x4,
++                        sizeof(pps->ScalingList4x4)) != 0 ||
++                 (pps->transform_8x8_mode_flag &&
++                  memcmp(pps->ScalingList8x8, sps->ScalingList8x8, 2u * 64u) != 0))) {
++                emit_pps_scaling = true;
++            }
++        } else if (pps_has_custom_scaling) {
++            emit_pps_scaling = true;
++        }
++    }
++
++    frame_mbs_only = (desc->field_pic_flag || sps->mb_adaptive_frame_field_flag)
++        ? 0u
++        : 1u;
++    map_unit_h = frame_mbs_only ? 16u : 32u;
++    aligned_w = (codec_width + 15u) & ~15u;
++    aligned_h = (codec_height + map_unit_h - 1u) & ~(map_unit_h - 1u);
++    mb_w = aligned_w / 16u;
++    mb_h = aligned_h / 16u;
++
++    max_refs = sps->max_num_ref_frames;
++    if (desc->num_ref_frames > max_refs)
++        max_refs = desc->num_ref_frames;
++    if (codec_max_refs > max_refs)
++        max_refs = codec_max_refs;
++    max_refs = clamp_u32(max_refs, 1u, 16u);
++
++    if (sps->level_idc >= 10u && sps->level_idc <= 62u) {
++        level_idc = sps->level_idc;
++    } else {
++        uint8_t min_lvl = infer_h264_level_idc(mb_w * mb_h, max_refs);
++        if (codec_level >= 10u && codec_level <= 62u && codec_level >= min_lvl)
++            level_idc = (uint8_t)codec_level;
++        else
++            level_idc = min_lvl;
++    }
++
++    vt_rbsp_init(&w, rbsp, sizeof(rbsp));
++    vt_rbsp_put_u(&w, profile_idc, 8u);
++    vt_rbsp_put_u(&w, constraint_byte, 8u);
++    vt_rbsp_put_u(&w, level_idc, 8u);
++    vt_rbsp_put_ue(&w, 0u);
++
++    if (profile_idc == 100u) {
++        uint32_t chroma_idc = sps->chroma_format_idc ? sps->chroma_format_idc : 1u;
++
++        chroma_idc = clamp_u32(chroma_idc, 0u, 3u);
++        vt_rbsp_put_ue(&w, chroma_idc);
++        if (chroma_idc == 3u)
++            vt_rbsp_put_bit(&w, sps->separate_colour_plane_flag ? 1u : 0u);
++        vt_rbsp_put_ue(&w, clamp_u32(sps->bit_depth_luma_minus8, 0u, 6u));
++        vt_rbsp_put_ue(&w, clamp_u32(sps->bit_depth_chroma_minus8, 0u, 6u));
++        vt_rbsp_put_bit(&w, 0u);
++        vt_rbsp_put_bit(&w, emit_sps_scaling ? 1u : 0u);
++        if (emit_sps_scaling) {
++            const uint8_t (*src4)[16] = sps_has_custom_scaling
++                ? sps->ScalingList4x4
++                : pps->ScalingList4x4;
++            const uint8_t (*src8)[64] = sps_has_custom_scaling
++                ? sps->ScalingList8x8
++                : pps->ScalingList8x8;
++            unsigned list_cnt = (chroma_idc != 3u) ? 8u : 12u;
++
++            for (unsigned i = 0; i < list_cnt; i++) {
++                vt_rbsp_put_bit(&w, 1u);
++                if (i < 6u)
++                    write_h264_scaling_list(&w, src4[i], h264_zigzag_4x4, 16u);
++                else
++                    write_h264_scaling_list(&w, src8[i - 6u], h264_zigzag_8x8, 64u);
++            }
++        }
++    }
++
++    vt_rbsp_put_ue(&w, clamp_u32(sps->log2_max_frame_num_minus4, 0u, 12u));
++    {
++        uint32_t poc_type = clamp_u32(sps->pic_order_cnt_type, 0u, 2u);
++        vt_rbsp_put_ue(&w, poc_type);
++        if (poc_type == 0u) {
++            vt_rbsp_put_ue(&w, clamp_u32(sps->log2_max_pic_order_cnt_lsb_minus4, 0u, 12u));
++        } else if (poc_type == 1u) {
++            vt_rbsp_put_bit(&w, sps->delta_pic_order_always_zero_flag ? 1u : 0u);
++            vt_rbsp_put_se(&w, sps->offset_for_non_ref_pic);
++            vt_rbsp_put_se(&w, sps->offset_for_top_to_bottom_field);
++            vt_rbsp_put_ue(&w, sps->num_ref_frames_in_pic_order_cnt_cycle);
++            for (unsigned i = 0; i < sps->num_ref_frames_in_pic_order_cnt_cycle; i++)
++                vt_rbsp_put_se(&w, sps->offset_for_ref_frame[i]);
++        }
++    }
++
++    vt_rbsp_put_ue(&w, max_refs);
++    vt_rbsp_put_bit(&w, 1u);
++    vt_rbsp_put_ue(&w, (aligned_w / 16u) - 1u);
++    vt_rbsp_put_ue(&w, (aligned_h / map_unit_h) - 1u);
++    vt_rbsp_put_bit(&w, frame_mbs_only);
++    if (!frame_mbs_only)
++        vt_rbsp_put_bit(&w, sps->mb_adaptive_frame_field_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, (!frame_mbs_only || sps->direct_8x8_inference_flag) ? 1u : 0u);
++
++    if (aligned_w > codec_width || aligned_h > codec_height) {
++        uint32_t crop_unit_y = 2u * (2u - frame_mbs_only);
++        vt_rbsp_put_bit(&w, 1u);
++        vt_rbsp_put_ue(&w, 0u);
++        vt_rbsp_put_ue(&w, (aligned_w - codec_width) / 2u);
++        vt_rbsp_put_ue(&w, 0u);
++        vt_rbsp_put_ue(&w, (aligned_h - codec_height) / crop_unit_y);
++    } else {
++        vt_rbsp_put_bit(&w, 0u);
++    }
++
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    nal_hdr = 0x67u;
++    if (vt_rbsp_to_ebsp_nalu(&nal_hdr, 1u, rbsp, vt_rbsp_byte_len(&w),
++                             out->sps, sizeof(out->sps), &out->sps_len) != 0)
++        return -1;
++
++    l0_active = desc->num_ref_idx_l0_active_minus1
++        ? desc->num_ref_idx_l0_active_minus1
++        : pps->num_ref_idx_l0_default_active_minus1;
++    l1_active = desc->num_ref_idx_l1_active_minus1
++        ? desc->num_ref_idx_l1_active_minus1
++        : pps->num_ref_idx_l1_default_active_minus1;
++    l0_active = clamp_u32(l0_active, 0u, 31u);
++    l1_active = clamp_u32(l1_active, 0u, 31u);
++
++    vt_rbsp_init(&w, rbsp, sizeof(rbsp));
++    vt_rbsp_put_ue(&w, slice_pps_id);
++    vt_rbsp_put_ue(&w, 0u);
++    vt_rbsp_put_bit(&w, pps->entropy_coding_mode_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->bottom_field_pic_order_in_frame_present_flag ? 1u : 0u);
++    vt_rbsp_put_ue(&w, 0u);
++    vt_rbsp_put_ue(&w, l0_active);
++    vt_rbsp_put_ue(&w, l1_active);
++    vt_rbsp_put_bit(&w, pps->weighted_pred_flag ? 1u : 0u);
++    vt_rbsp_put_u(&w, (pps->weighted_bipred_idc <= 2u) ? pps->weighted_bipred_idc : 0u, 2u);
++    vt_rbsp_put_se(&w, clamp_i32(pps->pic_init_qp_minus26, -26, 25));
++    vt_rbsp_put_se(&w, clamp_i32(pps->pic_init_qs_minus26, -26, 25));
++    vt_rbsp_put_se(&w, clamp_i32(pps->chroma_qp_index_offset, -12, 12));
++    vt_rbsp_put_bit(&w, pps->deblocking_filter_control_present_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->constrained_intra_pred_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->redundant_pic_cnt_present_flag ? 1u : 0u);
++
++    if (profile_idc == 100u) {
++        vt_rbsp_put_bit(&w, pps->transform_8x8_mode_flag ? 1u : 0u);
++        vt_rbsp_put_bit(&w, emit_pps_scaling ? 1u : 0u);
++        if (emit_pps_scaling) {
++            unsigned num_lists = pps->transform_8x8_mode_flag ? 8u : 6u;
++            for (unsigned i = 0; i < num_lists; i++) {
++                vt_rbsp_put_bit(&w, 1u);
++                if (i < 6u)
++                    write_h264_scaling_list(&w, pps->ScalingList4x4[i],
++                                            h264_zigzag_4x4, 16u);
++                else
++                    write_h264_scaling_list(&w, pps->ScalingList8x8[i - 6u],
++                                            h264_zigzag_8x8, 64u);
++            }
++        }
++        vt_rbsp_put_se(&w, clamp_i32(pps->second_chroma_qp_index_offset, -12, 12));
++    }
++
++    vt_rbsp_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    nal_hdr = 0x68u;
++    if (vt_rbsp_to_ebsp_nalu(&nal_hdr, 1u, rbsp, vt_rbsp_byte_len(&w),
++                             out->pps, sizeof(out->pps), &out->pps_len) != 0)
++        return -1;
++
++    out->slice_pps_id = slice_pps_id;
++    out->profile_idc = profile_idc;
++    out->is_idr = is_idr;
++    return 0;
++}
++
++int vt_parse_hevc_first_vcl_slice(const uint8_t *hvcc_data,
++                                  size_t hvcc_len,
++                                  const struct virgl_h265_picture_desc *desc,
++                                  uint32_t *out_pps_id,
++                                  bool *out_is_irap,
++                                  bool *out_st_rps_in_sps,
++                                  uint32_t *out_st_rps_idx)
++{
++    size_t offset = 0;
++
++    if (out_pps_id)
++        *out_pps_id = 0;
++    if (out_is_irap)
++        *out_is_irap = false;
++    if (out_st_rps_in_sps)
++        *out_st_rps_in_sps = false;
++    if (out_st_rps_idx)
++        *out_st_rps_idx = 0;
++    if (!hvcc_data || hvcc_len < 7u)
++        return -1;
++
++    while (offset + 4u <= hvcc_len) {
++        uint32_t nalu_len = read_be_len(hvcc_data + offset, 4u);
++        const uint8_t *nalu;
++        uint8_t nal_type;
++
++        offset += 4u;
++        if (nalu_len > hvcc_len - offset)
++            return -1;
++
++        nalu = hvcc_data + offset;
++        offset += nalu_len;
++        if (nalu_len < 3u || (nalu[0] & 0x80u) != 0 || (nalu[1] & 0x07u) == 0)
++            continue;
++
++        nal_type = (nalu[0] >> 1) & 0x3fu;
++        if (nal_type <= 31u) {
++            struct vt_ebsp_reader r;
++            uint32_t first_seg, pps_id;
++            bool is_irap = (nal_type >= 16u && nal_type <= 23u);
++            bool is_idr = (nal_type == 19u || nal_type == 20u);
++
++            vt_ebsp_reader_init(&r, nalu + 2u, nalu_len - 2u);
++            first_seg = vt_ebsp_get_bit(&r);
++            if (is_irap)
++                (void)vt_ebsp_get_bit(&r);
++            pps_id = vt_ebsp_get_ue(&r);
++            if (r.eof || pps_id > 63u)
++                return -1;
++
++            if (out_pps_id)
++                *out_pps_id = pps_id;
++            if (out_is_irap)
++                *out_is_irap = is_irap;
++
++            if (desc && first_seg == 1u && !is_idr) {
++                const struct virgl_h265_pps *pps = &desc->pps;
++                const struct virgl_h265_sps *sps = &pps->sps;
++                unsigned num_st_rps = clamp_u32(sps->num_short_term_ref_pic_sets, 0u, 64u);
++                unsigned poc_bits = clamp_u32(sps->log2_max_pic_order_cnt_lsb_minus4, 0u, 12u) + 4u;
++
++                for (unsigned i = 0; i < (pps->num_extra_slice_header_bits & 7u); i++)
++                    (void)vt_ebsp_get_bit(&r);
++                (void)vt_ebsp_get_ue(&r);
++                if (pps->output_flag_present_flag)
++                    (void)vt_ebsp_get_bit(&r);
++                if (sps->separate_colour_plane_flag == 1u)
++                    (void)vt_ebsp_get_u(&r, 2u);
++                (void)vt_ebsp_get_u(&r, poc_bits);
++                if (!r.eof) {
++                    uint32_t sps_flag = vt_ebsp_get_bit(&r);
++                    if (!r.eof && sps_flag == 1u && num_st_rps > 0) {
++                        uint32_t rps_idx = 0;
++                        if (num_st_rps > 1u)
++                            rps_idx = vt_ebsp_get_u(&r, ceil_log2_u32(num_st_rps));
++                        if (!r.eof && rps_idx < num_st_rps) {
++                            if (out_st_rps_in_sps)
++                                *out_st_rps_in_sps = true;
++                            if (out_st_rps_idx)
++                                *out_st_rps_idx = rps_idx;
++                        }
++                    }
++                }
++            }
++
++            return 0;
++        }
++    }
++
++    return -1;
++}
++
++struct hevc_poc_entry {
++    int32_t poc;
++    uint8_t used;
++};
++
++static void reconstruct_hevc_st_rps(const struct virgl_h265_picture_desc *desc,
++                                    struct vt_hevc_st_rps *out_rps)
++{
++    bool slot_present[16] = { false };
++    bool slot_used[16] = { false };
++    bool slot_lt[16] = { false };
++    struct hevc_poc_entry neg[16];
++    struct hevc_poc_entry pos[16];
++    unsigned neg_cnt = 0, pos_cnt = 0;
++    int32_t curr_poc = desc->CurrPicOrderCntVal;
++
++    memset(out_rps, 0, sizeof(*out_rps));
++    out_rps->valid = true;
++
++    for (unsigned i = 0; i < 16u; i++) {
++        if (desc->IsLongTerm[i])
++            slot_lt[i] = true;
++        if (desc->ref[i] != 0u && desc->ref[i] != 0xffffffffu)
++            slot_present[i] = true;
++    }
++
++    for (unsigned k = 0; k < desc->NumPocLtCurr && k < 8u; k++) {
++        uint8_t idx = desc->RefPicSetLtCurr[k];
++        if (idx < 16u)
++            slot_lt[idx] = true;
++    }
++
++    for (unsigned k = 0; k < desc->NumPocStCurrBefore && k < 8u; k++) {
++        uint8_t idx = desc->RefPicSetStCurrBefore[k];
++        if (idx < 16u && !slot_lt[idx]) {
++            slot_present[idx] = true;
++            slot_used[idx] = true;
++        }
++    }
++
++    for (unsigned k = 0; k < desc->NumPocStCurrAfter && k < 8u; k++) {
++        uint8_t idx = desc->RefPicSetStCurrAfter[k];
++        if (idx < 16u && !slot_lt[idx]) {
++            slot_present[idx] = true;
++            slot_used[idx] = true;
++        }
++    }
++
++    for (unsigned i = 0; i < 16u; i++) {
++        int32_t poc;
++
++        if (!slot_present[i] || slot_lt[i])
++            continue;
++        poc = desc->PicOrderCntVal[i];
++        if (poc == curr_poc)
++            continue;
++
++        if (poc < curr_poc) {
++            bool dup = false;
++            for (unsigned j = 0; j < neg_cnt; j++) {
++                if (neg[j].poc == poc) {
++                    neg[j].used |= slot_used[i] ? 1u : 0u;
++                    dup = true;
++                    break;
++                }
++            }
++            if (!dup && neg_cnt < 15u) {
++                neg[neg_cnt].poc = poc;
++                neg[neg_cnt].used = slot_used[i] ? 1u : 0u;
++                neg_cnt++;
++            }
++        } else {
++            bool dup = false;
++            for (unsigned j = 0; j < pos_cnt; j++) {
++                if (pos[j].poc == poc) {
++                    pos[j].used |= slot_used[i] ? 1u : 0u;
++                    dup = true;
++                    break;
++                }
++            }
++            if (!dup && pos_cnt < 15u) {
++                pos[pos_cnt].poc = poc;
++                pos[pos_cnt].used = slot_used[i] ? 1u : 0u;
++                pos_cnt++;
++            }
++        }
++    }
++
++    for (unsigned i = 1; i < neg_cnt; i++) {
++        struct hevc_poc_entry key = neg[i];
++        unsigned j = i;
++        while (j > 0 && neg[j - 1u].poc < key.poc) {
++            neg[j] = neg[j - 1u];
++            j--;
++        }
++        neg[j] = key;
++    }
++
++    for (unsigned i = 1; i < pos_cnt; i++) {
++        struct hevc_poc_entry key = pos[i];
++        unsigned j = i;
++        while (j > 0 && pos[j - 1u].poc > key.poc) {
++            pos[j] = pos[j - 1u];
++            j--;
++        }
++        pos[j] = key;
++    }
++
++    while (neg_cnt + pos_cnt > 15u) {
++        if (pos_cnt > neg_cnt)
++            pos_cnt--;
++        else
++            neg_cnt--;
++    }
++
++    out_rps->num_negative_pics = (uint8_t)neg_cnt;
++    out_rps->num_positive_pics = (uint8_t)pos_cnt;
++
++    for (unsigned j = 0; j < neg_cnt; j++) {
++        int64_t ref_base = (j == 0) ? (int64_t)curr_poc : (int64_t)neg[j - 1u].poc;
++        int64_t delta_minus1 = ref_base - (int64_t)neg[j].poc - 1;
++        out_rps->delta_poc_s0_minus1[j] =
++            (uint16_t)clamp_u32((uint32_t)clamp_i32((int32_t)delta_minus1, 0, 32767), 0u, 32767u);
++        out_rps->used_by_curr_pic_s0_flag[j] = neg[j].used;
++    }
++
++    for (unsigned j = 0; j < pos_cnt; j++) {
++        int64_t ref_base = (j == 0) ? (int64_t)curr_poc : (int64_t)pos[j - 1u].poc;
++        int64_t delta_minus1 = (int64_t)pos[j].poc - ref_base - 1;
++        out_rps->delta_poc_s1_minus1[j] =
++            (uint16_t)clamp_u32((uint32_t)clamp_i32((int32_t)delta_minus1, 0, 32767), 0u, 32767u);
++        out_rps->used_by_curr_pic_s1_flag[j] = pos[j].used;
++    }
++}
++
++static void write_hevc_profile_tier_level(struct vt_rbsp_writer *w,
++                                          bool is_main10,
++                                          uint8_t level_idc)
++{
++    uint32_t profile_idc = is_main10 ? 2u : 1u;
++    uint32_t compat_flags = is_main10 ? 0x20000000u : 0x60000000u;
++
++    vt_rbsp_put_u(w, 0u, 2u);
++    vt_rbsp_put_bit(w, 0u);
++    vt_rbsp_put_u(w, profile_idc, 5u);
++    vt_rbsp_put_u(w, compat_flags, 32u);
++    vt_rbsp_put_bit(w, 1u);
++    vt_rbsp_put_bit(w, 0u);
++    vt_rbsp_put_bit(w, 1u);
++    vt_rbsp_put_bit(w, 1u);
++    vt_rbsp_put_u(w, 0u, 12u);
++    vt_rbsp_put_u(w, 0u, 32u);
++    vt_rbsp_put_u(w, level_idc, 8u);
++}
++
++static void write_hevc_scaling_list_data(struct vt_rbsp_writer *w,
++                                         const struct virgl_h265_sps *sps)
++{
++    /* Mesa pre-scans HEVC ScalingList arrays into up-right diagonal order. */
++    for (unsigned size_id = 0; size_id < 4u; size_id++) {
++        unsigned num_matrices = (size_id == 3u) ? 2u : 6u;
++        unsigned coef_num = (size_id == 0u) ? 16u : 64u;
++
++        for (unsigned matrix_id = 0; matrix_id < num_matrices; matrix_id++) {
++            int32_t next_coef = 8;
++            const uint8_t *list = (size_id == 0u) ? sps->ScalingList4x4[matrix_id]
++                                : (size_id == 1u) ? sps->ScalingList8x8[matrix_id]
++                                : (size_id == 2u) ? sps->ScalingList16x16[matrix_id]
++                                                  : sps->ScalingList32x32[matrix_id];
++
++            vt_rbsp_put_bit(w, 1u);
++            if (size_id > 1u) {
++                int32_t dc = (size_id == 2u)
++                    ? sps->ScalingListDCCoeff16x16[matrix_id]
++                    : sps->ScalingListDCCoeff32x32[matrix_id];
++                if (dc <= 0)
++                    dc = 16;
++                vt_rbsp_put_se(w, dc - 8);
++                next_coef = dc;
++            }
++
++            for (unsigned k = 0; k < coef_num; k++) {
++                int32_t cur = list[k] ? list[k] : 16;
++                int32_t delta = (cur - next_coef) & 0xff;
++                if (delta > 127)
++                    delta -= 256;
++                vt_rbsp_put_se(w, delta);
++                next_coef = cur;
++            }
++        }
++    }
++}
++
++static void write_hevc_st_rps(struct vt_rbsp_writer *w,
++                              unsigned idx,
++                              const struct vt_hevc_st_rps *rps)
++{
++    if (idx > 0u)
++        vt_rbsp_put_bit(w, 0u);
++
++    if (!rps || !rps->valid) {
++        vt_rbsp_put_ue(w, 0u);
++        vt_rbsp_put_ue(w, 0u);
++        return;
++    }
++
++    vt_rbsp_put_ue(w, rps->num_negative_pics);
++    vt_rbsp_put_ue(w, rps->num_positive_pics);
++    for (unsigned j = 0; j < rps->num_negative_pics; j++) {
++        vt_rbsp_put_ue(w, rps->delta_poc_s0_minus1[j]);
++        vt_rbsp_put_bit(w, rps->used_by_curr_pic_s0_flag[j] ? 1u : 0u);
++    }
++    for (unsigned j = 0; j < rps->num_positive_pics; j++) {
++        vt_rbsp_put_ue(w, rps->delta_poc_s1_minus1[j]);
++        vt_rbsp_put_bit(w, rps->used_by_curr_pic_s1_flag[j] ? 1u : 0u);
++    }
++}
++
++int vt_synthesize_hevc_param_sets(const struct virgl_h265_picture_desc *desc,
++                                  enum pipe_video_profile codec_profile,
++                                  uint32_t codec_level,
++                                  uint32_t codec_width,
++                                  uint32_t codec_height,
++                                  uint32_t codec_max_refs,
++                                  const uint8_t *hvcc_data,
++                                  size_t hvcc_len,
++                                  struct vt_hevc_rps_state *rps_state,
++                                  struct vt_hevc_param_sets *out)
++{
++    const struct virgl_h265_sps *sps;
++    const struct virgl_h265_pps *pps;
++    struct vt_hevc_rps_state local_rps;
++    uint8_t rbsp[VT_MAX_PARAM_SET_BYTES];
++    struct vt_rbsp_writer w;
++    uint32_t slice_pps_id = 0;
++    bool is_irap = false;
++    bool st_rps_in_sps = false;
++    uint32_t st_rps_idx = 0;
++    bool is_main10;
++    uint8_t level_idc;
++    uint32_t num_st_rps;
++    uint32_t max_dec_buf_minus1;
++    uint32_t min_cb_minus3, diff_cb;
++    uint32_t min_tb_minus2, diff_tb;
++    uint32_t min_cb_size, raw_w, raw_h, disp_w, disp_h, coded_w, coded_h;
++    uint32_t chroma_idc, poc_lsb_minus4;
++    uint8_t nal_hdr[2];
++
++    if (!desc || !out)
++        return -1;
++
++    memset(out, 0, sizeof(*out));
++    sps = &desc->pps.sps;
++    pps = &desc->pps;
++
++    if (!rps_state) {
++        memset(&local_rps, 0, sizeof(local_rps));
++        rps_state = &local_rps;
++    }
++
++    if (hvcc_data && hvcc_len >= 7u) {
++        (void)vt_parse_hevc_first_vcl_slice(hvcc_data, hvcc_len, desc,
++                                            &slice_pps_id, &is_irap,
++                                            &st_rps_in_sps, &st_rps_idx);
++    } else {
++        is_irap = (desc->IDRPicFlag || desc->RAPPicFlag);
++        if (!desc->IDRPicFlag && sps->num_short_term_ref_pic_sets > 0 &&
++            desc->CurrRpsIdx < sps->num_short_term_ref_pic_sets &&
++            desc->CurrRpsIdx < 64u) {
++            st_rps_in_sps = true;
++            st_rps_idx = desc->CurrRpsIdx;
++        }
++    }
++
++    num_st_rps = clamp_u32(sps->num_short_term_ref_pic_sets, 0u, 64u);
++    if (st_rps_in_sps && st_rps_idx < num_st_rps && st_rps_idx < 64u) {
++        struct vt_hevc_st_rps new_rps;
++
++        reconstruct_hevc_st_rps(desc, &new_rps);
++        if (memcmp(&rps_state->sets[st_rps_idx], &new_rps, sizeof(new_rps)) != 0) {
++            rps_state->sets[st_rps_idx] = new_rps;
++            out->st_rps_updated = true;
++            out->updated_st_rps_idx = st_rps_idx;
++        }
++    }
++
++    is_main10 = (codec_profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10 ||
++                 desc->base.profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10 ||
++                 sps->bit_depth_luma_minus8 > 0 ||
++                 sps->bit_depth_chroma_minus8 > 0);
++
++    min_cb_minus3 = clamp_u32(sps->log2_min_luma_coding_block_size_minus3, 0u, 3u);
++    diff_cb = sps->log2_diff_max_min_luma_coding_block_size;
++    if (min_cb_minus3 == 0u && diff_cb == 0u)
++        diff_cb = 3u;
++    if (min_cb_minus3 + 3u + diff_cb > 6u)
++        diff_cb = 6u - (min_cb_minus3 + 3u);
++
++    min_tb_minus2 = clamp_u32(sps->log2_min_transform_block_size_minus2, 0u, 3u);
++    if (min_tb_minus2 + 2u > min_cb_minus3 + 3u)
++        min_tb_minus2 = (min_cb_minus3 + 3u) - 2u;
++    diff_tb = sps->log2_diff_max_min_transform_block_size;
++    if (min_tb_minus2 == 0u && diff_tb == 0u &&
++        sps->log2_min_luma_coding_block_size_minus3 == 0u &&
++        sps->log2_diff_max_min_luma_coding_block_size == 0u)
++        diff_tb = 3u;
++    {
++        uint32_t max_tb_log2 = min_cb_minus3 + 3u + diff_cb;
++        if (max_tb_log2 > 5u)
++            max_tb_log2 = 5u;
++        if (min_tb_minus2 + 2u + diff_tb > max_tb_log2)
++            diff_tb = max_tb_log2 - (min_tb_minus2 + 2u);
++    }
++
++    min_cb_size = 1u << (min_cb_minus3 + 3u);
++    raw_w = sps->pic_width_in_luma_samples ? sps->pic_width_in_luma_samples : codec_width;
++    raw_h = sps->pic_height_in_luma_samples ? sps->pic_height_in_luma_samples : codec_height;
++    if (raw_w < 16u || raw_h < 16u ||
++        raw_w > VT_HEVC_MAX_WIDTH || raw_h > VT_HEVC_MAX_DEC_HEIGHT)
++        return -1;
++
++    disp_w = (codec_width >= 16u && codec_width <= raw_w) ? codec_width : raw_w;
++    disp_h = (codec_height >= 16u && codec_height <= raw_h) ? codec_height : raw_h;
++    coded_w = (raw_w + min_cb_size - 1u) & ~(min_cb_size - 1u);
++    coded_h = (raw_h + min_cb_size - 1u) & ~(min_cb_size - 1u);
++
++    if (codec_level >= 30u && codec_level <= 186u)
++        level_idc = (uint8_t)codec_level;
++    else if (coded_w > 4096u || coded_h > 2304u)
++        level_idc = 180u;
++    else
++        level_idc = 153u;
++
++    max_dec_buf_minus1 = sps->sps_max_dec_pic_buffering_minus1;
++    if (codec_max_refs > max_dec_buf_minus1)
++        max_dec_buf_minus1 = codec_max_refs;
++    for (unsigned i = 0; i < num_st_rps; i++) {
++        if (rps_state->sets[i].valid) {
++            uint32_t rps_total = (uint32_t)rps_state->sets[i].num_negative_pics +
++                                 (uint32_t)rps_state->sets[i].num_positive_pics;
++            if (rps_total > max_dec_buf_minus1)
++                max_dec_buf_minus1 = rps_total;
++        }
++    }
++    max_dec_buf_minus1 = clamp_u32(max_dec_buf_minus1, 1u, 15u);
++
++    vt_rbsp_init(&w, rbsp, sizeof(rbsp));
++    vt_rbsp_put_u(&w, 0u, 4u);
++    vt_rbsp_put_bit(&w, 1u);
++    vt_rbsp_put_bit(&w, 1u);
++    vt_rbsp_put_u(&w, 0u, 6u);
++    vt_rbsp_put_u(&w, 0u, 3u);
++    vt_rbsp_put_bit(&w, 1u);
++    vt_rbsp_put_u(&w, 0xffffu, 16u);
++    write_hevc_profile_tier_level(&w, is_main10, level_idc);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_put_ue(&w, max_dec_buf_minus1);
++    vt_rbsp_put_ue(&w, max_dec_buf_minus1);
++    vt_rbsp_put_ue(&w, 0u);
++    vt_rbsp_put_u(&w, 0u, 6u);
++    vt_rbsp_put_ue(&w, 0u);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    nal_hdr[0] = 0x40u;
++    nal_hdr[1] = 0x01u;
++    if (vt_rbsp_to_ebsp_nalu(nal_hdr, 2u, rbsp, vt_rbsp_byte_len(&w),
++                             out->vps, sizeof(out->vps), &out->vps_len) != 0)
++        return -1;
++
++    chroma_idc = sps->chroma_format_idc ? sps->chroma_format_idc : 1u;
++    chroma_idc = clamp_u32(chroma_idc, 0u, 3u);
++    poc_lsb_minus4 = clamp_u32(sps->log2_max_pic_order_cnt_lsb_minus4, 0u, 12u);
++
++    vt_rbsp_init(&w, rbsp, sizeof(rbsp));
++    vt_rbsp_put_u(&w, 0u, 4u);
++    vt_rbsp_put_u(&w, 0u, 3u);
++    vt_rbsp_put_bit(&w, 1u);
++    write_hevc_profile_tier_level(&w, is_main10, level_idc);
++    vt_rbsp_put_ue(&w, 0u);
++    vt_rbsp_put_ue(&w, chroma_idc);
++    if (chroma_idc == 3u)
++        vt_rbsp_put_bit(&w, sps->separate_colour_plane_flag ? 1u : 0u);
++    vt_rbsp_put_ue(&w, coded_w);
++    vt_rbsp_put_ue(&w, coded_h);
++
++    if (coded_w > disp_w || coded_h > disp_h) {
++        uint32_t sub_w = (chroma_idc == 1u || chroma_idc == 2u) ? 2u : 1u;
++        uint32_t sub_h = (chroma_idc == 1u) ? 2u : 1u;
++        vt_rbsp_put_bit(&w, 1u);
++        vt_rbsp_put_ue(&w, 0u);
++        vt_rbsp_put_ue(&w, (coded_w - disp_w) / sub_w);
++        vt_rbsp_put_ue(&w, 0u);
++        vt_rbsp_put_ue(&w, (coded_h - disp_h) / sub_h);
++    } else {
++        vt_rbsp_put_bit(&w, 0u);
++    }
++
++    vt_rbsp_put_ue(&w, clamp_u32(sps->bit_depth_luma_minus8, 0u, 2u));
++    vt_rbsp_put_ue(&w, clamp_u32(sps->bit_depth_chroma_minus8, 0u, 2u));
++    vt_rbsp_put_ue(&w, poc_lsb_minus4);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_put_ue(&w, max_dec_buf_minus1);
++    vt_rbsp_put_ue(&w, max_dec_buf_minus1);
++    vt_rbsp_put_ue(&w, 0u);
++
++    vt_rbsp_put_ue(&w, min_cb_minus3);
++    vt_rbsp_put_ue(&w, diff_cb);
++    vt_rbsp_put_ue(&w, min_tb_minus2);
++    vt_rbsp_put_ue(&w, diff_tb);
++    vt_rbsp_put_ue(&w, sps->max_transform_hierarchy_depth_inter);
++    vt_rbsp_put_ue(&w, sps->max_transform_hierarchy_depth_intra);
++
++    vt_rbsp_put_bit(&w, sps->scaling_list_enabled_flag ? 1u : 0u);
++    if (sps->scaling_list_enabled_flag) {
++        vt_rbsp_put_bit(&w, 1u);
++        write_hevc_scaling_list_data(&w, sps);
++    }
++
++    vt_rbsp_put_bit(&w, sps->amp_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, sps->sample_adaptive_offset_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, sps->pcm_enabled_flag ? 1u : 0u);
++    if (sps->pcm_enabled_flag) {
++        vt_rbsp_put_u(&w, sps->pcm_sample_bit_depth_luma_minus1 & 0xfu, 4u);
++        vt_rbsp_put_u(&w, sps->pcm_sample_bit_depth_chroma_minus1 & 0xfu, 4u);
++        vt_rbsp_put_ue(&w, sps->log2_min_pcm_luma_coding_block_size_minus3);
++        vt_rbsp_put_ue(&w, sps->log2_diff_max_min_pcm_luma_coding_block_size);
++        vt_rbsp_put_bit(&w, sps->pcm_loop_filter_disabled_flag ? 1u : 0u);
++    }
++
++    vt_rbsp_put_ue(&w, num_st_rps);
++    for (unsigned i = 0; i < num_st_rps; i++)
++        write_hevc_st_rps(&w, i, &rps_state->sets[i]);
++
++    vt_rbsp_put_bit(&w, sps->long_term_ref_pics_present_flag ? 1u : 0u);
++    if (sps->long_term_ref_pics_present_flag) {
++        uint32_t num_lt = clamp_u32(sps->num_long_term_ref_pics_sps, 0u, 32u);
++        vt_rbsp_put_ue(&w, num_lt);
++        for (uint32_t i = 0; i < num_lt; i++) {
++            vt_rbsp_put_u(&w, 0u, poc_lsb_minus4 + 4u);
++            vt_rbsp_put_bit(&w, 0u);
++        }
++    }
++
++    vt_rbsp_put_bit(&w, sps->sps_temporal_mvp_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, sps->strong_intra_smoothing_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    nal_hdr[0] = 0x42u;
++    nal_hdr[1] = 0x01u;
++    if (vt_rbsp_to_ebsp_nalu(nal_hdr, 2u, rbsp, vt_rbsp_byte_len(&w),
++                             out->sps, sizeof(out->sps), &out->sps_len) != 0)
++        return -1;
++
++    vt_rbsp_init(&w, rbsp, sizeof(rbsp));
++    vt_rbsp_put_ue(&w, slice_pps_id);
++    vt_rbsp_put_ue(&w, 0u);
++    vt_rbsp_put_bit(&w, pps->dependent_slice_segments_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->output_flag_present_flag ? 1u : 0u);
++    vt_rbsp_put_u(&w, pps->num_extra_slice_header_bits & 7u, 3u);
++    vt_rbsp_put_bit(&w, pps->sign_data_hiding_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->cabac_init_present_flag ? 1u : 0u);
++    vt_rbsp_put_ue(&w, clamp_u32(pps->num_ref_idx_l0_default_active_minus1, 0u, 14u));
++    vt_rbsp_put_ue(&w, clamp_u32(pps->num_ref_idx_l1_default_active_minus1, 0u, 14u));
++    vt_rbsp_put_se(&w, pps->init_qp_minus26);
++    vt_rbsp_put_bit(&w, pps->constrained_intra_pred_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->transform_skip_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->cu_qp_delta_enabled_flag ? 1u : 0u);
++    if (pps->cu_qp_delta_enabled_flag)
++        vt_rbsp_put_ue(&w, pps->diff_cu_qp_delta_depth);
++    vt_rbsp_put_se(&w, clamp_i32(pps->pps_cb_qp_offset, -12, 12));
++    vt_rbsp_put_se(&w, clamp_i32(pps->pps_cr_qp_offset, -12, 12));
++    vt_rbsp_put_bit(&w, pps->pps_slice_chroma_qp_offsets_present_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->weighted_pred_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->weighted_bipred_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->transquant_bypass_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->tiles_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->entropy_coding_sync_enabled_flag ? 1u : 0u);
++
++    if (pps->tiles_enabled_flag) {
++        /* VA-API always provides explicit tile column/row arrays without uniform_spacing_flag. */
++        uint32_t cols_m1 = clamp_u32(pps->num_tile_columns_minus1, 0u, 20u);
++        uint32_t rows_m1 = clamp_u32(pps->num_tile_rows_minus1, 0u, 22u);
++
++        vt_rbsp_put_ue(&w, cols_m1);
++        vt_rbsp_put_ue(&w, rows_m1);
++        vt_rbsp_put_bit(&w, 0u);
++        for (uint32_t i = 0; i < cols_m1; i++)
++            vt_rbsp_put_ue(&w, pps->column_width_minus1[i]);
++        for (uint32_t i = 0; i < rows_m1; i++)
++            vt_rbsp_put_ue(&w, pps->row_height_minus1[i]);
++        vt_rbsp_put_bit(&w, pps->loop_filter_across_tiles_enabled_flag ? 1u : 0u);
++    }
++
++    vt_rbsp_put_bit(&w, pps->pps_loop_filter_across_slices_enabled_flag ? 1u : 0u);
++    /* VA-API omits deblocking_filter_control_present_flag while forwarding override/disabled/offsets. */
++    vt_rbsp_put_bit(&w, 1u);
++    vt_rbsp_put_bit(&w, pps->deblocking_filter_override_enabled_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, pps->pps_deblocking_filter_disabled_flag ? 1u : 0u);
++    if (!pps->pps_deblocking_filter_disabled_flag) {
++        vt_rbsp_put_se(&w, clamp_i32(pps->pps_beta_offset_div2, -6, 6));
++        vt_rbsp_put_se(&w, clamp_i32(pps->pps_tc_offset_div2, -6, 6));
++    }
++
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_put_bit(&w, pps->lists_modification_present_flag ? 1u : 0u);
++    vt_rbsp_put_ue(&w, pps->log2_parallel_merge_level_minus2);
++    vt_rbsp_put_bit(&w, pps->slice_segment_header_extension_present_flag ? 1u : 0u);
++    vt_rbsp_put_bit(&w, 0u);
++    vt_rbsp_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    nal_hdr[0] = 0x44u;
++    nal_hdr[1] = 0x01u;
++    if (vt_rbsp_to_ebsp_nalu(nal_hdr, 2u, rbsp, vt_rbsp_byte_len(&w),
++                             out->pps, sizeof(out->pps), &out->pps_len) != 0)
++        return -1;
++
++    out->slice_pps_id = slice_pps_id;
++    out->is_irap = is_irap;
++    return 0;
++}
+diff --git c/src/vrend/virgl_video_vt_syntax.h i/src/vrend/virgl_video_vt_syntax.h
+new file mode 100644
+index 0000000..649a8ab
+--- /dev/null
++++ i/src/vrend/virgl_video_vt_syntax.h
+@@ -0,0 +1,178 @@
++/**************************************************************************
++ *
++ * Copyright (C) 2026 Omarchy
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++#ifndef VIRGL_VIDEO_VT_SYNTAX_H
++#define VIRGL_VIDEO_VT_SYNTAX_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "pipe/p_video_enums.h"
++#include "pipe/p_video_state.h"
++#include "virgl_video_hw.h"
++
++#define VT_MAX_ACTIVE_CODECS     16u
++#define VT_MAX_ACTIVE_BUFFERS    128u
++#define VT_MAX_BITSTREAM_BYTES   (32u * 1024u * 1024u)
++#define VT_MAX_CODED_BYTES       (64u * 1024u * 1024u)
++#define VT_MIN_DIM               128u
++#define VT_H264_MAX_DIM          4096u
++#define VT_HEVC_MAX_WIDTH        8192u
++#define VT_HEVC_MAX_DEC_HEIGHT   8192u
++#define VT_HEVC_MAX_ENC_HEIGHT   4320u
++#define VT_MAX_PARAM_SET_BYTES   4096u
++#define VT_CHROMA_FORMAT_420     1u
++
++struct vt_rbsp_writer {
++    uint8_t *buf;
++    size_t cap;
++    size_t bit_pos;
++    bool overflow;
++};
++
++struct vt_ebsp_reader {
++    const uint8_t *data;
++    size_t size;
++    size_t byte_pos;
++    unsigned bit_idx;
++    unsigned zero_run;
++    bool eof;
++};
++
++struct vt_h264_param_sets {
++    uint8_t sps[VT_MAX_PARAM_SET_BYTES];
++    size_t sps_len;
++    uint8_t pps[VT_MAX_PARAM_SET_BYTES];
++    size_t pps_len;
++    uint32_t slice_pps_id;
++    uint8_t profile_idc;
++    bool is_idr;
++};
++
++struct vt_hevc_st_rps {
++    bool valid;
++    uint8_t num_negative_pics;
++    uint8_t num_positive_pics;
++    uint16_t delta_poc_s0_minus1[16];
++    uint8_t used_by_curr_pic_s0_flag[16];
++    uint16_t delta_poc_s1_minus1[16];
++    uint8_t used_by_curr_pic_s1_flag[16];
++};
++
++struct vt_hevc_rps_state {
++    struct vt_hevc_st_rps sets[64];
++};
++
++struct vt_hevc_param_sets {
++    uint8_t vps[256];
++    size_t vps_len;
++    uint8_t sps[VT_MAX_PARAM_SET_BYTES];
++    size_t sps_len;
++    uint8_t pps[VT_MAX_PARAM_SET_BYTES];
++    size_t pps_len;
++    uint32_t slice_pps_id;
++    bool is_irap;
++    bool st_rps_updated;
++    uint32_t updated_st_rps_idx;
++};
++
++bool vt_profile_is_h264(enum pipe_video_profile profile);
++bool vt_profile_is_hevc(enum pipe_video_profile profile);
++bool vt_validate_codec_args(enum pipe_video_profile profile,
++                            enum pipe_video_entrypoint entrypoint,
++                            uint32_t chroma_format,
++                            uint32_t width,
++                            uint32_t height);
++bool vt_validate_buffer_dims(uint32_t width, uint32_t height);
++
++void vt_rbsp_init(struct vt_rbsp_writer *w, uint8_t *buf, size_t cap);
++void vt_rbsp_put_bit(struct vt_rbsp_writer *w, uint32_t bit);
++void vt_rbsp_put_u(struct vt_rbsp_writer *w, uint32_t val, unsigned num_bits);
++void vt_rbsp_put_ue(struct vt_rbsp_writer *w, uint32_t val);
++void vt_rbsp_put_se(struct vt_rbsp_writer *w, int32_t val);
++void vt_rbsp_trailing_bits(struct vt_rbsp_writer *w);
++size_t vt_rbsp_byte_len(const struct vt_rbsp_writer *w);
++
++int vt_rbsp_to_ebsp_nalu(const uint8_t *nal_hdr,
++                         size_t nal_hdr_len,
++                         const uint8_t *rbsp,
++                         size_t rbsp_len,
++                         uint8_t *out,
++                         size_t out_cap,
++                         size_t *out_len);
++
++void vt_ebsp_reader_init(struct vt_ebsp_reader *r,
++                         const uint8_t *ebsp_payload,
++                         size_t size);
++uint32_t vt_ebsp_get_bit(struct vt_ebsp_reader *r);
++uint32_t vt_ebsp_get_u(struct vt_ebsp_reader *r, unsigned num_bits);
++uint32_t vt_ebsp_get_ue(struct vt_ebsp_reader *r);
++int32_t vt_ebsp_get_se(struct vt_ebsp_reader *r);
++
++int vt_annexb_to_length_prefixed(const uint8_t *src,
++                                 size_t src_len,
++                                 uint8_t **dst_buf,
++                                 size_t *dst_len,
++                                 size_t *dst_cap,
++                                 size_t max_total_bytes);
++
++int vt_prepend_length_prefixed_nalu(const uint8_t *nalu,
++                                    size_t nalu_len,
++                                    uint8_t **dst_buf,
++                                    size_t *dst_len,
++                                    size_t *dst_cap,
++                                    size_t max_total_bytes);
++
++int vt_strip_inband_param_sets(bool is_hevc,
++                               uint8_t *buf,
++                               size_t *inout_len);
++
++int vt_avcc_to_annexb(unsigned num_param_sets,
++                      const uint8_t * const *param_sets,
++                      const size_t *param_set_sizes,
++                      const uint8_t *sample_data,
++                      size_t sample_len,
++                      unsigned nal_len_size,
++                      uint8_t **out_buf,
++                      size_t *out_len);
++
++int vt_parse_h264_first_vcl_slice(const uint8_t *avcc_data,
++                                  size_t avcc_len,
++                                  uint32_t *out_pps_id,
++                                  bool *out_is_idr);
++
++int vt_synthesize_h264_param_sets(const struct virgl_h264_picture_desc *desc,
++                                  enum pipe_video_profile codec_profile,
++                                  uint32_t codec_level,
++                                  uint32_t codec_width,
++                                  uint32_t codec_height,
++                                  uint32_t codec_max_refs,
++                                  const uint8_t *avcc_data,
++                                  size_t avcc_len,
++                                  struct vt_h264_param_sets *out);
++
++int vt_parse_hevc_first_vcl_slice(const uint8_t *hvcc_data,
++                                  size_t hvcc_len,
++                                  const struct virgl_h265_picture_desc *desc,
++                                  uint32_t *out_pps_id,
++                                  bool *out_is_irap,
++                                  bool *out_st_rps_in_sps,
++                                  uint32_t *out_st_rps_idx);
++
++int vt_synthesize_hevc_param_sets(const struct virgl_h265_picture_desc *desc,
++                                  enum pipe_video_profile codec_profile,
++                                  uint32_t codec_level,
++                                  uint32_t codec_width,
++                                  uint32_t codec_height,
++                                  uint32_t codec_max_refs,
++                                  const uint8_t *hvcc_data,
++                                  size_t hvcc_len,
++                                  struct vt_hevc_rps_state *rps_state,
++                                  struct vt_hevc_param_sets *out);
++
++#endif /* VIRGL_VIDEO_VT_SYNTAX_H */
+diff --git c/src/vrend/vrend_renderer.c i/src/vrend/vrend_renderer.c
+index 02dfdfd..f0e6c97 100644
+--- c/src/vrend/vrend_renderer.c
++++ i/src/vrend/vrend_renderer.c
+@@ -7911,10 +7911,14 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+ 
+ #ifdef ENABLE_VIDEO
+    if (flags & VREND_USE_VIDEO) {
++#ifdef __APPLE__
++        vrend_video_init(-1);
++#else
+         if (vrend_clicbs->get_drm_fd)
+             vrend_video_init(vrend_clicbs->get_drm_fd());
+         else
+             virgl_warn("Video disabled due to missing get_drm_fd\n");
++#endif
+    }
+ #endif
+ 
+diff --git c/src/vrend/vrend_video.c i/src/vrend/vrend_video.c
+index 57341d8..f6fb1b8 100644
+--- c/src/vrend/vrend_video.c
++++ i/src/vrend/vrend_video.c
+@@ -66,6 +66,15 @@
+  */
+ 
+ 
++#ifdef __APPLE__
++#ifndef GL_SILENCE_DEPRECATION
++#define GL_SILENCE_DEPRECATION 1
++#endif
++#include <IOSurface/IOSurface.h>
++#include <OpenGL/OpenGL.h>
++#include <OpenGL/CGLIOSurface.h>
++#endif
++
+ #include "virgl_video.h"
+ #include "virgl_video_hw.h"
+ 
+@@ -95,7 +104,9 @@ struct vrend_video_plane {
+     uint32_t res_handle;
+     GLuint texture;         /* texture for temporary use */
+     GLuint framebuffer;     /* framebuffer for temporary use */
++#ifndef __APPLE__
+     EGLImageKHR egl_image;  /* egl image for temporary use */
++#endif
+ };
+ 
+ struct vrend_video_buffer {
+@@ -104,6 +115,9 @@ struct vrend_video_buffer {
+     uint32_t handle;
+     struct vrend_video_context *ctx;
+     struct list_head head;
++#ifdef __APPLE__
++    GLuint res_framebuffer;
++#endif
+ 
+     uint32_t num_planes;
+     struct vrend_video_plane planes[3];
+@@ -146,6 +160,303 @@ static struct vrend_video_buffer *get_video_buffer(
+ }
+ 
+ 
++#ifdef __APPLE__
++struct vrend_apple_gl_state {
++    GLint read_fbo;
++    GLint draw_fbo;
++    GLint active_tex;
++    GLint tex_2d;
++    GLint tex_rect;
++    GLboolean scissor;
++    GLboolean srgb;
++    GLboolean color_mask[4];
++};
++
++static void save_apple_gl_state(struct vrend_apple_gl_state *st)
++{
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &st->read_fbo);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &st->draw_fbo);
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &st->active_tex);
++    glActiveTexture(GL_TEXTURE0);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex_2d);
++    glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &st->tex_rect);
++    st->scissor = glIsEnabled(GL_SCISSOR_TEST);
++    st->srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
++    glGetBooleanv(GL_COLOR_WRITEMASK, st->color_mask);
++    if (st->scissor)
++        glDisable(GL_SCISSOR_TEST);
++    if (st->srgb)
++        glDisable(GL_FRAMEBUFFER_SRGB);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++}
++
++static void restore_apple_gl_state(const struct vrend_apple_gl_state *st)
++{
++    glColorMask(st->color_mask[0], st->color_mask[1],
++                st->color_mask[2], st->color_mask[3]);
++    if (st->srgb)
++        glEnable(GL_FRAMEBUFFER_SRGB);
++    if (st->scissor)
++        glEnable(GL_SCISSOR_TEST);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, (GLuint)st->tex_2d);
++    glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)st->tex_rect);
++    glActiveTexture((GLenum)st->active_tex);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)st->read_fbo);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)st->draw_fbo);
++}
++
++static void apple_plane_gl_format(unsigned plane_idx, bool is_16bit,
++                                  GLenum *internal_fmt, GLenum *gl_fmt,
++                                  GLenum *gl_type, size_t *bytes_per_texel)
++{
++    if (plane_idx == 0) {
++        *internal_fmt = is_16bit ? GL_R16 : GL_R8;
++        *gl_fmt = GL_RED;
++        *gl_type = is_16bit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
++        *bytes_per_texel = is_16bit ? 2u : 1u;
++    } else {
++        *internal_fmt = is_16bit ? GL_RG16 : GL_RG8;
++        *gl_fmt = GL_RG;
++        *gl_type = is_16bit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
++        *bytes_per_texel = is_16bit ? 4u : 2u;
++    }
++}
++
++static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
++                                       const struct virgl_video_dma_buf *dmabuf)
++{
++    struct vrend_apple_gl_state st;
++    CGLContextObj cgl_ctx;
++    IOSurfaceRef ios;
++    size_t io_planes;
++
++    if (!buf || !dmabuf || !(dmabuf->flags & VIRGL_VIDEO_DMABUF_READ_ONLY) ||
++        !dmabuf->iosurface) {
++        virgl_error("%s: dmabuf is not readable\n", __func__);
++        return -1;
++    }
++
++    cgl_ctx = CGLGetCurrentContext();
++    if (!cgl_ctx)
++        return -1;
++
++    ios = (IOSurfaceRef)dmabuf->iosurface;
++    io_planes = IOSurfaceGetPlaneCount(ios);
++    save_apple_gl_state(&st);
++
++    for (unsigned i = 0; i < 2 && i < io_planes &&
++         i < dmabuf->num_planes && i < buf->num_planes; i++) {
++        struct vrend_video_plane *plane = &buf->planes[i];
++        struct vrend_resource *res =
++            vrend_renderer_ctx_res_lookup(buf->ctx->ctx, plane->res_handle);
++        GLenum internal_fmt, gl_fmt, gl_type;
++        size_t bytes_per_texel, io_w, io_h;
++
++        if (!res || !res->gl_id || res->target != GL_TEXTURE_2D ||
++            res->base.nr_samples > 1 ||
++            !res->base.width0 || !res->base.height0)
++            continue;
++
++        io_w = IOSurfaceGetWidthOfPlane(ios, i);
++        io_h = IOSurfaceGetHeightOfPlane(ios, i);
++        if (!io_w || !io_h || io_w > INT32_MAX || io_h > INT32_MAX)
++            continue;
++
++        apple_plane_gl_format(i, dmabuf->is_16bit,
++                              &internal_fmt, &gl_fmt, &gl_type, &bytes_per_texel);
++
++        glBindTexture(GL_TEXTURE_RECTANGLE, plane->texture);
++        if (CGLTexImageIOSurface2D(cgl_ctx, GL_TEXTURE_RECTANGLE, internal_fmt,
++                                   (GLsizei)io_w, (GLsizei)io_h,
++                                   gl_fmt, gl_type, ios, i) != kCGLNoError)
++            continue;
++
++        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, plane->framebuffer);
++        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                               GL_TEXTURE_RECTANGLE, plane->texture, 0);
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, buf->res_framebuffer);
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                               GL_TEXTURE_2D, res->gl_id, 0);
++
++        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
++            glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
++            GLint copy_w = (GLint)MIN2(io_w, (size_t)res->base.width0);
++            GLint copy_h = (GLint)MIN2(io_h, (size_t)res->base.height0);
++            GLint dy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
++            GLint dy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
++
++            glBlitFramebuffer(0, 0, copy_w, copy_h,
++                              0, dy0, copy_w, dy1,
++                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        }
++
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                               GL_TEXTURE_2D, 0, 0);
++        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                               GL_TEXTURE_RECTANGLE, 0, 0);
++    }
++
++    restore_apple_gl_state(&st);
++    glFlush();
++    return 0;
++}
++
++static void fallback_read_tex_to_iosurface(struct vrend_resource *res,
++                                           IOSurfaceRef ios,
++                                           unsigned plane_idx,
++                                           GLint copy_w,
++                                           GLint copy_h,
++                                           size_t io_h,
++                                           GLenum gl_fmt,
++                                           GLenum gl_type,
++                                           size_t bytes_per_texel)
++{
++    GLint prev_pbo = 0, prev_row_len = 0, prev_align = 4;
++    GLint prev_skip_pix = 0, prev_skip_rows = 0;
++
++    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
++    glGetIntegerv(GL_PACK_ROW_LENGTH, &prev_row_len);
++    glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
++    glGetIntegerv(GL_PACK_SKIP_PIXELS, &prev_skip_pix);
++    glGetIntegerv(GL_PACK_SKIP_ROWS, &prev_skip_rows);
++
++    glBindBufferARB(GL_PIXEL_PACK_BUFFER, 0);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
++    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
++
++    if (IOSurfaceLock(ios, 0, NULL) == kIOReturnSuccess) {
++        uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, plane_idx);
++        size_t dst_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, plane_idx);
++
++        if (dst && dst_bpr >= (size_t)copy_w * bytes_per_texel) {
++            if (!res->y_0_top &&
++                (size_t)res->base.width0 * bytes_per_texel <= dst_bpr &&
++                (size_t)res->base.height0 <= io_h &&
++                (dst_bpr % bytes_per_texel) == 0) {
++                glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(dst_bpr / bytes_per_texel));
++                glBindTexture(GL_TEXTURE_2D, res->gl_id);
++                glGetTexImage(GL_TEXTURE_2D, 0, gl_fmt, gl_type, dst);
++            } else {
++                size_t src_bpr = (size_t)res->base.width0 * bytes_per_texel;
++                uint8_t *tmp = malloc(src_bpr * (size_t)res->base.height0);
++
++                if (tmp) {
++                    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++                    glBindTexture(GL_TEXTURE_2D, res->gl_id);
++                    glGetTexImage(GL_TEXTURE_2D, 0, gl_fmt, gl_type, tmp);
++                    for (GLint row = 0; row < copy_h; row++) {
++                        size_t src_row = res->y_0_top
++                            ? ((size_t)res->base.height0 - 1u - (size_t)row)
++                            : (size_t)row;
++                        memcpy(dst + (size_t)row * dst_bpr,
++                               tmp + src_row * src_bpr,
++                               (size_t)copy_w * bytes_per_texel);
++                    }
++                    free(tmp);
++                }
++            }
++        }
++        IOSurfaceUnlock(ios, 0, NULL);
++    }
++
++    glPixelStorei(GL_PACK_ROW_LENGTH, prev_row_len);
++    glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
++    glPixelStorei(GL_PACK_SKIP_PIXELS, prev_skip_pix);
++    glPixelStorei(GL_PACK_SKIP_ROWS, prev_skip_rows);
++    glBindBufferARB(GL_PIXEL_PACK_BUFFER, (GLuint)prev_pbo);
++}
++
++static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
++                                       const struct virgl_video_dma_buf *dmabuf)
++{
++    struct vrend_apple_gl_state st;
++    CGLContextObj cgl_ctx;
++    IOSurfaceRef ios;
++    size_t io_planes;
++
++    if (!buf || !dmabuf || !(dmabuf->flags & VIRGL_VIDEO_DMABUF_WRITE_ONLY) ||
++        !dmabuf->iosurface) {
++        virgl_error("%s: dmabuf is not writable\n", __func__);
++        return -1;
++    }
++
++    cgl_ctx = CGLGetCurrentContext();
++    if (!cgl_ctx)
++        return -1;
++
++    ios = (IOSurfaceRef)dmabuf->iosurface;
++    io_planes = IOSurfaceGetPlaneCount(ios);
++    save_apple_gl_state(&st);
++
++    for (unsigned i = 0; i < 2 && i < io_planes &&
++         i < dmabuf->num_planes && i < buf->num_planes; i++) {
++        struct vrend_video_plane *plane = &buf->planes[i];
++        struct vrend_resource *res =
++            vrend_renderer_ctx_res_lookup(buf->ctx->ctx, plane->res_handle);
++        GLenum internal_fmt, gl_fmt, gl_type;
++        size_t bytes_per_texel, io_w, io_h;
++        GLint copy_w, copy_h;
++        bool blitted = false;
++
++        if (!res || !res->gl_id || res->target != GL_TEXTURE_2D ||
++            res->base.nr_samples > 1 ||
++            !res->base.width0 || !res->base.height0)
++            continue;
++
++        io_w = IOSurfaceGetWidthOfPlane(ios, i);
++        io_h = IOSurfaceGetHeightOfPlane(ios, i);
++        if (!io_w || !io_h || io_w > INT32_MAX || io_h > INT32_MAX)
++            continue;
++
++        copy_w = (GLint)MIN2(io_w, (size_t)res->base.width0);
++        copy_h = (GLint)MIN2(io_h, (size_t)res->base.height0);
++        apple_plane_gl_format(i, dmabuf->is_16bit,
++                              &internal_fmt, &gl_fmt, &gl_type, &bytes_per_texel);
++
++        glBindTexture(GL_TEXTURE_RECTANGLE, plane->texture);
++        if (CGLTexImageIOSurface2D(cgl_ctx, GL_TEXTURE_RECTANGLE, internal_fmt,
++                                   (GLsizei)io_w, (GLsizei)io_h,
++                                   gl_fmt, gl_type, ios, i) == kCGLNoError) {
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, buf->res_framebuffer);
++            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_2D, res->gl_id, 0);
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, plane->framebuffer);
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_RECTANGLE, plane->texture, 0);
++
++            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
++                glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
++                GLint sy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
++                GLint sy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
++
++                glBlitFramebuffer(0, sy0, copy_w, sy1,
++                                  0, 0, copy_w, copy_h,
++                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                blitted = true;
++            }
++
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_RECTANGLE, 0, 0);
++            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_2D, 0, 0);
++        }
++
++        if (!blitted) {
++            fallback_read_tex_to_iosurface(res, ios, i, copy_w, copy_h, io_h,
++                                           gl_fmt, gl_type, bytes_per_texel);
++        }
++    }
++
++    restore_apple_gl_state(&st);
++    glFlush();
++    return 0;
++}
++#else
+ static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
+                                        const struct virgl_video_dma_buf *dmabuf)
+ {
+@@ -268,6 +579,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
+ 
+     return 0;
+ }
++#endif
+ 
+ 
+ static void vrend_video_decode_completed(
+@@ -301,8 +613,10 @@ static void vrend_video_encode_completed(
+                                 const void * const *coded_bufs,
+                                 const unsigned *coded_sizes)
+ {
+-    void *buf;
+-    unsigned i, size, data_size;
++    unsigned i;
++    size_t total_coded_size = 0;
++    size_t dest_cap, iov_cap, fb_size;
++    bool valid = true;
+     struct virgl_video_encode_feedback feedback;
+     struct vrend_video_codec *cdc = vrend_video_codec(codec);
+ 
+@@ -314,33 +628,117 @@ static void vrend_video_encode_completed(
+ 
+     memset(&feedback, 0, sizeof(feedback));
+ 
+-    /* sync coded data to guest */
+-    if (has_bit(cdc->dest_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+-        glBindBufferARB(cdc->dest_res->target, cdc->dest_res->gl_id);
+-        buf = glMapBufferRange(cdc->dest_res->target, 0,
+-                               cdc->dest_res->base.width0, GL_MAP_WRITE_BIT);
+-        for (i = 0, data_size = 0; i < num_coded_bufs &&
+-                    data_size < cdc->dest_res->base.width0; i++) {
+-            size = MIN2(cdc->dest_res->base.width0 - data_size, coded_sizes[i]);
+-            memcpy((uint8_t *)buf + data_size, coded_bufs[i], size);
+-            vrend_write_to_iovec(cdc->dest_res->iov, cdc->dest_res->num_iovs,
+-                                 data_size, coded_bufs[i], size);
+-            data_size += size;
+-        }
+-        glUnmapBuffer(cdc->dest_res->target);
+-        glBindBufferARB(cdc->dest_res->target, 0);
+-        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_SUCCESS;
+-        feedback.coded_size = data_size;
++    if (!num_coded_bufs || !coded_bufs || !coded_sizes) {
++        valid = false;
+     } else {
+-        virgl_warn("unexcepted coded res type\n");
+-        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
+-        feedback.coded_size = 0;
++        for (i = 0; i < num_coded_bufs; i++) {
++            if (coded_sizes[i] > 0 && !coded_bufs[i]) {
++                valid = false;
++                break;
++            }
++            if (coded_sizes[i] > SIZE_MAX - total_coded_size) {
++                valid = false;
++                break;
++            }
++            total_coded_size += coded_sizes[i];
++        }
+     }
+ 
+-    /* send feedback */
+-    vrend_write_to_iovec(cdc->feed_res->iov, cdc->feed_res->num_iovs,
+-                         0, (char *)(&feedback),
+-                         MIN2(cdc->feed_res->base.width0, sizeof(feedback)));
++    dest_cap = cdc->dest_res->base.width0;
++    iov_cap = cdc->dest_res->iov
++        ? vrend_get_iovec_size(cdc->dest_res->iov, cdc->dest_res->num_iovs)
++        : 0;
++    if (iov_cap > 0 && iov_cap < dest_cap)
++        dest_cap = iov_cap;
++
++    if (!valid || total_coded_size == 0 || total_coded_size > dest_cap ||
++        total_coded_size > UINT32_MAX ||
++        (!has_bit(cdc->dest_res->storage_bits, VREND_STORAGE_GL_BUFFER) &&
++         iov_cap == 0 && !cdc->dest_res->ptr)) {
++        virgl_error("vrend_video_encode_completed: invalid/oversized coded output (valid=%d size=%zu dest_cap=%zu iov_cap=%zu bits=0x%x)\n",
++                    valid ? 1 : 0, total_coded_size, dest_cap, iov_cap, cdc->dest_res->storage_bits);
++        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
++        feedback.coded_size = 0;
++    } else {
++        bool wrote_ok = true;
++
++        if (has_bit(cdc->dest_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++            void *buf;
++
++            glBindBufferARB(cdc->dest_res->target, cdc->dest_res->gl_id);
++            buf = glMapBufferRange(cdc->dest_res->target, 0,
++                                   (GLsizeiptr)total_coded_size, GL_MAP_WRITE_BIT);
++            if (buf) {
++                size_t offset = 0;
++                for (i = 0; i < num_coded_bufs; i++) {
++                    if (coded_sizes[i] > 0) {
++                        memcpy((uint8_t *)buf + offset, coded_bufs[i], coded_sizes[i]);
++                        offset += coded_sizes[i];
++                    }
++                }
++                glUnmapBuffer(cdc->dest_res->target);
++            } else {
++                wrote_ok = false;
++            }
++            glBindBufferARB(cdc->dest_res->target, 0);
++        }
++
++        if (wrote_ok) {
++            size_t offset = 0;
++            for (i = 0; i < num_coded_bufs; i++) {
++                if (coded_sizes[i] == 0)
++                    continue;
++                if (cdc->dest_res->iov && cdc->dest_res->num_iovs > 0) {
++                    vrend_write_to_iovec(cdc->dest_res->iov, cdc->dest_res->num_iovs,
++                                         offset, (const char *)coded_bufs[i],
++                                         coded_sizes[i]);
++                }
++                if (cdc->dest_res->ptr)
++                    memcpy(cdc->dest_res->ptr + offset, coded_bufs[i], coded_sizes[i]);
++                offset += coded_sizes[i];
++            }
++            feedback.stat = VIRGL_VIDEO_ENCODE_STAT_SUCCESS;
++            feedback.coded_size = (uint32_t)total_coded_size;
++        } else {
++            virgl_error("vrend_video_encode_completed: glMapBufferRange failed (target=0x%x gl_id=%u size=%zu err=0x%x)\n",
++                        cdc->dest_res->target, cdc->dest_res->gl_id, total_coded_size, (unsigned)glGetError());
++            feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
++            feedback.coded_size = 0;
++        }
++    }
++
++    fb_size = MIN2((size_t)cdc->feed_res->base.width0, sizeof(feedback));
++    if (fb_size > 0) {
++        if (cdc->feed_res->iov && cdc->feed_res->num_iovs > 0) {
++            vrend_write_to_iovec(cdc->feed_res->iov, cdc->feed_res->num_iovs,
++                                 0, (const char *)&feedback, fb_size);
++        }
++        if (cdc->feed_res->ptr)
++            memcpy(cdc->feed_res->ptr, &feedback, fb_size);
++        if (has_bit(cdc->feed_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++            void *fbuf;
++
++            glBindBufferARB(cdc->feed_res->target, cdc->feed_res->gl_id);
++            fbuf = glMapBufferRange(cdc->feed_res->target, 0,
++                                    (GLsizeiptr)fb_size, GL_MAP_WRITE_BIT);
++            if (fbuf) {
++                memcpy(fbuf, &feedback, fb_size);
++                glUnmapBuffer(cdc->feed_res->target);
++            }
++            glBindBufferARB(cdc->feed_res->target, 0);
++        }
++    }
+ 
++    {
++        static unsigned enc_dbg_cnt = 0;
++        if (enc_dbg_cnt < 3u) {
++            enc_dbg_cnt++;
++            fprintf(stderr, "vrend_video_encode_completed: stat=%u coded=%u dest_cap=%zu iov_cap=%zu dest_bits=0x%x feed_bits=0x%x feed_iov=%u feed_ptr=%d\n",
++                    feedback.stat, feedback.coded_size, dest_cap, iov_cap,
++                    cdc->dest_res->storage_bits, cdc->feed_res->storage_bits,
++                    cdc->feed_res->num_iovs, cdc->feed_res->ptr != NULL ? 1 : 0);
++        }
++    }
++
+     cdc->dest_res = NULL;
+     cdc->feed_res = NULL;
+@@ -354,8 +737,10 @@ static struct virgl_video_callbacks video_callbacks = {
+ 
+ int vrend_video_init(int drm_fd)
+ {
++#ifndef __APPLE__
+     if (drm_fd < 0)
+         return -1;
++#endif
+ 
+     return virgl_video_init(drm_fd, &video_callbacks, 0);
+ }
+@@ -367,6 +752,10 @@ void vrend_video_fini(void)
+ 
+ int vrend_video_fill_caps(union virgl_caps *caps)
+ {
++    if (!caps)
++        return -1;
++
++    caps->v2.num_video_caps = 0;
+     return virgl_video_fill_caps(caps);
+ }
+ 
+@@ -483,8 +872,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+         return -1;
+     }
+ 
++#ifdef __APPLE__
++    glGenFramebuffers(1, &buf->res_framebuffer);
++#else
+     for (i = 0; i < ARRAY_SIZE(buf->planes); i++)
+         buf->planes[i].egl_image = EGL_NO_IMAGE_KHR;
++#endif
+ 
+     for (i = 0, buf->num_planes = 0;
+          i < num_res && buf->num_planes < ARRAY_SIZE(buf->planes); i++) {
+@@ -496,12 +889,16 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+         plane->res_handle = res_handles[i];
+         glGenFramebuffers(1, &plane->framebuffer);
+         glGenTextures(1, &plane->texture);
++#ifndef __APPLE__
++        /* Binding a texture ID to GL_TEXTURE_2D permanently prevents rebinding
++         * it to GL_TEXTURE_RECTANGLE for CGLTexImageIOSurface2D on OpenGL 4.1 Core. */
+         glBindTexture(GL_TEXTURE_2D, plane->texture);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+         glBindTexture(GL_TEXTURE_2D, 0);
++#endif
+     }
+ 
+     buf->handle = handle;
+@@ -526,9 +923,15 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
+ 
+         glDeleteTextures(1, &plane->texture);
+         glDeleteFramebuffers(1, &plane->framebuffer);
+-        if (plane->egl_image == EGL_NO_IMAGE_KHR)
++#ifndef __APPLE__
++        if (plane->egl_image != EGL_NO_IMAGE_KHR)
+             eglDestroyImageKHR(eglGetCurrentDisplay(), plane->egl_image);
++#endif
+     }
++#ifdef __APPLE__
++    if (buf->res_framebuffer)
++        glDeleteFramebuffers(1, &buf->res_framebuffer);
++#endif
+ 
+     virgl_video_destroy_buffer(buf->buffer);
+ 
+@@ -703,6 +1106,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+     case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
+     case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
+     case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN_422:
++    case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+     case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+         modify_h265_picture_desc(cdc, tgt, &desc->h265);
+         break;
+@@ -723,6 +1129,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+         modify_vp9_picture_desc(cdc, tgt, &desc->vp9);
+         break;
+     case PIPE_VIDEO_PROFILE_AV1_MAIN:
++    case PIPE_VIDEO_PROFILE_AV1_PROFILE2:
+         modify_av1_picture_desc(cdc, tgt, &desc->av1);
+         break;
+     default:
+@@ -730,6 +1137,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+     }
+ }
+ 
++#define VREND_VIDEO_MAX_BS_BYTES (32u * 1024u * 1024u)
++
+ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+                                  uint32_t cdc_handle,
+                                  uint32_t tgt_handle,
+@@ -739,42 +1148,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+                                  const uint32_t *buffer_sizes)
+ {
+     int err = -1;
+-    unsigned i, num_bs, *bs_sizes = NULL;
++    unsigned i, num_bs = 0, *bs_sizes = NULL;
++    size_t total_bs_bytes = 0;
+     void **bs_buffers = NULL;
++    void **owned_buffers = NULL;
+     struct vrend_resource *res;
+     struct vrend_video_codec  *cdc = get_video_codec(ctx, cdc_handle);
+     struct vrend_video_buffer *tgt = get_video_buffer(ctx, tgt_handle);
+     union virgl_picture_desc desc;
+ 
+-    if (!cdc || !tgt){
++    if (!cdc || !tgt || !num_buffers || !buffer_handles || !buffer_sizes) {
+         virgl_error("video codec: %p, video buffer: %p, invalid.\n", (void *)cdc, (void *)tgt);
+         return -1;
+     }
+ 
+     bs_buffers = calloc(num_buffers, sizeof(void *));
+-    if (!bs_buffers) {
+-        virgl_error("%s: alloc bs_buffers failed\n", __func__);
+-        return -1;
+-    }
+-
+     bs_sizes = calloc(num_buffers, sizeof(unsigned));
+-    if (!bs_sizes) {
+-        virgl_error("%s: alloc bs_sizes failed\n", __func__);
++    owned_buffers = calloc(num_buffers, sizeof(void *));
++    if (!bs_buffers || !bs_sizes || !owned_buffers) {
++        virgl_error("%s: alloc bs_buffers failed\n", __func__);
+         goto err;
+     }
+ 
+-    for (i = 0, num_bs = 0; i < num_buffers; i++) {
++    for (i = 0; i < num_buffers; i++) {
++        size_t iov_cap;
++        uint32_t sz = buffer_sizes[i];
++
++        if (!sz)
++            continue;
++
+         res = vrend_renderer_ctx_res_lookup(ctx->ctx, buffer_handles[i]);
+-        if (!res || !res->ptr) {
++        if (!res || !res->iov || res->num_iovs == 0) {
+             virgl_warn("%s: bs res %d invalid or not found",
+                        __func__, buffer_handles[i]);
+             continue;
+         }
+ 
+-        vrend_read_from_iovec(res->iov, res->num_iovs, 0,
+-                              res->ptr, buffer_sizes[i]);
+-        bs_buffers[num_bs] = res->ptr;
+-        bs_sizes[num_bs] = buffer_sizes[i];
++        iov_cap = vrend_get_iovec_size(res->iov, res->num_iovs);
++        if (sz > VREND_VIDEO_MAX_BS_BYTES ||
++            sz > VREND_VIDEO_MAX_BS_BYTES - total_bs_bytes ||
++            sz > iov_cap || sz > res->base.width0) {
++            virgl_error("%s: bs res %d size %u out of bounds\n",
++                        __func__, buffer_handles[i], sz);
++            goto err;
++        }
++
++        if (res->ptr) {
++            vrend_read_from_iovec(res->iov, res->num_iovs, 0, res->ptr, sz);
++            bs_buffers[num_bs] = res->ptr;
++        } else {
++            char *scratch = malloc(sz);
++            if (!scratch)
++                goto err;
++            owned_buffers[i] = scratch;
++            vrend_read_from_iovec(res->iov, res->num_iovs, 0, scratch, sz);
++            bs_buffers[num_bs] = scratch;
++        }
++
++        bs_sizes[num_bs] = sz;
++        total_bs_bytes += sz;
+         num_bs++;
+     }
+ 
+@@ -793,4 +1225,9 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+ 
+ err:
++    if (owned_buffers) {
++        for (i = 0; i < num_buffers; i++)
++            free(owned_buffers[i]);
++        free(owned_buffers);
++    }
+     free(bs_buffers);
+     free(bs_sizes);

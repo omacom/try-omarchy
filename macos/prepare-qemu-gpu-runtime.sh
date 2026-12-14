@@ -437,6 +437,10 @@ verify_runtime_tree() {
     'name "virtio-pinch-pci"'; do
     [[ $device_help == *"$device"* ]] || die "relocated QEMU is missing device $device"
   done
+  virgl_gpu_help=$("$qemu" -device virtio-gpu-gl-pci,help 2>&1) || \
+    die "relocated QEMU could not inspect virtio-gpu-gl-pci: $virgl_gpu_help"
+  [[ $virgl_gpu_help == *'video=<bool>'* ]] || \
+    die "relocated QEMU is missing virtio-gpu-gl-pci video property"
 
   # These help queries run after accelerator initialization. Use QEMU's built-in
   # test accelerator so build verification also works on virtualized CI hosts
@@ -457,7 +461,8 @@ verify_runtime_tree() {
     OMARCHY_SDL_OUTPUT_DEVICE_NAME \
     'HVF free-page backing replacement failed' \
     guest_owner_uid \
-    guest_owner_gid; do
+    guest_owner_gid \
+    'virgl video acceleration'; do
     LC_ALL=C grep -aFq "$marker" "$qemu" || \
       die "relocated QEMU is missing the $marker integration hook"
   done

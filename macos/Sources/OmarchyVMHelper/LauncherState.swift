@@ -93,6 +93,7 @@ final class LauncherState {
 
     var resourcesSummary = ""
     var resourcesAreDefault = true
+    var videoAcceleration = false
     var storage: LauncherStorageSummary?
     var guest = ShellGuestPresentation.make(record: nil, bundledPackage: nil)
     var guestReported = false

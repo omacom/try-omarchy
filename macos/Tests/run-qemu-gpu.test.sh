@@ -83,7 +83,7 @@ exit 1
 SH
   chmod 755 "$resources/runtime/bin/Try Omarchy"
 }
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
 # The fake factory is stored uncompressed; "decompressing" copies it.
 cat >"$resources/runtime/bin/zstd" <<'SH'
 #!/bin/bash
@@ -301,7 +301,8 @@ mv "$test_root/vm.json" "$state/shell/vm.json"
 
 # --- immersive mode gets one virtio-gpu head per Mac display ------------------------
 output=$(launch)
-assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,"
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,romfile="
+assert_not_contains "$output" ",video=on"
 # A window keeps the first mode of old; a bad answer or none does too.
 output=$(OMARCHY_QEMU_GPU_IMMERSIVE=0 launch)
 assert_contains "$output" "max_outputs=1,xres=1920,yres=1080,"
@@ -457,7 +458,7 @@ assert_contains "$output" "-device usb-host,bus=omarchy-usb.0,id=omarchy-usb-hos
 write_qemu ''
 output=$(launch) && fail "a QEMU without exact USB bus matching was accepted"
 assert_contains "$output" "exact USB bus matching"
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
 
 # --- the Mac's dedicated keys ---------------------------------------------------------
 launch_env=(OMARCHY_QEMU_GPU_HOST_KEYS=144,145)
@@ -473,7 +474,7 @@ assert_not_contains "$output" "host-keys="
 launch_env=()
 output=$(launch) && fail "a QEMU without the host-keys option was accepted"
 assert_contains "$output" "cannot leave the Mac's dedicated keys with macOS"
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
 for host_keys in 256 abc 1,,2 ,144 144, 1:2 -1 1234 123+ 123+fn +ctrl 123ctrl 256+ctrl 123+ctrl+ 123+ctrl:124+ctrl; do
   launch_env=(OMARCHY_QEMU_GPU_HOST_KEYS="$host_keys" OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
   output=$(launch) && fail "host keys $host_keys were accepted"
@@ -491,7 +492,7 @@ assert_contains "$output" "cannot leave shortcuts with macOS"
 launch_env=(OMARCHY_QEMU_GPU_HOST_KEYS=144,145)
 output=$(launch)
 assert_contains "$output" "swap-opt-cmd=off,host-keys=144:145 "
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
 host_keys=144
 for _ in $(seq 64); do host_keys+=,1+ctrl; done
 launch_env=(OMARCHY_QEMU_GPU_HOST_KEYS="$host_keys")
@@ -508,7 +509,7 @@ assert_contains "$output" "swap-opt-cmd=off,host-keys=131:144:145:160:176:177:17
 write_qemu 'exact bus 0 matching' 'host-keys must be keycodes'
 output=$(launch) && fail "a QEMU without the media-keys option was accepted"
 assert_contains "$output" "cannot send the Mac's media keys to Omarchy"
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
 launch_env=(OMARCHY_QEMU_GPU_MEDIA_KEYS=2 OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
 output=$(launch) && fail "media keys 2 were accepted"
 assert_contains "$output" "OMARCHY_QEMU_GPU_MEDIA_KEYS must be 0 or 1"
@@ -519,7 +520,7 @@ launch_env=()
 output=$(launch)
 assert_contains "$output" "swap-opt-cmd=off,host-keys=131:144:145:160:176:177:178 "
 assert_not_contains "$output" "release-key="
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'release-key must be one keycode'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration' 'release-key must be one keycode'
 launch_env=(OMARCHY_QEMU_GPU_RELEASE_KEY=5+ctrl+opt)
 output=$(launch)
 assert_contains "$output" "swap-opt-cmd=off,host-keys=131:144:145:160:176:177:178,release-key=5+ctrl+opt "
@@ -532,13 +533,35 @@ for release_key in 5 5+ 256+ctrl 1234+ctrl 5+ctrl,6+ctrl 5+ctrl:6+ctrl +ctrl 5+f
   assert_contains "$output" "OMARCHY_QEMU_GPU_RELEASE_KEY must be one keycode from 0 to 255"
   [[ ! -e $test_root/untouched ]] || fail "release key $release_key touched storage"
 done
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
 launch_env=(OMARCHY_QEMU_GPU_RELEASE_KEY=5+ctrl+opt)
 output=$(launch) && fail "a QEMU without the release key was accepted"
 assert_contains "$output" "cannot release the keyboard from a shortcut"
 launch_env=(OMARCHY_QEMU_GPU_RELEASE_KEY=)
 output=$(launch)
 assert_not_contains "$output" "release-key="
+
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
+output=$(launch)
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,romfile=,video=on"
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=0)
+output=$(launch)
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,romfile="
+assert_not_contains "$output" ",video=on"
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
+output=$(launch) && fail "a QEMU without hardware video acceleration was accepted"
+assert_contains "$output" "lacks hardware video acceleration"
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=0)
+output=$(launch)
+assert_not_contains "$output" ",video=on"
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
+for video in 2 yes; do
+  launch_env=(OMARCHY_QEMU_GPU_VIDEO="$video" OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+  output=$(launch) && fail "video acceleration $video was accepted"
+  assert_contains "$output" "OMARCHY_QEMU_GPU_VIDEO must be 0 or 1"
+  [[ ! -e $test_root/untouched ]] || fail "video acceleration $video touched storage"
+done
 
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a)
 output=$(launch)

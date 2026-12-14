@@ -284,6 +284,7 @@ expected = {
     "OMARCHY_QEMU_GPU_STATE_ROOT": str(vm),
     "OMARCHY_QEMU_GPU_IMMERSIVE": "1",
     "OMARCHY_QEMU_GPU_DISPLAYS": "0",
+    "OMARCHY_QEMU_GPU_VIDEO": "0",
 }
 for key, value in expected.items():
     if environment.get(key) != value:
@@ -300,7 +301,8 @@ if {"qmp": "system_powerdown"} not in entries:
 # input shuts Omarchy down too.
 settings = vm / "settings.json"
 settings.write_text(json.dumps({"schemaVersion": 1, "settings": {
-    "fullscreenPreferences": {"schemaVersion": 1, "isImmersive": False, "usesNotch": True}}}))
+    "fullscreenPreferences": {"schemaVersion": 1, "isImmersive": False, "usesNotch": True},
+    "videoAccelerationPreferences": {"schemaVersion": 1, "isEnabled": True}}}))
 settings.chmod(0o600)
 run = RunMode(configuration)
 run.until("ready")
@@ -313,6 +315,8 @@ run.finish(0)
 entries = launcher_log()
 if entries[0]["environment"].get("OMARCHY_QEMU_GPU_IMMERSIVE") != "0":
     fail("the stored Immersive Mode setting did not reach the launcher")
+if entries[0]["environment"].get("OMARCHY_QEMU_GPU_VIDEO") != "1":
+    fail("the stored Video Acceleration setting did not reach the launcher")
 if {"qmp": "system_powerdown"} not in entries:
     fail(f"the end of input did not reach QMP: {entries}")
 

@@ -295,6 +295,8 @@ Adding reliable host video acceleration requires a supported guest/host bridge;
 enabling a browser flag or declaring graphics accelerated does not supply one.
 Video playback CPU, dropped frames, and battery cost need separate measurements.
 
+The 2026-10-01 check above reflects the default `OMARCHY_QEMU_GPU_VIDEO=0` software path, where VirGL video stays off. Hardware H.264 and HEVC VA-API decoding and encoding through macOS VideoToolbox are now available behind the Beta **Video Acceleration** toggle (`OMARCHY_QEMU_GPU_VIDEO=1`); Apple Silicon `make e2e` playback and CPU benchmarks are still pending.
+
 ### Verification and remaining work
 
 - `OMARCHY_RUNTIME_BUILD_JOBS=2 nice -n 10 make runtime`: passed; shader/blend
