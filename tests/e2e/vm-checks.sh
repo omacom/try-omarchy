@@ -79,7 +79,7 @@ if [[ $video_accel == 1 ]]; then
     decode_out=$(as_user ffmpeg -hide_banner -loglevel info \
       -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
       -hwaccel_output_format vaapi \
-      -i "$vaapi_clip" -vf 'hwdownload,format=nv12,showinfo' -f null - 2>&1)
+      -i "$vaapi_clip" -vf 'hwdownload,format=yuv420p,showinfo' -f null - 2>&1)
     decode_status=$?
     means=$(grep -oE 'mean:\[[0-9 ]+\]' <<<"$decode_out" || true)
     if ((decode_status == 0)) && [[ -n $means ]] && grep -qv '^mean:\[0 0 0\]$' <<<"$means"; then
