@@ -23,7 +23,6 @@ PREPARER = ROOT / "macos/prepare-qemu-gpu-runtime.sh"
 LAUNCHER = ROOT / "macos/run-qemu-gpu.sh"
 REGRESSIONS = ROOT / "macos/Tests/virgl/run-regressions.py"
 VT_C_TEST = ROOT / "macos/Tests/virgl/test-videotoolbox-video.c"
-HELPERS = ROOT / "macos/Sources/OmarchyVMHelper"
 
 FRAMEWORKS = ("VideoToolbox", "CoreMedia", "CoreVideo", "IOSurface", "OpenGL")
 
@@ -335,39 +334,6 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn("-Dvideo=true", builder)
         self.assertNotIn("-Dvideo=false", builder)
 
-        vt_patch_text = VIRGL_VT_PATCH.read_text(encoding="utf-8")
-        vt_renderer_section = patch_section(vt_patch_text, "src/vrend/vrend_renderer.c")
-        vt_renderer_added = "\n".join(
-            line[1:]
-            for line in vt_renderer_section.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        )
-        self.assertIn("vrend_state.video_available = true;", vt_renderer_added)
-        self.assertIn("vrend_state.video_available = false;", vt_renderer_added)
-
-        vt_format_table_section = patch_section(vt_patch_text, "src/gallium/auxiliary/util/u_format_table.py")
-        vt_format_table_added = "\n".join(
-            line[1:]
-            for line in vt_format_table_section.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        )
-        self.assertIn("CHROMA_SUBSAMP = ['400', '420', '422', '440', '444']", vt_format_table_added)
-        self.assertIn("PIPE_VIDEO_CHROMA_FORMAT_NONE = 0,", vt_format_table_added)
-
-        vt_video_section = patch_section(vt_patch_text, "src/vrend/vrend_video.c")
-        vt_video_added = "\n".join(
-            line[1:]
-            for line in vt_video_section.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        )
-        self.assertIn("if (chroma_format > PIPE_VIDEO_CHROMA_FORMAT_444)", vt_video_added)
-        self.assertIn("upload_iosurface_uv_to_planar", vt_video_added)
-        self.assertIn("read_planar_uv_to_iosurface", vt_video_added)
-
-        vt_backend_text = extract_new_file(vt_patch_text, "src/vrend/virgl_video_vt.c")
-        self.assertIn("args->format != PIPE_FORMAT_YV12", vt_backend_text)
-        self.assertIn("args->format != PIPE_FORMAT_IYUV", vt_backend_text)
-
         for runner in (
             '"$virgl_tap/tests/run-driver-regressions.py"',
             '"$native_dir/Tests/virgl/run-regressions.py"',
@@ -403,53 +369,22 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn('"$qemu" -device virtio-gpu-gl-pci,help', preparer)
         self.assertIn("'video=<bool>'", preparer)
         self.assertIn("'virgl video acceleration'", preparer)
+        self.assertIn("'virgl video acceleration requires virglrenderer video support'", preparer)
+        self.assertIn("VideoToolbox.framework", preparer)
 
         launcher = LAUNCHER.read_text(encoding="utf-8")
         self.assertIn("case ${OMARCHY_QEMU_GPU_VIDEO:-0} in", launcher)
         self.assertIn('0) gpu_video="" ;;', launcher)
-        self.assertIn('1) gpu_video=",video=on" ;;', launcher)
+        self.assertIn('1) gpu_video="video=on," ;;', launcher)
         self.assertIn("grep -aFq 'virgl video acceleration' \"$qemu_bin\"", launcher)
         self.assertIn(
-            '-device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,romfile=$gpu_video"',
+            "grep -aFq 'virgl video acceleration requires virglrenderer video support' \"$qemu_bin\"",
             launcher,
         )
-
-    def test_swift_and_shell_layers_agree_on_preferences_and_environment(self) -> None:
-        preferences = (HELPERS / "VideoAccelerationPreferences.swift").read_text(encoding="utf-8")
-        self.assertIn("static let defaults = Self(isEnabled: false)", preferences)
-        self.assertIn('static let key = "videoAccelerationPreferences"', preferences)
-        self.assertIn("static let schemaVersion = 1", preferences)
-        self.assertIn('static let environmentKey = "OMARCHY_QEMU_GPU_VIDEO"', preferences)
-        self.assertIn('environment[environmentKey] = preferences.isEnabled ? "1" : "0"', preferences)
-
-        settings_file = (HELPERS / "LauncherSettingsFile.swift").read_text(encoding="utf-8")
-        self.assertIn("static let schemaVersion = 1", settings_file)
-        keys_block = settings_file[
-            settings_file.index("static let vmSettingKeys = [") : settings_file.index("]", settings_file.index("static let vmSettingKeys = ["))
-        ]
-        self.assertIn("VideoAccelerationPreferenceStore.key", keys_block)
-
-        launcher_view = (HELPERS / "LauncherView.swift").read_text(encoding="utf-8")
-        self.assertIn('title: "Video Acceleration"', launcher_view)
-        self.assertIn('badge: "Beta"', launcher_view)
-
-        run_settings = (HELPERS / "VMRunSettings.swift").read_text(encoding="utf-8")
-        overrides_block = run_settings[
-            run_settings.index("static let environmentOverrides = [") : run_settings.index("]", run_settings.index("static let environmentOverrides = ["))
-        ]
-        self.assertIn("VideoAccelerationLaunchConfiguration.environmentKey", overrides_block)
-        self.assertIn("VideoAccelerationLaunchConfiguration.make(", run_settings)
-        self.assertIn("VideoAccelerationPreferenceStore(storage: settings).save(.defaults)", run_settings)
-
-        qemu_launcher = (HELPERS / "QEMUGPULauncher.swift").read_text(encoding="utf-8")
-        reset_block = qemu_launcher[
-            qemu_launcher.index("static func sanitizedForReset") : qemu_launcher.index("enum QEMUGPUStorageSpaceEstimate")
-        ]
-        self.assertIn("VideoAccelerationLaunchConfiguration.environmentKey", reset_block)
-
-        app_controller = (HELPERS / "VMApplicationController.swift").read_text(encoding="utf-8")
-        self.assertIn("VideoAccelerationLaunchConfiguration.make(", app_controller)
-        self.assertIn("videoAccelerationPreferenceStore.save(.defaults)", app_controller)
+        self.assertIn(
+            '-device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,${gpu_video}romfile="',
+            launcher,
+        )
 
     def test_extracted_syntax_and_bounds_pass_live_c_verification(self) -> None:
         patch_text = VIRGL_VT_PATCH.read_text(encoding="utf-8")

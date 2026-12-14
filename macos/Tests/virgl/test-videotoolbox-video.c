@@ -1,5 +1,3 @@
-/* Verify VideoToolbox capability reporting, H.264/HEVC parameter-set synthesis,
- * Annex-B/AVCC framing, untrusted-guest bounds checks, and hardware roundtrip. */
 #ifndef GL_SILENCE_DEPRECATION
 #define GL_SILENCE_DEPRECATION 1
 #endif
@@ -129,6 +127,20 @@ static bool test_rbsp_ebsp_roundtrip(void)
             CHECK(vt_ebsp_get_ue(&r) == ue_vals[i] && !r.eof, "ue(v) roundtrip");
         for (size_t i = 0; i < sizeof(se_vals) / sizeof(se_vals[0]); i++)
             CHECK(vt_ebsp_get_se(&r) == se_vals[i] && !r.eof, "se(v) roundtrip");
+
+        vt_rbsp_init(&w, rbsp, sizeof(rbsp));
+        vt_rbsp_put_ue(&w, UINT32_MAX);
+        vt_rbsp_put_ue(&w, UINT32_MAX - 1u);
+        vt_rbsp_trailing_bits(&w);
+        CHECK(!w.overflow, "se(v) UINT32_MAX boundary writer no overflow");
+        CHECK(vt_rbsp_to_ebsp_nalu(&nal_hdr, 1u, rbsp, vt_rbsp_byte_len(&w),
+                                   ebsp, sizeof(ebsp), &ebsp_len) == 0,
+              "se(v) UINT32_MAX boundary rbsp_to_ebsp_nalu");
+        vt_ebsp_reader_init(&r, ebsp + 1u, ebsp_len - 1u);
+        CHECK(vt_ebsp_get_se(&r) == INT32_MAX && !r.eof,
+              "se(v) clamps UINT32_MAX to INT32_MAX without overflow");
+        CHECK(vt_ebsp_get_se(&r) == -INT32_MAX && !r.eof,
+              "se(v) decodes UINT32_MAX - 1 to -INT32_MAX");
     }
 
     puts("PASS: RBSP->EBSP 0x000003 emulation prevention and EBSP Exp-Golomb reader roundtrip");
@@ -508,6 +520,25 @@ static bool test_framing_and_untrusted_bounds(void)
                                            &lp_buf, &lp_len, &lp_cap,
                                            lp_len + 2u) != 0,
               "reject bitstream exceeding max_total_bytes cap");
+        {
+            uint8_t *tiny_buf = NULL;
+            size_t tiny_len = 0, tiny_cap = 0;
+            const uint8_t *huge_ps[1] = { ps0 };
+            const size_t huge_ps_sizes[1] = { VT_MAX_CODED_BYTES - 3u };
+
+            CHECK(vt_avcc_to_annexb(1u, huge_ps, huge_ps_sizes, lp_buf, lp_len,
+                                    4u, &annexb_out, &annexb_out_len) != 0,
+                  "reject param_set_size == VT_MAX_CODED_BYTES - 3 without underflow");
+            CHECK(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
+                                               &tiny_buf, &tiny_len, &tiny_cap,
+                                               3u) != 0,
+                  "reject annexb append when max_total_bytes < 4");
+            CHECK(vt_prepend_length_prefixed_nalu(raw_slice, sizeof(raw_slice),
+                                                  &tiny_buf, &tiny_len, &tiny_cap,
+                                                  3u) != 0,
+                  "reject prepend when max_total_bytes < 4");
+            free(tiny_buf);
+        }
     }
     free(lp_buf);
 
@@ -908,6 +939,11 @@ static void populate_h264_desc_from_encoded_annexb(const uint8_t *annexb,
     size_t lp_len = 0, lp_cap = 0;
     size_t off = 0;
 
+    if (out_vcl_avcc)
+        *out_vcl_avcc = NULL;
+    if (out_vcl_len)
+        *out_vcl_len = 0;
+
     memset(out_desc, 0, sizeof(*out_desc));
     out_desc->base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH;
     out_desc->pps.sps.frame_mbs_only_flag = 1;
@@ -1025,7 +1061,7 @@ static bool test_apple_videotoolbox_roundtrip(void)
     struct virgl_video_create_codec_args enc_args = {
         .profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
         .entrypoint = PIPE_VIDEO_ENTRYPOINT_ENCODE,
-        .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_400,
+        .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
         .level = 41u,
         .width = 128u,
         .height = 128u,

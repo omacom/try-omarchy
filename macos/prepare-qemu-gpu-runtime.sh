@@ -336,6 +336,8 @@ verify_runtime_tree() {
   local device_help
   local netdev_help
   local audio_help
+  local virgl_gpu_help
+  local virgl_links
   local marker
 
   while IFS= read -r -d '' path; do
@@ -466,6 +468,12 @@ verify_runtime_tree() {
     LC_ALL=C grep -aFq "$marker" "$qemu" || \
       die "relocated QEMU is missing the $marker integration hook"
   done
+  ! LC_ALL=C grep -aFq 'virgl video acceleration requires virglrenderer video support' "$qemu" || \
+    die "relocated QEMU was built without virglrenderer video support"
+  virgl_links=$(otool -L "$root/lib/libvirglrenderer"*.dylib 2>&1) || \
+    die "could not inspect libvirglrenderer dependencies"
+  [[ $virgl_links == *VideoToolbox.framework* ]] || \
+    die "relocated libvirglrenderer is not linked against VideoToolbox.framework"
 }
 
 verify_runtime_tree "$staged_runtime"

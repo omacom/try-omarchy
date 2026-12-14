@@ -184,10 +184,10 @@ index e954559..1900dc3 100644
      struct virgl_video_dma_buf_plane {
 diff --git a/src/vrend/virgl_video_vt.c b/src/vrend/virgl_video_vt.c
 new file mode 100644
-index 0000000..395cbac
+index 0000000..7b7b5bd
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt.c
-@@ -0,0 +1,1499 @@
+@@ -0,0 +1,1530 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -195,14 +195,9 @@ index 0000000..395cbac
 + *
 + **************************************************************************/
 +
-+#ifndef GL_SILENCE_DEPRECATION
-+#define GL_SILENCE_DEPRECATION 1
-+#endif
-+
 +#include <limits.h>
 +#include <stdbool.h>
 +#include <stdint.h>
-+#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
 +
@@ -227,24 +222,34 @@ index 0000000..395cbac
 +struct virgl_video_buffer {
 +    uint32_t id;
 +    enum pipe_format format;
-+    uint32_t width;
-+    uint32_t height;
-+    bool interlaced;
 +    struct virgl_video_dma_buf dmabuf;
 +    void *opaque;
++};
++
++struct vt_decode_frame_ctx {
++    CVPixelBufferRef pixel_buffer;
++    OSStatus status;
++    bool active;
++};
++
++struct vt_encode_frame_ctx {
++    struct virgl_video_codec *codec;
++    bool force_param_sets;
++    bool active;
++    bool ok;
++    uint8_t *annexb_buf;
++    size_t annexb_len;
 +};
 +
 +struct virgl_video_codec {
 +    enum pipe_video_profile profile;
 +    enum pipe_video_entrypoint entrypoint;
-+    enum pipe_video_chroma_format chroma_format;
 +    uint32_t level;
 +    uint32_t width;
 +    uint32_t height;
 +    uint32_t max_references;
 +    void *opaque;
 +
-+    struct virgl_video_buffer *current_buffer;
 +    int64_t frame_index;
 +
 +    uint8_t *frame_avcc_buf;
@@ -256,6 +261,7 @@ index 0000000..395cbac
 +    VTDecompressionSessionRef dec_session;
 +    CMVideoFormatDescriptionRef dec_fmt;
 +    bool dec_is_16bit;
++    struct vt_decode_frame_ctx dec_frame_ctx;
 +    struct vt_hevc_rps_state hevc_rps;
 +    uint8_t last_vps[256];
 +    size_t last_vps_len;
@@ -269,27 +275,19 @@ index 0000000..395cbac
 +    CVPixelBufferRef enc_pending_pb;
 +    union virgl_picture_desc enc_desc;
 +    bool enc_has_desc;
++    struct vt_encode_frame_ctx enc_frame_ctx;
 +    uint32_t enc_width;
 +    uint32_t enc_height;
 +    OSType enc_pix_fmt;
 +    bool enc_is_16bit;
 +    int32_t enc_fps_int;
++    uint8_t enc_rc_method;
++    uint32_t enc_target_br;
++    uint32_t enc_peak_br;
++    uint32_t enc_qp_i;
 +    CFStringRef enc_ycbcr_matrix;
 +    CFStringRef enc_color_primaries;
 +    CFStringRef enc_transfer_fn;
-+};
-+
-+struct vt_decode_frame_ctx {
-+    CVPixelBufferRef pixel_buffer;
-+    OSStatus status;
-+};
-+
-+struct vt_encode_frame_ctx {
-+    struct virgl_video_codec *codec;
-+    bool force_param_sets;
-+    bool ok;
-+    uint8_t *annexb_buf;
-+    size_t annexb_len;
 +};
 +
 +static bool vt_initialized = false;
@@ -305,12 +303,62 @@ index 0000000..395cbac
 +        CFRelease(ref);
 +}
 +
++static CFDictionaryRef vt_create_pixel_buffer_attrs(OSType pix_fmt,
++                                                    bool include_pix_fmt)
++{
++    CFDictionaryRef empty_ios_props;
++    CFNumberRef pix_fmt_num = NULL;
++    CFDictionaryRef attrs;
++    const void *keys[3];
++    const void *vals[3];
++    CFIndex count = 0;
++
++    empty_ios_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
++                                         &kCFTypeDictionaryKeyCallBacks,
++                                         &kCFTypeDictionaryValueCallBacks);
++    if (!empty_ios_props)
++        return NULL;
++
++    if (include_pix_fmt) {
++        int32_t pix_fmt_i32 = (int32_t)pix_fmt;
++
++        pix_fmt_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type,
++                                     &pix_fmt_i32);
++        if (!pix_fmt_num) {
++            CFRelease(empty_ios_props);
++            return NULL;
++        }
++        keys[count] = kCVPixelBufferPixelFormatTypeKey;
++        vals[count] = pix_fmt_num;
++        count++;
++    }
++
++    keys[count] = kCVPixelBufferIOSurfacePropertiesKey;
++    vals[count] = empty_ios_props;
++    count++;
++    keys[count] = kCVPixelBufferOpenGLCompatibilityKey;
++    vals[count] = kCFBooleanTrue;
++    count++;
++
++    attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, count,
++                               &kCFTypeDictionaryKeyCallBacks,
++                               &kCFTypeDictionaryValueCallBacks);
++    vt_release_cf(pix_fmt_num);
++    CFRelease(empty_ios_props);
++    return attrs;
++}
++
 +static void vt_destroy_dec_session(struct virgl_video_codec *codec)
 +{
++    codec->dec_frame_ctx.active = false;
 +    if (codec->dec_session) {
 +        VTDecompressionSessionInvalidate(codec->dec_session);
 +        CFRelease(codec->dec_session);
 +        codec->dec_session = NULL;
++    }
++    if (codec->dec_frame_ctx.pixel_buffer) {
++        CVPixelBufferRelease(codec->dec_frame_ctx.pixel_buffer);
++        codec->dec_frame_ctx.pixel_buffer = NULL;
 +    }
 +    if (codec->dec_fmt) {
 +        CFRelease(codec->dec_fmt);
@@ -323,6 +371,7 @@ index 0000000..395cbac
 +
 +static void vt_destroy_enc_session(struct virgl_video_codec *codec)
 +{
++    codec->enc_frame_ctx.active = false;
 +    if (codec->enc_pending_pb) {
 +        CVPixelBufferRelease(codec->enc_pending_pb);
 +        codec->enc_pending_pb = NULL;
@@ -331,6 +380,11 @@ index 0000000..395cbac
 +        VTCompressionSessionInvalidate(codec->enc_session);
 +        CFRelease(codec->enc_session);
 +        codec->enc_session = NULL;
++    }
++    if (codec->enc_frame_ctx.annexb_buf) {
++        free(codec->enc_frame_ctx.annexb_buf);
++        codec->enc_frame_ctx.annexb_buf = NULL;
++        codec->enc_frame_ctx.annexb_len = 0;
 +    }
 +    if (codec->enc_last_fmt) {
 +        CFRelease(codec->enc_last_fmt);
@@ -486,7 +540,6 @@ index 0000000..395cbac
 +
 +    codec->profile = args->profile;
 +    codec->entrypoint = args->entrypoint;
-+    codec->chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420;
 +    codec->level = args->level;
 +    codec->width = args->width;
 +    codec->height = args->height;
@@ -562,9 +615,6 @@ index 0000000..395cbac
 +        vt_next_buffer_id = 1;
 +    buf->id = vt_next_buffer_id++;
 +    buf->format = args->format;
-+    buf->width = args->width;
-+    buf->height = args->height;
-+    buf->interlaced = args->interlaced;
 +    buf->opaque = args->opaque;
 +    buf->dmabuf.buf = buf;
 +    buf->dmabuf.format = args->format;
@@ -604,7 +654,6 @@ index 0000000..395cbac
 +    if (!vt_initialized || !codec || !target)
 +        return -1;
 +
-+    codec->current_buffer = target;
 +    if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM) {
 +        codec->frame_avcc_len = 0;
 +        codec->frame_has_desc = false;
@@ -638,7 +687,6 @@ index 0000000..395cbac
 +        desc->base.profile != codec->profile)
 +        return -1;
 +
-+    codec->current_buffer = target;
 +    codec->frame_desc = *desc;
 +    codec->frame_has_desc = true;
 +
@@ -674,7 +722,7 @@ index 0000000..395cbac
 +    (void)presentationTimeStamp;
 +    (void)presentationDuration;
 +
-+    if (!fctx)
++    if (!fctx || !fctx->active)
 +        return;
 +
 +    fctx->status = status;
@@ -689,11 +737,8 @@ index 0000000..395cbac
 +    OSType pix_fmt = want_16bit
 +        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
 +        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-+    int32_t pix_fmt_i32 = (int32_t)pix_fmt;
-+    CFNumberRef pix_fmt_num = NULL;
-+    CFDictionaryRef empty_ios_props = NULL;
-+    CFDictionaryRef dest_attrs = NULL;
-+    CFDictionaryRef dec_spec = NULL;
++    CFDictionaryRef dest_attrs;
++    CFDictionaryRef dec_spec;
 +    VTDecompressionSessionRef session = NULL;
 +    VTDecompressionOutputCallbackRecord cb_rec = {
 +        .decompressionOutputCallback = vt_decompress_output_cb,
@@ -701,34 +746,7 @@ index 0000000..395cbac
 +    };
 +    OSStatus status;
 +
-+    pix_fmt_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type,
-+                                 &pix_fmt_i32);
-+    empty_ios_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
-+                                         &kCFTypeDictionaryKeyCallBacks,
-+                                         &kCFTypeDictionaryValueCallBacks);
-+    if (!pix_fmt_num || !empty_ios_props) {
-+        vt_release_cf(pix_fmt_num);
-+        vt_release_cf(empty_ios_props);
-+        return -1;
-+    }
-+
-+    {
-+        const void *dest_keys[3] = {
-+            kCVPixelBufferPixelFormatTypeKey,
-+            kCVPixelBufferIOSurfacePropertiesKey,
-+            kCVPixelBufferOpenGLCompatibilityKey,
-+        };
-+        const void *dest_vals[3] = {
-+            pix_fmt_num,
-+            empty_ios_props,
-+            kCFBooleanTrue,
-+        };
-+        dest_attrs = CFDictionaryCreate(kCFAllocatorDefault,
-+                                        dest_keys, dest_vals, 3,
-+                                        &kCFTypeDictionaryKeyCallBacks,
-+                                        &kCFTypeDictionaryValueCallBacks);
-+    }
-+
++    dest_attrs = vt_create_pixel_buffer_attrs(pix_fmt, true);
 +    {
 +        const void *spec_keys[1] = {
 +            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
@@ -741,9 +759,6 @@ index 0000000..395cbac
 +                                      &kCFTypeDictionaryKeyCallBacks,
 +                                      &kCFTypeDictionaryValueCallBacks);
 +    }
-+
-+    vt_release_cf(pix_fmt_num);
-+    vt_release_cf(empty_ios_props);
 +
 +    if (!dest_attrs || !dec_spec) {
 +        vt_release_cf(dest_attrs);
@@ -784,6 +799,39 @@ index 0000000..395cbac
 +    return a_len != b_len || (a_len > 0 && memcmp(a, b, a_len) != 0);
 +}
 +
++static int vt_prepend_changed_param_sets(struct virgl_video_codec *codec,
++                                         bool is_hevc,
++                                         bool vps_changed,
++                                         const uint8_t *vps_ptr, size_t vps_len,
++                                         bool sps_changed,
++                                         const uint8_t *sps_ptr, size_t sps_len,
++                                         bool pps_changed,
++                                         const uint8_t *pps_ptr, size_t pps_len)
++{
++    if (pps_changed &&
++        vt_prepend_length_prefixed_nalu(pps_ptr, pps_len,
++                                        &codec->frame_avcc_buf,
++                                        &codec->frame_avcc_len,
++                                        &codec->frame_avcc_cap,
++                                        VT_MAX_BITSTREAM_BYTES) != 0)
++        return -1;
++    if (sps_changed &&
++        vt_prepend_length_prefixed_nalu(sps_ptr, sps_len,
++                                        &codec->frame_avcc_buf,
++                                        &codec->frame_avcc_len,
++                                        &codec->frame_avcc_cap,
++                                        VT_MAX_BITSTREAM_BYTES) != 0)
++        return -1;
++    if (is_hevc && vps_changed &&
++        vt_prepend_length_prefixed_nalu(vps_ptr, vps_len,
++                                        &codec->frame_avcc_buf,
++                                        &codec->frame_avcc_len,
++                                        &codec->frame_avcc_cap,
++                                        VT_MAX_BITSTREAM_BYTES) != 0)
++        return -1;
++    return 0;
++}
++
 +static int vt_decode_end_frame(struct virgl_video_codec *codec,
 +                               struct virgl_video_buffer *target)
 +{
@@ -802,7 +850,9 @@ index 0000000..395cbac
 +    bool vps_changed, sps_changed, pps_changed;
 +    CMBlockBufferRef block_buf = NULL;
 +    CMSampleBufferRef sample_buf = NULL;
-+    struct vt_decode_frame_ctx fctx = { .pixel_buffer = NULL, .status = noErr };
++    struct vt_decode_frame_ctx *fctx = &codec->dec_frame_ctx;
++    CVPixelBufferRef decoded_pb;
++    OSStatus cb_status;
 +    VTDecodeInfoFlags info_flags = 0;
 +    OSStatus status;
 +
@@ -895,22 +945,16 @@ index 0000000..395cbac
 +        }
 +    } else if (vps_changed || sps_changed || pps_changed) {
 +        if (VTDecompressionSessionCanAcceptFormatDescription(codec->dec_session, new_fmt)) {
++            if (!is_sync &&
++                vt_prepend_changed_param_sets(codec, is_hevc,
++                                              vps_changed, vps_ptr, vps_len,
++                                              sps_changed, sps_ptr, sps_len,
++                                              pps_changed, pps_ptr, pps_len) != 0) {
++                CFRelease(new_fmt);
++                return -1;
++            }
 +            CFRelease(codec->dec_fmt);
 +            codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(new_fmt);
-+            if (!is_sync) {
-+                if (pps_changed) {
-+                    (void)vt_prepend_length_prefixed_nalu(
-+                        pps_ptr, pps_len,
-+                        &codec->frame_avcc_buf, &codec->frame_avcc_len,
-+                        &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
-+                }
-+                if (sps_changed) {
-+                    (void)vt_prepend_length_prefixed_nalu(
-+                        sps_ptr, sps_len,
-+                        &codec->frame_avcc_buf, &codec->frame_avcc_len,
-+                        &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
-+                }
-+            }
 +        } else if (is_sync) {
 +            if (vt_create_decompression_session(codec, new_fmt, want_16bit) != 0) {
 +                CFRelease(new_fmt);
@@ -918,17 +962,12 @@ index 0000000..395cbac
 +            }
 +        } else {
 +            /* Keep the active session so mid-GOP DPB reference frames stay intact. */
-+            if (pps_changed) {
-+                (void)vt_prepend_length_prefixed_nalu(
-+                    pps_ptr, pps_len,
-+                    &codec->frame_avcc_buf, &codec->frame_avcc_len,
-+                    &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
-+            }
-+            if (sps_changed) {
-+                (void)vt_prepend_length_prefixed_nalu(
-+                    sps_ptr, sps_len,
-+                    &codec->frame_avcc_buf, &codec->frame_avcc_len,
-+                    &codec->frame_avcc_cap, VT_MAX_BITSTREAM_BYTES);
++            if (vt_prepend_changed_param_sets(codec, is_hevc,
++                                              vps_changed, vps_ptr, vps_len,
++                                              sps_changed, sps_ptr, sps_len,
++                                              pps_changed, pps_ptr, pps_len) != 0) {
++                CFRelease(new_fmt);
++                return -1;
 +            }
 +        }
 +    }
@@ -986,40 +1025,47 @@ index 0000000..395cbac
 +        return -1;
 +    }
 +
++    fctx->pixel_buffer = NULL;
++    fctx->status = noErr;
++    fctx->active = true;
++
 +    status = VTDecompressionSessionDecodeFrame(codec->dec_session,
 +                                               sample_buf,
 +                                               0,
-+                                               &fctx,
++                                               fctx,
 +                                               &info_flags);
-+    if (status == noErr)
-+        VTDecompressionSessionWaitForAsynchronousFrames(codec->dec_session);
++    VTDecompressionSessionWaitForAsynchronousFrames(codec->dec_session);
++    fctx->active = false;
++    decoded_pb = fctx->pixel_buffer;
++    cb_status = fctx->status;
++    fctx->pixel_buffer = NULL;
 +
 +    CFRelease(sample_buf);
 +
 +    if (status == kVTVideoDecoderReferenceMissingErr ||
-+        fctx.status == kVTVideoDecoderReferenceMissingErr) {
-+        if (fctx.pixel_buffer)
-+            CVPixelBufferRelease(fctx.pixel_buffer);
++        cb_status == kVTVideoDecoderReferenceMissingErr) {
++        if (decoded_pb)
++            CVPixelBufferRelease(decoded_pb);
 +        return 0;
 +    }
 +
-+    if (status != noErr || !fctx.pixel_buffer) {
++    if (status != noErr || !decoded_pb) {
 +        virgl_error("virgl_video_vt: VTDecompressionSessionDecodeFrame failed (status=%d cb_status=%d info=0x%x has_pb=%d avcc_len=%zu)\n",
-+                    (int)status, (int)fctx.status, (unsigned)info_flags, fctx.pixel_buffer != NULL ? 1 : 0, codec->frame_avcc_len);
-+        if (fctx.pixel_buffer)
-+            CVPixelBufferRelease(fctx.pixel_buffer);
++                    (int)status, (int)cb_status, (unsigned)info_flags, decoded_pb != NULL ? 1 : 0, codec->frame_avcc_len);
++        if (decoded_pb)
++            CVPixelBufferRelease(decoded_pb);
 +        return -1;
 +    }
 +
 +    {
-+        IOSurfaceRef ios = CVPixelBufferGetIOSurface(fctx.pixel_buffer);
++        IOSurfaceRef ios = CVPixelBufferGetIOSurface(decoded_pb);
 +        if (ios && vt_callbacks && vt_callbacks->decode_completed) {
 +            target->dmabuf.buf = target;
 +            target->dmabuf.iosurface = (void *)ios;
 +            target->dmabuf.format = target->format;
 +            target->dmabuf.is_16bit = want_16bit;
-+            target->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(fctx.pixel_buffer);
-+            target->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(fctx.pixel_buffer);
++            target->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(decoded_pb);
++            target->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(decoded_pb);
 +            target->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
 +            target->dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
 +            vt_callbacks->decode_completed(codec, &target->dmabuf);
@@ -1027,7 +1073,7 @@ index 0000000..395cbac
 +        }
 +    }
 +
-+    CVPixelBufferRelease(fctx.pixel_buffer);
++    CVPixelBufferRelease(decoded_pb);
 +    return 0;
 +}
 +
@@ -1071,7 +1117,10 @@ index 0000000..395cbac
 +    (void)outputCallbackRefCon;
 +    (void)infoFlags;
 +
-+    if (!ectx || status != noErr || !sampleBuffer ||
++    if (!ectx || !ectx->active || ectx->ok)
++        return;
++
++    if (status != noErr || !sampleBuffer ||
 +        !CMSampleBufferDataIsReady(sampleBuffer)) {
 +        virgl_warn("virgl_video_vt: vt_compress_output_cb skipped (status=%d info=0x%x has_sbuf=%d)\n",
 +                   (int)status, (unsigned)infoFlags, sampleBuffer != NULL ? 1 : 0);
@@ -1256,17 +1305,11 @@ index 0000000..395cbac
 +    OSType pix_fmt = is_16bit
 +        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
 +        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-+    int32_t pix_fmt_i32 = (int32_t)pix_fmt;
-+    CFNumberRef pix_fmt_num = NULL;
-+    CFDictionaryRef empty_ios_props = NULL;
-+    CFDictionaryRef src_attrs = NULL;
-+    CFDictionaryRef enc_spec = NULL;
++    CFDictionaryRef src_attrs;
++    CFDictionaryRef enc_spec;
 +    VTCompressionSessionRef session = NULL;
 +    CFStringRef profile_level;
 +    OSStatus status;
-+
-+    if (codec->enc_session)
-+        return 0;
 +
 +    if (!is_hevc) {
 +        const struct virgl_h264_enc_picture_desc *h = &desc->h264_enc;
@@ -1349,33 +1392,27 @@ index 0000000..395cbac
 +    fps = CLAMP(fps, 1.0, 240.0);
 +    gop = CLAMP(gop, 1u, 600u);
 +
-+    pix_fmt_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt_i32);
-+    empty_ios_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
-+                                         &kCFTypeDictionaryKeyCallBacks,
-+                                         &kCFTypeDictionaryValueCallBacks);
-+    if (!pix_fmt_num || !empty_ios_props) {
-+        vt_release_cf(pix_fmt_num);
-+        vt_release_cf(empty_ios_props);
-+        return -1;
++    if (codec->enc_session) {
++        if (enc_w == codec->enc_width &&
++            enc_h == codec->enc_height &&
++            is_16bit == codec->enc_is_16bit) {
++            if (rc_method != codec->enc_rc_method ||
++                target_br != codec->enc_target_br ||
++                peak_br != codec->enc_peak_br ||
++                qp_i != codec->enc_qp_i) {
++                vt_apply_rate_control(codec->enc_session, rc_method,
++                                      target_br, peak_br, qp_i);
++                codec->enc_rc_method = rc_method;
++                codec->enc_target_br = target_br;
++                codec->enc_peak_br = peak_br;
++                codec->enc_qp_i = qp_i;
++            }
++            return 0;
++        }
++        vt_destroy_enc_session(codec);
 +    }
 +
-+    {
-+        const void *src_keys[3] = {
-+            kCVPixelBufferPixelFormatTypeKey,
-+            kCVPixelBufferIOSurfacePropertiesKey,
-+            kCVPixelBufferOpenGLCompatibilityKey,
-+        };
-+        const void *src_vals[3] = {
-+            pix_fmt_num,
-+            empty_ios_props,
-+            kCFBooleanTrue,
-+        };
-+        src_attrs = CFDictionaryCreate(kCFAllocatorDefault,
-+                                       src_keys, src_vals, 3,
-+                                       &kCFTypeDictionaryKeyCallBacks,
-+                                       &kCFTypeDictionaryValueCallBacks);
-+    }
-+
++    src_attrs = vt_create_pixel_buffer_attrs(pix_fmt, true);
 +    {
 +        const void *spec_keys[1] = {
 +            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
@@ -1388,9 +1425,6 @@ index 0000000..395cbac
 +                                      &kCFTypeDictionaryKeyCallBacks,
 +                                      &kCFTypeDictionaryValueCallBacks);
 +    }
-+
-+    vt_release_cf(pix_fmt_num);
-+    vt_release_cf(empty_ios_props);
 +
 +    if (!src_attrs || !enc_spec) {
 +        vt_release_cf(src_attrs);
@@ -1484,6 +1518,10 @@ index 0000000..395cbac
 +    codec->enc_height = enc_h;
 +    codec->enc_pix_fmt = pix_fmt;
 +    codec->enc_is_16bit = is_16bit;
++    codec->enc_rc_method = rc_method;
++    codec->enc_target_br = target_br;
++    codec->enc_peak_br = peak_br;
++    codec->enc_qp_i = qp_i;
 +    codec->enc_fps_int = (int32_t)(fps + 0.5);
 +    if (codec->enc_fps_int < 1)
 +        codec->enc_fps_int = 30;
@@ -1499,31 +1537,15 @@ index 0000000..395cbac
 +        return pb;
 +
 +    {
-+        CFDictionaryRef empty_ios_props = CFDictionaryCreate(
-+            kCFAllocatorDefault, NULL, NULL, 0,
-+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-+        if (empty_ios_props) {
-+            const void *keys[2] = {
-+                kCVPixelBufferIOSurfacePropertiesKey,
-+                kCVPixelBufferOpenGLCompatibilityKey,
-+            };
-+            const void *vals[2] = {
-+                empty_ios_props,
-+                kCFBooleanTrue,
-+            };
-+            CFDictionaryRef attrs = CFDictionaryCreate(
-+                kCFAllocatorDefault, keys, vals, 2,
-+                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-+            CFRelease(empty_ios_props);
-+            if (attrs) {
-+                (void)CVPixelBufferCreate(kCFAllocatorDefault,
-+                                          codec->enc_width,
-+                                          codec->enc_height,
-+                                          codec->enc_pix_fmt,
-+                                          attrs,
-+                                          &pb);
-+                CFRelease(attrs);
-+            }
++        CFDictionaryRef attrs = vt_create_pixel_buffer_attrs(0, false);
++        if (attrs) {
++            (void)CVPixelBufferCreate(kCFAllocatorDefault,
++                                      codec->enc_width,
++                                      codec->enc_height,
++                                      codec->enc_pix_fmt,
++                                      attrs,
++                                      &pb);
++            CFRelease(attrs);
 +        }
 +    }
 +
@@ -1590,7 +1612,6 @@ index 0000000..395cbac
 +        vt_callbacks->encode_upload_picture(codec, &source->dmabuf);
 +
 +    source->dmabuf.iosurface = NULL;
-+    codec->current_buffer = source;
 +    codec->enc_desc = *desc;
 +    codec->enc_has_desc = true;
 +    codec->enc_pending_pb = pb;
@@ -1604,7 +1625,7 @@ index 0000000..395cbac
 +    uint8_t pic_type;
 +    bool force_keyframe;
 +    CFDictionaryRef frame_props = NULL;
-+    struct vt_encode_frame_ctx ectx;
++    struct vt_encode_frame_ctx *ectx = &codec->enc_frame_ctx;
 +    CMTime pts, dur;
 +    VTEncodeInfoFlags info_flags = 0;
 +    OSStatus status;
@@ -1632,9 +1653,10 @@ index 0000000..395cbac
 +                                         &kCFTypeDictionaryValueCallBacks);
 +    }
 +
-+    memset(&ectx, 0, sizeof(ectx));
-+    ectx.codec = codec;
-+    ectx.force_param_sets = force_keyframe;
++    memset(ectx, 0, sizeof(*ectx));
++    ectx->codec = codec;
++    ectx->force_param_sets = force_keyframe;
++    ectx->active = true;
 +
 +    pts = CMTimeMake(codec->frame_index, codec->enc_fps_int);
 +    dur = CMTimeMake(1, codec->enc_fps_int);
@@ -1645,31 +1667,40 @@ index 0000000..395cbac
 +                                             pts,
 +                                             dur,
 +                                             frame_props,
-+                                             &ectx,
++                                             ectx,
 +                                             &info_flags);
-+    if (status == noErr)
++    if (status == noErr) {
 +        status = VTCompressionSessionCompleteFrames(codec->enc_session,
 +                                                    kCMTimePositiveInfinity);
++    } else {
++        (void)VTCompressionSessionCompleteFrames(codec->enc_session,
++                                                 kCMTimePositiveInfinity);
++    }
++    ectx->active = false;
 +
 +    vt_release_cf(frame_props);
 +    CVPixelBufferRelease(codec->enc_pending_pb);
 +    codec->enc_pending_pb = NULL;
 +    codec->enc_has_desc = false;
 +
-+    if (status == noErr && ectx.ok && ectx.annexb_buf &&
-+        ectx.annexb_len > 0 && ectx.annexb_len <= UINT_MAX) {
-+        const void *bufs[1] = { ectx.annexb_buf };
-+        unsigned sizes[1] = { (unsigned)ectx.annexb_len };
++    if (status == noErr && ectx->ok && ectx->annexb_buf &&
++        ectx->annexb_len > 0 && ectx->annexb_len <= UINT_MAX) {
++        const void *bufs[1] = { ectx->annexb_buf };
++        unsigned sizes[1] = { (unsigned)ectx->annexb_len };
 +
 +        if (vt_callbacks && vt_callbacks->encode_completed)
 +            vt_callbacks->encode_completed(codec, &target->dmabuf, NULL, 1, bufs, sizes);
-+        free(ectx.annexb_buf);
++        free(ectx->annexb_buf);
++        ectx->annexb_buf = NULL;
++        ectx->annexb_len = 0;
 +        return 0;
 +    }
 +
 +    virgl_error("virgl_video_vt: vt_encode_end_frame failed (status=%d ok=%d len=%zu info=0x%x)\n",
-+                (int)status, ectx.ok ? 1 : 0, ectx.annexb_len, (unsigned)info_flags);
-+    free(ectx.annexb_buf);
++                (int)status, ectx->ok ? 1 : 0, ectx->annexb_len, (unsigned)info_flags);
++    free(ectx->annexb_buf);
++    ectx->annexb_buf = NULL;
++    ectx->annexb_len = 0;
 +    if (vt_callbacks && vt_callbacks->encode_completed)
 +        vt_callbacks->encode_completed(codec, &target->dmabuf, NULL, 0, NULL, NULL);
 +    return -1;
@@ -1689,10 +1720,10 @@ index 0000000..395cbac
 +}
 diff --git a/src/vrend/virgl_video_vt_syntax.c b/src/vrend/virgl_video_vt_syntax.c
 new file mode 100644
-index 0000000..85e9de8
+index 0000000..3b3af6c
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.c
-@@ -0,0 +1,1707 @@
+@@ -0,0 +1,1715 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -1702,7 +1733,6 @@ index 0000000..85e9de8
 +
 +#include "virgl_video_vt_syntax.h"
 +
-+#include <limits.h>
 +#include <stdlib.h>
 +#include <string.h>
 +
@@ -2042,7 +2072,7 @@ index 0000000..85e9de8
 +    if (r->eof || code_num == 0)
 +        return 0;
 +
-+    mag = (code_num + 1u) >> 1;
++    mag = (code_num >> 1) + (code_num & 1u);
 +    if (code_num & 1u)
 +        return (mag > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)mag;
 +
@@ -2095,7 +2125,8 @@ index 0000000..85e9de8
 +
 +    if (nalu_len == 0)
 +        return 0;
-+    if (nalu_len > UINT32_MAX || nalu_len > max_total_bytes ||
++    if (max_total_bytes < 4u || nalu_len > UINT32_MAX ||
++        nalu_len > max_total_bytes ||
 +        *dst_len > max_total_bytes - 4u ||
 +        nalu_len > max_total_bytes - 4u - *dst_len)
 +        return -1;
@@ -2125,7 +2156,8 @@ index 0000000..85e9de8
 +
 +    if (!nalu || nalu_len == 0 || !dst_buf || !dst_len || !dst_cap)
 +        return -1;
-+    if (nalu_len > UINT32_MAX || nalu_len > max_total_bytes ||
++    if (max_total_bytes < 4u || nalu_len > UINT32_MAX ||
++        nalu_len > max_total_bytes ||
 +        *dst_len > max_total_bytes - 4u ||
 +        nalu_len > max_total_bytes - 4u - *dst_len)
 +        return -1;
@@ -2270,7 +2302,6 @@ index 0000000..85e9de8
 +                                                max_total_bytes) != 0)
 +                    return -1;
 +            }
-+            sc_start = next_start;
 +            sc_after = next_after;
 +        } else {
 +            nalu_end = src_len;
@@ -2324,7 +2355,7 @@ index 0000000..85e9de8
 +
 +    for (unsigned i = 0; i < num_param_sets; i++) {
 +        if (!param_sets[i] || param_set_sizes[i] == 0 ||
-+            param_set_sizes[i] > VT_MAX_CODED_BYTES ||
++            param_set_sizes[i] > VT_MAX_CODED_BYTES - 4u ||
 +            total_out > VT_MAX_CODED_BYTES - 4u - param_set_sizes[i])
 +            return -1;
 +        total_out += 4u + param_set_sizes[i];
@@ -2343,7 +2374,8 @@ index 0000000..85e9de8
 +            return -1;
 +
 +        if (nalu_len > 0) {
-+            if (total_out > VT_MAX_CODED_BYTES - 4u - (size_t)nalu_len)
++            if ((size_t)nalu_len > VT_MAX_CODED_BYTES - 4u ||
++                total_out > VT_MAX_CODED_BYTES - 4u - (size_t)nalu_len)
 +                return -1;
 +            total_out += 4u + (size_t)nalu_len;
 +            nalu_count++;
@@ -2875,6 +2907,15 @@ index 0000000..85e9de8
 +    uint8_t used;
 +};
 +
++static uint16_t clamp_delta_poc_minus1(int64_t v)
++{
++    if (v < 0)
++        return 0u;
++    if (v > 32767)
++        return 32767u;
++    return (uint16_t)v;
++}
++
 +static void reconstruct_hevc_st_rps(const struct virgl_h265_picture_desc *desc,
 +                                    struct vt_hevc_st_rps *out_rps)
 +{
@@ -2991,16 +3032,14 @@ index 0000000..85e9de8
 +    for (unsigned j = 0; j < neg_cnt; j++) {
 +        int64_t ref_base = (j == 0) ? (int64_t)curr_poc : (int64_t)neg[j - 1u].poc;
 +        int64_t delta_minus1 = ref_base - (int64_t)neg[j].poc - 1;
-+        out_rps->delta_poc_s0_minus1[j] =
-+            (uint16_t)clamp_u32((uint32_t)clamp_i32((int32_t)delta_minus1, 0, 32767), 0u, 32767u);
++        out_rps->delta_poc_s0_minus1[j] = clamp_delta_poc_minus1(delta_minus1);
 +        out_rps->used_by_curr_pic_s0_flag[j] = neg[j].used;
 +    }
 +
 +    for (unsigned j = 0; j < pos_cnt; j++) {
 +        int64_t ref_base = (j == 0) ? (int64_t)curr_poc : (int64_t)pos[j - 1u].poc;
 +        int64_t delta_minus1 = (int64_t)pos[j].poc - ref_base - 1;
-+        out_rps->delta_poc_s1_minus1[j] =
-+            (uint16_t)clamp_u32((uint32_t)clamp_i32((int32_t)delta_minus1, 0, 32767), 0u, 32767u);
++        out_rps->delta_poc_s1_minus1[j] = clamp_delta_poc_minus1(delta_minus1);
 +        out_rps->used_by_curr_pic_s1_flag[j] = pos[j].used;
 +    }
 +}
@@ -3618,7 +3657,7 @@ index 02dfdfd..779fa0c 100644
  
     vrend_destroy_context(vrend_state.ctx0);
 diff --git a/src/vrend/vrend_video.c b/src/vrend/vrend_video.c
-index 57341d8..b58320e 100644
+index 57341d8..18e1c05 100644
 --- a/src/vrend/vrend_video.c
 +++ b/src/vrend/vrend_video.c
 @@ -66,6 +66,15 @@
@@ -3657,11 +3696,13 @@ index 57341d8..b58320e 100644
  
      uint32_t num_planes;
      struct vrend_video_plane planes[3];
-@@ -146,6 +160,500 @@ static struct vrend_video_buffer *get_video_buffer(
+@@ -146,6 +160,615 @@ static struct vrend_video_buffer *get_video_buffer(
  }
  
  
 +#ifdef __APPLE__
++#define VREND_APPLE_VIDEO_MAX_DIM 16384u
++
 +struct vrend_apple_gl_state {
 +    GLint read_fbo;
 +    GLint draw_fbo;
@@ -3672,6 +3713,78 @@ index 57341d8..b58320e 100644
 +    GLboolean srgb;
 +    GLboolean color_mask[4];
 +};
++
++struct vrend_apple_pixel_store_state {
++    GLint pbo;
++    GLint row_len;
++    GLint align;
++    GLint skip_pix;
++    GLint skip_rows;
++    GLint swap_bytes;
++};
++
++static bool apple_tex_dims_valid(const struct vrend_resource *res)
++{
++    return res && res->gl_id && res->target == GL_TEXTURE_2D &&
++           res->base.nr_samples <= 1 &&
++           res->base.width0 > 0 && res->base.height0 > 0 &&
++           res->base.width0 <= VREND_APPLE_VIDEO_MAX_DIM &&
++           res->base.height0 <= VREND_APPLE_VIDEO_MAX_DIM;
++}
++
++static void save_apple_unpack_state(struct vrend_apple_pixel_store_state *ps)
++{
++    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &ps->pbo);
++    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &ps->row_len);
++    glGetIntegerv(GL_UNPACK_ALIGNMENT, &ps->align);
++    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &ps->skip_pix);
++    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &ps->skip_rows);
++    glGetIntegerv(GL_UNPACK_SWAP_BYTES, &ps->swap_bytes);
++
++    glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, 0);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++    glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
++}
++
++static void restore_apple_unpack_state(const struct vrend_apple_pixel_store_state *ps)
++{
++    glPixelStorei(GL_UNPACK_SWAP_BYTES, ps->swap_bytes);
++    glPixelStorei(GL_UNPACK_ROW_LENGTH, ps->row_len);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, ps->align);
++    glPixelStorei(GL_UNPACK_SKIP_PIXELS, ps->skip_pix);
++    glPixelStorei(GL_UNPACK_SKIP_ROWS, ps->skip_rows);
++    glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, (GLuint)ps->pbo);
++}
++
++static void save_apple_pack_state(struct vrend_apple_pixel_store_state *ps)
++{
++    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &ps->pbo);
++    glGetIntegerv(GL_PACK_ROW_LENGTH, &ps->row_len);
++    glGetIntegerv(GL_PACK_ALIGNMENT, &ps->align);
++    glGetIntegerv(GL_PACK_SKIP_PIXELS, &ps->skip_pix);
++    glGetIntegerv(GL_PACK_SKIP_ROWS, &ps->skip_rows);
++    glGetIntegerv(GL_PACK_SWAP_BYTES, &ps->swap_bytes);
++
++    glBindBufferARB(GL_PIXEL_PACK_BUFFER, 0);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
++    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
++    glPixelStorei(GL_PACK_SWAP_BYTES, 0);
++}
++
++static void restore_apple_pack_state(const struct vrend_apple_pixel_store_state *ps)
++{
++    glPixelStorei(GL_PACK_SWAP_BYTES, ps->swap_bytes);
++    glPixelStorei(GL_PACK_ROW_LENGTH, ps->row_len);
++    glPixelStorei(GL_PACK_ALIGNMENT, ps->align);
++    glPixelStorei(GL_PACK_SKIP_PIXELS, ps->skip_pix);
++    glPixelStorei(GL_PACK_SKIP_ROWS, ps->skip_rows);
++    glBindBufferARB(GL_PIXEL_PACK_BUFFER, (GLuint)ps->pbo);
++}
 +
 +static void save_apple_gl_state(struct vrend_apple_gl_state *st)
 +{
@@ -3732,10 +3845,10 @@ index 57341d8..b58320e 100644
 +    struct vrend_resource *res_pair[2];
 +    size_t io_w = IOSurfaceGetWidthOfPlane(ios, 1);
 +    size_t io_h = IOSurfaceGetHeightOfPlane(ios, 1);
-+    GLint prev_pbo = 0, prev_row_len = 0, prev_align = 4;
-+    GLint prev_skip_pix = 0, prev_skip_rows = 0;
++    struct vrend_apple_pixel_store_state ps;
 +
-+    if (!io_w || !io_h || io_w > INT32_MAX || io_h > INT32_MAX)
++    if (!io_w || !io_h ||
++        io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
 +        return;
 +
 +    res_pair[0] = vrend_renderer_ctx_res_lookup(buf->ctx->ctx,
@@ -3743,17 +3856,7 @@ index 57341d8..b58320e 100644
 +    res_pair[1] = vrend_renderer_ctx_res_lookup(buf->ctx->ctx,
 +                                                buf->planes[v_plane_idx].res_handle);
 +
-+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
-+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
-+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
-+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prev_skip_pix);
-+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prev_skip_rows);
-+
-+    glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, 0);
-+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++    save_apple_unpack_state(&ps);
 +
 +    if (IOSurfaceLock(ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
 +        const uint8_t *src = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 1);
@@ -3762,21 +3865,20 @@ index 57341d8..b58320e 100644
 +        if (src) {
 +            for (unsigned ch = 0; ch < 2u; ch++) {
 +                struct vrend_resource *res = res_pair[ch];
-+                size_t copy_w, copy_h;
++                size_t copy_w, copy_h, alloc_bytes;
 +                uint8_t *tmp;
 +                GLint dst_y;
 +
-+                if (!res || !res->gl_id || res->target != GL_TEXTURE_2D ||
-+                    res->base.nr_samples > 1 ||
-+                    !res->base.width0 || !res->base.height0)
++                if (!apple_tex_dims_valid(res))
 +                    continue;
 +
 +                copy_w = MIN2(io_w, (size_t)res->base.width0);
 +                copy_h = MIN2(io_h, (size_t)res->base.height0);
-+                if (!copy_w || !copy_h || src_bpr < copy_w * 2u)
++                if (!copy_w || !copy_h || src_bpr < copy_w * 2u ||
++                    __builtin_mul_overflow(copy_w, copy_h, &alloc_bytes))
 +                    continue;
 +
-+                tmp = malloc(copy_w * copy_h);
++                tmp = malloc(alloc_bytes);
 +                if (!tmp)
 +                    continue;
 +
@@ -3800,11 +3902,7 @@ index 57341d8..b58320e 100644
 +        IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
 +    }
 +
-+    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
-+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
-+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, prev_skip_pix);
-+    glPixelStorei(GL_UNPACK_SKIP_ROWS, prev_skip_rows);
-+    glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, (GLuint)prev_pbo);
++    restore_apple_unpack_state(&ps);
 +}
 +
 +static void read_planar_uv_to_iosurface(struct vrend_video_buffer *buf,
@@ -3818,53 +3916,38 @@ index 57341d8..b58320e 100644
 +        vrend_renderer_ctx_res_lookup(buf->ctx->ctx, buf->planes[v_plane_idx].res_handle);
 +    size_t io_w = IOSurfaceGetWidthOfPlane(ios, 1);
 +    size_t io_h = IOSurfaceGetHeightOfPlane(ios, 1);
-+    size_t copy_w, copy_h;
++    size_t copy_w, copy_h, alloc_u, alloc_v;
 +    uint8_t *tmp_u, *tmp_v;
-+    GLint prev_pbo = 0, prev_row_len = 0, prev_align = 4;
-+    GLint prev_skip_pix = 0, prev_skip_rows = 0;
++    struct vrend_apple_pixel_store_state ps;
 +
-+    if (!io_w || !io_h || io_w > INT32_MAX || io_h > INT32_MAX ||
-+        !res_u || !res_u->gl_id || res_u->target != GL_TEXTURE_2D ||
-+        res_u->base.nr_samples > 1 || !res_u->base.width0 || !res_u->base.height0 ||
-+        !res_v || !res_v->gl_id || res_v->target != GL_TEXTURE_2D ||
-+        res_v->base.nr_samples > 1 || !res_v->base.width0 || !res_v->base.height0)
++    if (!io_w || !io_h ||
++        io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM ||
++        !apple_tex_dims_valid(res_u) || !apple_tex_dims_valid(res_v))
 +        return;
 +
 +    copy_w = MIN2(io_w, MIN2((size_t)res_u->base.width0, (size_t)res_v->base.width0));
 +    copy_h = MIN2(io_h, MIN2((size_t)res_u->base.height0, (size_t)res_v->base.height0));
-+    if (!copy_w || !copy_h)
++    if (!copy_w || !copy_h ||
++        __builtin_mul_overflow((size_t)res_u->base.width0, (size_t)res_u->base.height0, &alloc_u) ||
++        __builtin_mul_overflow((size_t)res_v->base.width0, (size_t)res_v->base.height0, &alloc_v))
 +        return;
 +
-+    tmp_u = malloc((size_t)res_u->base.width0 * (size_t)res_u->base.height0);
-+    tmp_v = malloc((size_t)res_v->base.width0 * (size_t)res_v->base.height0);
++    tmp_u = malloc(alloc_u);
++    tmp_v = malloc(alloc_v);
 +    if (!tmp_u || !tmp_v) {
 +        free(tmp_u);
 +        free(tmp_v);
 +        return;
 +    }
 +
-+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
-+    glGetIntegerv(GL_PACK_ROW_LENGTH, &prev_row_len);
-+    glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
-+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &prev_skip_pix);
-+    glGetIntegerv(GL_PACK_SKIP_ROWS, &prev_skip_rows);
-+
-+    glBindBufferARB(GL_PIXEL_PACK_BUFFER, 0);
-+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
++    save_apple_pack_state(&ps);
 +
 +    glBindTexture(GL_TEXTURE_2D, res_u->gl_id);
 +    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, tmp_u);
 +    glBindTexture(GL_TEXTURE_2D, res_v->gl_id);
 +    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, tmp_v);
 +
-+    glPixelStorei(GL_PACK_ROW_LENGTH, prev_row_len);
-+    glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
-+    glPixelStorei(GL_PACK_SKIP_PIXELS, prev_skip_pix);
-+    glPixelStorei(GL_PACK_SKIP_ROWS, prev_skip_rows);
-+    glBindBufferARB(GL_PIXEL_PACK_BUFFER, (GLuint)prev_pbo);
++    restore_apple_pack_state(&ps);
 +
 +    if (IOSurfaceLock(ios, 0, NULL) == kIOReturnSuccess) {
 +        uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 1);
@@ -3893,6 +3976,61 @@ index 57341d8..b58320e 100644
 +
 +    free(tmp_u);
 +    free(tmp_v);
++}
++
++static void fallback_upload_iosurface_to_tex(struct vrend_resource *res,
++                                             IOSurfaceRef ios,
++                                             unsigned plane_idx,
++                                             GLint copy_w,
++                                             GLint copy_h,
++                                             GLenum gl_fmt,
++                                             GLenum gl_type,
++                                             size_t bytes_per_texel)
++{
++    struct vrend_apple_pixel_store_state ps;
++    size_t row_bytes, alloc_bytes;
++
++    if (!apple_tex_dims_valid(res) || copy_w <= 0 || copy_h <= 0 ||
++        (size_t)copy_w > (size_t)res->base.width0 ||
++        (size_t)copy_h > (size_t)res->base.height0 ||
++        __builtin_mul_overflow((size_t)copy_w, bytes_per_texel, &row_bytes) ||
++        __builtin_mul_overflow(row_bytes, (size_t)copy_h, &alloc_bytes))
++        return;
++
++    save_apple_unpack_state(&ps);
++
++    if (IOSurfaceLock(ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
++        const uint8_t *src =
++            (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, plane_idx);
++        size_t src_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, plane_idx);
++
++        if (src && src_bpr >= row_bytes) {
++            uint8_t *tmp = malloc(alloc_bytes);
++            if (tmp) {
++                GLint dst_y = res->y_0_top
++                    ? (GLint)((size_t)res->base.height0 - (size_t)copy_h)
++                    : 0;
++
++                for (GLint row = 0; row < copy_h; row++) {
++                    size_t dst_row = res->y_0_top
++                        ? ((size_t)copy_h - 1u - (size_t)row)
++                        : (size_t)row;
++                    memcpy(tmp + dst_row * row_bytes,
++                           src + (size_t)row * src_bpr,
++                           row_bytes);
++                }
++
++                glBindTexture(GL_TEXTURE_2D, res->gl_id);
++                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, dst_y,
++                                (GLsizei)copy_w, (GLsizei)copy_h,
++                                gl_fmt, gl_type, tmp);
++                free(tmp);
++            }
++        }
++        IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
++    }
++
++    restore_apple_unpack_state(&ps);
 +}
 +
 +static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
@@ -3930,52 +4068,68 @@ index 57341d8..b58320e 100644
 +            vrend_renderer_ctx_res_lookup(buf->ctx->ctx, plane->res_handle);
 +        GLenum internal_fmt, gl_fmt, gl_type;
 +        size_t bytes_per_texel, io_w, io_h;
++        GLint copy_w, copy_h;
++        bool blitted = false;
 +
-+        if (!res || !res->gl_id || res->target != GL_TEXTURE_2D ||
-+            res->base.nr_samples > 1 ||
-+            !res->base.width0 || !res->base.height0)
++        if (!apple_tex_dims_valid(res))
 +            continue;
 +
 +        io_w = IOSurfaceGetWidthOfPlane(ios, i);
 +        io_h = IOSurfaceGetHeightOfPlane(ios, i);
-+        if (!io_w || !io_h || io_w > INT32_MAX || io_h > INT32_MAX)
++        if (!io_w || !io_h ||
++            io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
 +            continue;
 +
++        copy_w = (GLint)MIN2(io_w, (size_t)res->base.width0);
++        copy_h = (GLint)MIN2(io_h, (size_t)res->base.height0);
 +        apple_plane_gl_format(i, dmabuf->is_16bit,
 +                              &internal_fmt, &gl_fmt, &gl_type, &bytes_per_texel);
 +
++        if (!plane->texture)
++            glGenTextures(1, &plane->texture);
 +        glBindTexture(GL_TEXTURE_RECTANGLE, plane->texture);
 +        if (CGLTexImageIOSurface2D(cgl_ctx, GL_TEXTURE_RECTANGLE, internal_fmt,
 +                                   (GLsizei)io_w, (GLsizei)io_h,
-+                                   gl_fmt, gl_type, ios, i) != kCGLNoError)
-+            continue;
++                                   gl_fmt, gl_type, ios, i) == kCGLNoError) {
++            glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 +
-+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, plane->framebuffer);
++            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_RECTANGLE, plane->texture, 0);
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, buf->res_framebuffer);
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_2D, res->gl_id, 0);
 +
-+        glBindFramebuffer(GL_READ_FRAMEBUFFER, plane->framebuffer);
-+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-+                               GL_TEXTURE_RECTANGLE, plane->texture, 0);
-+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, buf->res_framebuffer);
-+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-+                               GL_TEXTURE_2D, res->gl_id, 0);
++            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
++                glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
++                GLint dy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
++                GLint dy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
 +
-+        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
-+            glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-+            GLint copy_w = (GLint)MIN2(io_w, (size_t)res->base.width0);
-+            GLint copy_h = (GLint)MIN2(io_h, (size_t)res->base.height0);
-+            GLint dy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
-+            GLint dy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
++                glBlitFramebuffer(0, 0, copy_w, copy_h,
++                                  0, dy0, copy_w, dy1,
++                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                blitted = true;
++            }
 +
-+            glBlitFramebuffer(0, 0, copy_w, copy_h,
-+                              0, dy0, copy_w, dy1,
-+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_2D, 0, 0);
++            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                   GL_TEXTURE_RECTANGLE, 0, 0);
 +        }
 +
-+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-+                               GL_TEXTURE_2D, 0, 0);
-+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-+                               GL_TEXTURE_RECTANGLE, 0, 0);
++        glBindTexture(GL_TEXTURE_RECTANGLE, 0);
++        if (plane->texture) {
++            glDeleteTextures(1, &plane->texture);
++            plane->texture = 0;
++        }
++
++        if (!blitted) {
++            virgl_warn("sync_dmabuf_to_video_buffer: IOSurface blit failed for plane %u (%ux%u), falling back to CPU upload\n",
++                       i, (unsigned)copy_w, (unsigned)copy_h);
++            fallback_upload_iosurface_to_tex(res, ios, i, copy_w, copy_h,
++                                             gl_fmt, gl_type, bytes_per_texel);
++        }
 +    }
 +
 +    if (is_3plane_420) {
@@ -4000,19 +4154,17 @@ index 57341d8..b58320e 100644
 +                                           GLenum gl_type,
 +                                           size_t bytes_per_texel)
 +{
-+    GLint prev_pbo = 0, prev_row_len = 0, prev_align = 4;
-+    GLint prev_skip_pix = 0, prev_skip_rows = 0;
++    struct vrend_apple_pixel_store_state ps;
++    size_t src_bpr, alloc_bytes;
 +
-+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
-+    glGetIntegerv(GL_PACK_ROW_LENGTH, &prev_row_len);
-+    glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
-+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &prev_skip_pix);
-+    glGetIntegerv(GL_PACK_SKIP_ROWS, &prev_skip_rows);
++    if (!apple_tex_dims_valid(res) || copy_w <= 0 || copy_h <= 0 ||
++        (size_t)copy_w > (size_t)res->base.width0 ||
++        (size_t)copy_h > (size_t)res->base.height0 ||
++        __builtin_mul_overflow((size_t)res->base.width0, bytes_per_texel, &src_bpr) ||
++        __builtin_mul_overflow(src_bpr, (size_t)res->base.height0, &alloc_bytes))
++        return;
 +
-+    glBindBufferARB(GL_PIXEL_PACK_BUFFER, 0);
-+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
++    save_apple_pack_state(&ps);
 +
 +    if (IOSurfaceLock(ios, 0, NULL) == kIOReturnSuccess) {
 +        uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, plane_idx);
@@ -4020,15 +4172,14 @@ index 57341d8..b58320e 100644
 +
 +        if (dst && dst_bpr >= (size_t)copy_w * bytes_per_texel) {
 +            if (!res->y_0_top &&
-+                (size_t)res->base.width0 * bytes_per_texel <= dst_bpr &&
++                src_bpr <= dst_bpr &&
 +                (size_t)res->base.height0 <= io_h &&
 +                (dst_bpr % bytes_per_texel) == 0) {
 +                glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(dst_bpr / bytes_per_texel));
 +                glBindTexture(GL_TEXTURE_2D, res->gl_id);
 +                glGetTexImage(GL_TEXTURE_2D, 0, gl_fmt, gl_type, dst);
 +            } else {
-+                size_t src_bpr = (size_t)res->base.width0 * bytes_per_texel;
-+                uint8_t *tmp = malloc(src_bpr * (size_t)res->base.height0);
++                uint8_t *tmp = malloc(alloc_bytes);
 +
 +                if (tmp) {
 +                    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
@@ -4049,11 +4200,7 @@ index 57341d8..b58320e 100644
 +        IOSurfaceUnlock(ios, 0, NULL);
 +    }
 +
-+    glPixelStorei(GL_PACK_ROW_LENGTH, prev_row_len);
-+    glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
-+    glPixelStorei(GL_PACK_SKIP_PIXELS, prev_skip_pix);
-+    glPixelStorei(GL_PACK_SKIP_ROWS, prev_skip_rows);
-+    glBindBufferARB(GL_PIXEL_PACK_BUFFER, (GLuint)prev_pbo);
++    restore_apple_pack_state(&ps);
 +}
 +
 +static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
@@ -4094,14 +4241,13 @@ index 57341d8..b58320e 100644
 +        GLint copy_w, copy_h;
 +        bool blitted = false;
 +
-+        if (!res || !res->gl_id || res->target != GL_TEXTURE_2D ||
-+            res->base.nr_samples > 1 ||
-+            !res->base.width0 || !res->base.height0)
++        if (!apple_tex_dims_valid(res))
 +            continue;
 +
 +        io_w = IOSurfaceGetWidthOfPlane(ios, i);
 +        io_h = IOSurfaceGetHeightOfPlane(ios, i);
-+        if (!io_w || !io_h || io_w > INT32_MAX || io_h > INT32_MAX)
++        if (!io_w || !io_h ||
++            io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
 +            continue;
 +
 +        copy_w = (GLint)MIN2(io_w, (size_t)res->base.width0);
@@ -4109,6 +4255,8 @@ index 57341d8..b58320e 100644
 +        apple_plane_gl_format(i, dmabuf->is_16bit,
 +                              &internal_fmt, &gl_fmt, &gl_type, &bytes_per_texel);
 +
++        if (!plane->texture)
++            glGenTextures(1, &plane->texture);
 +        glBindTexture(GL_TEXTURE_RECTANGLE, plane->texture);
 +        if (CGLTexImageIOSurface2D(cgl_ctx, GL_TEXTURE_RECTANGLE, internal_fmt,
 +                                   (GLsizei)io_w, (GLsizei)io_h,
@@ -4137,6 +4285,12 @@ index 57341d8..b58320e 100644
 +                                   GL_TEXTURE_2D, 0, 0);
 +        }
 +
++        glBindTexture(GL_TEXTURE_RECTANGLE, 0);
++        if (plane->texture) {
++            glDeleteTextures(1, &plane->texture);
++            plane->texture = 0;
++        }
++
 +        if (!blitted) {
 +            fallback_read_tex_to_iosurface(res, ios, i, copy_w, copy_h, io_h,
 +                                           gl_fmt, gl_type, bytes_per_texel);
@@ -4158,7 +4312,7 @@ index 57341d8..b58320e 100644
  static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
                                         const struct virgl_video_dma_buf *dmabuf)
  {
-@@ -268,6 +776,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
+@@ -268,6 +891,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
  
      return 0;
  }
@@ -4166,7 +4320,7 @@ index 57341d8..b58320e 100644
  
  
  static void vrend_video_decode_completed(
-@@ -293,6 +802,99 @@ static void vrend_video_enocde_upload_picture(
+@@ -293,6 +917,107 @@ static void vrend_video_enocde_upload_picture(
      sync_video_buffer_to_dmabuf(buf, dmabuf);
  }
  
@@ -4204,6 +4358,14 @@ index 57341d8..b58320e 100644
 +#ifdef GL_QUERY_BUFFER
 +    case GL_QUERY_BUFFER:
 +        return GL_QUERY_BUFFER_BINDING;
++#endif
++#ifdef GL_COPY_READ_BUFFER
++    case GL_COPY_READ_BUFFER:
++        return GL_COPY_READ_BUFFER_BINDING;
++#endif
++#ifdef GL_COPY_WRITE_BUFFER
++    case GL_COPY_WRITE_BUFFER:
++        return GL_COPY_WRITE_BUFFER_BINDING;
 +#endif
 +    default:
 +        return 0;
@@ -4266,7 +4428,7 @@ index 57341d8..b58320e 100644
  static void vrend_video_encode_completed(
                                  struct virgl_video_codec *codec,
                                  const struct virgl_video_dma_buf *src_buf,
-@@ -301,8 +903,10 @@ static void vrend_video_encode_completed(
+@@ -301,8 +1026,10 @@ static void vrend_video_encode_completed(
                                  const void * const *coded_bufs,
                                  const unsigned *coded_sizes)
  {
@@ -4279,7 +4441,7 @@ index 57341d8..b58320e 100644
      struct virgl_video_encode_feedback feedback;
      struct vrend_video_codec *cdc = vrend_video_codec(codec);
  
-@@ -314,33 +918,89 @@ static void vrend_video_encode_completed(
+@@ -314,33 +1041,89 @@ static void vrend_video_encode_completed(
  
      memset(&feedback, 0, sizeof(feedback));
  
@@ -4323,11 +4485,12 @@ index 57341d8..b58320e 100644
 -    vrend_write_to_iovec(cdc->feed_res->iov, cdc->feed_res->num_iovs,
 -                         0, (char *)(&feedback),
 -                         MIN2(cdc->feed_res->base.width0, sizeof(feedback)));
++    bool has_iov = (cdc->dest_res->iov != NULL && cdc->dest_res->num_iovs > 0);
 +    dest_cap = cdc->dest_res->base.width0;
-+    iov_cap = (cdc->dest_res->iov && cdc->dest_res->num_iovs > 0)
++    iov_cap = has_iov
 +        ? vrend_get_iovec_size(cdc->dest_res->iov, cdc->dest_res->num_iovs)
 +        : 0;
-+    if (iov_cap > 0 && iov_cap < dest_cap)
++    if (has_iov && iov_cap < dest_cap)
 +        dest_cap = iov_cap;
 +
 +    if (!valid || total_coded_size == 0 || total_coded_size > dest_cap ||
@@ -4338,7 +4501,6 @@ index 57341d8..b58320e 100644
 +        feedback.coded_size = 0;
 +    } else {
 +        bool wrote_any = false;
-+        bool has_iov = (cdc->dest_res->iov != NULL && cdc->dest_res->num_iovs > 0);
 +
 +        if (has_iov || cdc->dest_res->ptr) {
 +            size_t offset = 0;
@@ -4393,7 +4555,7 @@ index 57341d8..b58320e 100644
  
      cdc->dest_res = NULL;
      cdc->feed_res = NULL;
-@@ -354,8 +1014,10 @@ static struct virgl_video_callbacks video_callbacks = {
+@@ -354,8 +1137,10 @@ static struct virgl_video_callbacks video_callbacks = {
  
  int vrend_video_init(int drm_fd)
  {
@@ -4404,7 +4566,7 @@ index 57341d8..b58320e 100644
  
      return virgl_video_init(drm_fd, &video_callbacks, 0);
  }
-@@ -367,6 +1029,10 @@ void vrend_video_fini(void)
+@@ -367,6 +1152,10 @@ void vrend_video_fini(void)
  
  int vrend_video_fill_caps(union virgl_caps *caps)
  {
@@ -4415,7 +4577,7 @@ index 57341d8..b58320e 100644
      return virgl_video_fill_caps(caps);
  }
  
-@@ -395,7 +1061,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
+@@ -395,7 +1184,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
          entrypoint > PIPE_VIDEO_ENTRYPOINT_ENCODE)
          return -1;
  
@@ -4424,7 +4586,7 @@ index 57341d8..b58320e 100644
          return -1;
  
      if (!width || !height)
-@@ -483,8 +1149,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -483,8 +1272,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          return -1;
      }
  
@@ -4437,7 +4599,7 @@ index 57341d8..b58320e 100644
  
      for (i = 0, buf->num_planes = 0;
           i < num_res && buf->num_planes < ARRAY_SIZE(buf->planes); i++) {
-@@ -496,12 +1166,16 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -496,12 +1289,16 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          plane->res_handle = res_handles[i];
          glGenFramebuffers(1, &plane->framebuffer);
          glGenTextures(1, &plane->texture);
@@ -4454,9 +4616,13 @@ index 57341d8..b58320e 100644
      }
  
      buf->handle = handle;
-@@ -526,9 +1200,15 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
+@@ -524,11 +1321,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
+     for (i = 0; i < buf->num_planes; i++) {
+         plane = &buf->planes[i];
  
-         glDeleteTextures(1, &plane->texture);
+-        glDeleteTextures(1, &plane->texture);
++        if (plane->texture)
++            glDeleteTextures(1, &plane->texture);
          glDeleteFramebuffers(1, &plane->framebuffer);
 -        if (plane->egl_image == EGL_NO_IMAGE_KHR)
 +#ifndef __APPLE__
@@ -4471,7 +4637,7 @@ index 57341d8..b58320e 100644
  
      virgl_video_destroy_buffer(buf->buffer);
  
-@@ -703,6 +1383,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -703,6 +1507,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
@@ -4481,7 +4647,7 @@ index 57341d8..b58320e 100644
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
          modify_h265_picture_desc(cdc, tgt, &desc->h265);
          break;
-@@ -723,6 +1406,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -723,6 +1530,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
          modify_vp9_picture_desc(cdc, tgt, &desc->vp9);
          break;
      case PIPE_VIDEO_PROFILE_AV1_MAIN:
@@ -4489,7 +4655,7 @@ index 57341d8..b58320e 100644
          modify_av1_picture_desc(cdc, tgt, &desc->av1);
          break;
      default:
-@@ -730,6 +1414,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -730,6 +1538,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      }
  }
  
@@ -4498,7 +4664,7 @@ index 57341d8..b58320e 100644
  int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   uint32_t cdc_handle,
                                   uint32_t tgt_handle,
-@@ -739,42 +1425,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -739,42 +1549,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   const uint32_t *buffer_sizes)
  {
      int err = -1;
@@ -4579,7 +4745,7 @@ index 57341d8..b58320e 100644
          num_bs++;
      }
  
-@@ -792,7 +1501,12 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -792,5 +1625,10 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                             num_bs, (const void * const *)bs_buffers, bs_sizes);
  
  err:
@@ -4590,5 +4756,3 @@ index 57341d8..b58320e 100644
 +    }
      free(bs_buffers);
      free(bs_sizes);
- 
-     return err;

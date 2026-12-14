@@ -545,12 +545,14 @@ fi
 
 case ${OMARCHY_QEMU_GPU_VIDEO:-0} in
   0) gpu_video="" ;;
-  1) gpu_video=",video=on" ;;
+  1) gpu_video="video=on," ;;
   *) fail "OMARCHY_QEMU_GPU_VIDEO must be 0 or 1" ;;
 esac
 if [[ -n $gpu_video ]]; then
-  LC_ALL=C grep -aFq 'virgl video acceleration' "$qemu_bin" ||
+  if ! LC_ALL=C grep -aFq 'virgl video acceleration' "$qemu_bin" ||
+     LC_ALL=C grep -aFq 'virgl video acceleration requires virglrenderer video support' "$qemu_bin"; then
     fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
+  fi
 fi
 
 open_storage
@@ -847,7 +849,7 @@ qemu_args=(
   -qmp "unix:$qmp_socket,server=on,wait=off"
   -drive "if=none,id=omarchy-root,file=${working_disk//,/,,},format=raw,media=disk,cache=writeback"
   -device 'virtio-blk-pci,drive=omarchy-root,serial=omarchy-root,bootindex=0'
-  -device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,romfile=$gpu_video"
+  -device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,${gpu_video}romfile="
   -display "cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$full_screen,full-grab=on,immersive=$immersive,swap-opt-cmd=off$cocoa_host_keys$cocoa_media_keys$cocoa_release_key"
   -device 'virtio-keyboard-pci,romfile='
   -device 'virtio-tablet-pci,romfile='
