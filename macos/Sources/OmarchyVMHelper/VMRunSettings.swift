@@ -34,6 +34,7 @@ struct VMRunLaunchSettings {
         settings: (URL) -> any LauncherSettingsStorage,
         bridgedNetwork: () -> BridgedNetworkAvailability,
         bridgeInterfaces: () -> [VMBridgeInterface] = { VMBridgeInterfaces.available() },
+        hostBridges: () -> [VMHostBridge] = { VMHostBridges.available() },
         limits: VMResourceLimits = .current,
         connectedUSBDevices: () -> [USBDeviceIdentity] = { HostUSBDevices.connected() },
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
@@ -67,6 +68,7 @@ struct VMRunLaunchSettings {
         var notice: VMRunNotice?
         if stored.settingData(forKey: VMNetworkPreferenceStore.key) != nil {
             network = VMNetworkPreferenceStore(storage: stored).load()
+            // Join is not rewritten to NAT: a missing helper has to fail the launch.
             if network.mode == .bridged {
                 availability = bridgedNetwork()
                 if case .unavailable(let reason) = availability {
@@ -95,6 +97,18 @@ struct VMRunLaunchSettings {
            let selected = interfaces.first(where: { $0.name == network.interface }) {
             network.wifiCompatibility = VMNetworkPolicy.requiresWiFiCompatibility(
                 isWiFi: selected.isWiFi, supported: VMNetworkPolicy.supportsWiFiCompatibility)
+        } else if network.mode == .join {
+            network.wifiCompatibility = false
+            let selected = hostBridges().first { $0.name == network.interface }
+            if let error = VMNetworkPolicy.joinConfigurationError(network, bridgeAddress: selected?.address) {
+                return .failure(VMRunError(code: .invalidConfiguration, message: error))
+            }
+            if selected?.isActive == true, selected?.address != nil {
+                availability = bridgedNetwork()
+                if case .unavailable(let reason) = availability {
+                    return .failure(VMRunError(code: .bridgedNetworkUnavailable, message: reason))
+                }
+            }
         }
 
         let sharing = SharedFolderLaunchConfiguration.make(

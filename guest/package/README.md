@@ -9,7 +9,7 @@ install running in the Mac app (see [the architecture](../../docs/architecture.m
 - the Mac shared folder mount and the home-folder link;
 - the launcher's per-boot settings;
 - first-boot language seeding and the Mac JIS 英数/かな keys;
-- SSH on demand;
+- SSH on demand and per-boot manual IPv4 configuration for joined networks;
 - `try-omarchy-import-previous`, which copies files and packages from a VM of
   an earlier direct-boot app version that the app attaches read-only;
 - root filesystem growth;
@@ -81,7 +81,7 @@ not ignore, so caches and other local files never reach the package.
 
 | Port or share | Direction | Use |
 | --- | --- | --- |
-| credential `tryomarchy.host` | host → guest | Keyboard geometry, locale, time zone, shared folder name, SSH, VirGL flags, the camera housing, the [display layout](../../docs/multi-display.md) and the panel's output |
+| credential `tryomarchy.host` | host → guest | Keyboard geometry, locale, time zone, shared folder name, SSH, join IPv4 addressing, VirGL flags, the camera housing, the [display layout](../../docs/multi-display.md) and the panel's output |
 | credential `tryomarchy.package` + 9p `tryomarchy-packages` | host → guest | The app's bundled package, installed before login when newer |
 | `dev.tryomarchy.guest` | guest → host | Status reports (protocol 1, JSON lines every 10 s) |
 | `dev.tryomarchy.awake` | guest → host | Omarchy's Stay Awake state, `on` or `off`, on each change and every 10 s; the Mac drops an `on` after 30 s of silence |
@@ -107,11 +107,8 @@ know about. Either side can therefore be updated first.
   `graphical-session.target`, so provisioning and SSH user managers do not
   compete with the desktop for the host ports. Package upgrades move enabled
   global audio and camera units to that target, preserving disabled units.
-- With SSH forwarded, `try-omarchy-ssh-access` starts sshd for that boot. It
-  also allows port 22 through Omarchy's ufw firewall: from the NAT gateway
-  `10.0.2.2`, or from anywhere when the VM is bridged
-  (`tryomarchy.ssh_from=any`). It removes the rule again on boots without
-  SSH.
+- With SSH forwarded, `try-omarchy-ssh-access` starts sshd for that boot. It also allows port 22 through Omarchy's ufw firewall: from the NAT gateway `10.0.2.2`, or from anywhere when the VM is bridged or joined (`tryomarchy.ssh_from=any`). It removes the rule again on boots without SSH.
+- `try-omarchy-net.service` applies a manual `tryomarchy.net` IPv4 profile to the virtio NIC before NetworkManager starts, and removes its profile on DHCP, NAT, bridged, or offline boots.
 - `try-omarchy-locale` sets `LANG` from the Mac's language while Omarchy's
   owner provisioning is pending, on first boot or after Omarchy's factory
   reset. It generates the locale first.

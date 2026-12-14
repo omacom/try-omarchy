@@ -520,6 +520,19 @@ struct StartMenuLauncherTests {
         ready = true
         menu.networkServiceChanged()
         #expect(menu.state.networkWarning != "Networking helper setup required")
+        #expect(menu.state.portForwardingInactiveDetail == "Inactive in bridged mode. Your saved rules are kept.")
+    }
+
+    @Test("join networking keeps port forwarding inactive and warns when the bridge is gone")
+    func joinPortForwardingStaysInactive() {
+        _ = NSApplication.shared
+        let join = VMNetworkPreferences(mode: .join, interface: "missing0", addressing: .dhcp)
+        let menu = makeMenu(networkPreferences: { join })
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.networkDetail == "On missing0 · DHCP")
+        #expect(menu.state.networkWarning == "That network is not on this Mac — Omarchy will start offline")
+        #expect(menu.state.portForwardingInactiveDetail == "Inactive on this network. Your saved rules are kept.")
     }
 
     @Test("reset settings asks once and keeps settings when cancelled", arguments: [false, true])

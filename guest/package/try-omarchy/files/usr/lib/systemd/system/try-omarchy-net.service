@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply the network address from the Try Omarchy launcher
+After=try-omarchy-host-config.service
+Before=NetworkManager.service
+ConditionPathExists=/run/try-omarchy/cmdline
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/try-omarchy/net-config
+
+[Install]
+WantedBy=multi-user.target

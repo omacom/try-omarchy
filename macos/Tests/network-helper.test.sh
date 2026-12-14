@@ -52,4 +52,20 @@ if "$output/omarchy-network-supervisor" run; then
   echo 'network-helper.test: invalid invocation accepted' >&2
   exit 1
 fi
+if "$output/omarchy-network-supervisor" run /private/tmp/omarchy-network.123456 bridge0 1 1 /private/tmp/omarchy-qemu-gpu.123456/network.stop 0 bogus; then
+  echo 'network-helper.test: invalid supervisor attach mode accepted' >&2
+  exit 1
+fi
+if "$output/omarchy-network-supervisor" run /private/tmp/omarchy-network.123456 bridge0 1 1 /private/tmp/omarchy-qemu-gpu.123456/network.stop 1 join; then
+  echo 'network-helper.test: join with Wi-Fi compatibility accepted by supervisor' >&2
+  exit 1
+fi
+if "$output/omarchy-network-client" start bridge0 1 /private/tmp/omarchy-qemu-gpu.123456/network.stop 0 1 bogus; then
+  echo 'network-helper.test: invalid client attach mode accepted' >&2
+  exit 1
+fi
+if "$output/omarchy-network-client" start bridge0 1 /private/tmp/omarchy-qemu-gpu.123456/network.stop 1 1 join; then
+  echo 'network-helper.test: join with Wi-Fi compatibility accepted by client' >&2
+  exit 1
+fi
 echo 'network-helper.test: PASS'

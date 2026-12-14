@@ -539,9 +539,14 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             network,
             bridgeAvailable: network.mode != .bridged
                 || VMBridgeInterfaces.available().contains { $0.name == network.interface },
-            serviceEnabled: network.mode != .bridged || networkService.isReady()
+            serviceEnabled: (network.mode != .bridged && network.mode != .join) || networkService.isReady(),
+            hostBridges: VMHostBridges.available()
         )
-        state.networkIsBridged = network.mode == .bridged
+        state.portForwardingInactiveDetail = switch network.mode {
+        case .bridged: "Inactive in bridged mode. Your saved rules are kept."
+        case .join: "Inactive on this network. Your saved rules are kept."
+        case .nat: nil
+        }
         state.networkDetail = networkSummary.detail
         state.networkWarning = networkSummary.warning
     }
@@ -786,6 +791,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private func beginNetworkConfiguration() {
         guard !controlsBusy, networkEditor == nil else { return }
         let editor = NetworkEditor(preferences: networkPreferences(), interfaces: VMBridgeInterfaces.available(),
+            hostBridges: VMHostBridges.available(),
             identity: networkIdentity, service: networkService, save: saveNetworkPreferences, didClose: { [weak self] in
                 self?.networkEditor = nil
                 self?.refresh()

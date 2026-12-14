@@ -226,7 +226,7 @@ class FIDOSetup(unittest.TestCase):
             marker = runtime / "fido-unit-present"
             (root / "systemctl").write_text(
                 "#!/bin/bash\nprintf \"%s\\n\" \"$*\" >>\"$FIDO_TEST_CALLS\"\n"
-                "if [[ $1 == preset ]]; then\n"
+                "if [[ $1 == preset && $2 == omarchy-native-fido-bridge.service ]]; then\n"
                 "  [[ $(cat \"$FIDO_TEST_STATE_FILE\") == masked ]] || echo enabled >\"$FIDO_TEST_STATE_FILE\"\n"
                 "elif [[ $1 == restart ]]; then cp \"$FIDO_TEST_INSTALLED_HELPER\" \"$FIDO_TEST_RUNNING_HELPER\";\n"
                 "elif [[ $1 == stop ]]; then : >\"$FIDO_TEST_RUNNING_HELPER\";\n"
@@ -290,6 +290,8 @@ class FIDOSetup(unittest.TestCase):
                             if old_release < 51:
                                 self.assertLess(operations.index("daemon-reload"),
                                                 operations.index(fido_calls[0]))
+                            elif old_release < 53:
+                                self.assertIn("daemon-reload", operations)
                             else:
                                 self.assertNotIn("daemon-reload", operations)
                             self.assertFalse(marker.exists())

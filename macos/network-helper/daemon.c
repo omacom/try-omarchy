@@ -71,12 +71,14 @@ static const char *start(xpc_connection_t peer, xpc_object_t request, char stage
     const char *app = xpc_dictionary_get_string(request, "app");
     const char *stop = xpc_dictionary_get_string(request, "stop");
     const char *compat = xpc_dictionary_get_string(request, "compatibility");
+    const char *attach = xpc_dictionary_get_string(request, "attach");
     const char *version = xpc_dictionary_get_string(request, "version");
     int64_t owner = xpc_dictionary_get_int64(request, "owner");
     struct proc_bsdinfo client_info, owner_info;
     if (!version || strcmp(version, "1") || !interface || !app || !stop || !compat ||
         strlen(interface)>32 || !*interface || strspn(interface,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=strlen(interface) ||
-        (strcmp(compat,"0") && strcmp(compat,"1")) || owner<=1 || owner>INT_MAX) return "Invalid networking request.";
+        (strcmp(compat,"0") && strcmp(compat,"1")) || (attach && (strcmp(attach,"join") || strcmp(compat,"0"))) ||
+        owner<=1 || owner>INT_MAX) return "Invalid networking request.";
     char *end; long app_pid=strtol(app,&end,10);
     if (!*app || *end || app_pid<=1 || app_pid>INT_MAX || !valid_app((pid_t)app_pid,uid)) return "The requesting application is not authorized.";
     if (proc_pidinfo(xpc_connection_get_pid(peer), PROC_PIDTBSDINFO, 0, &client_info, sizeof(client_info)) != sizeof(client_info) ||
@@ -102,7 +104,8 @@ static const char *start(xpc_connection_t peer, xpc_object_t request, char stage
     char executable[PATH_MAX], owner_text[32];
     snprintf(executable,sizeof(executable),"%s/supervisor",stage);
     snprintf(owner_text,sizeof(owner_text),"%lld",owner);
-    char *args[]={executable,"run",stage,(char *)interface,owner_text,(char *)app,(char *)stop,(char *)compat,NULL};
+    char *args[10]={executable,"run",stage,(char *)interface,owner_text,(char *)app,(char *)stop,(char *)compat,NULL,NULL};
+    if(attach) args[8]=(char *)attach;
     char *environment[]={"PATH=/usr/bin:/bin",NULL};
     int log=prepared?openat(directory,"log",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0644):-1;
     posix_spawn_file_actions_t actions;

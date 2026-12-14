@@ -489,7 +489,8 @@ struct VMRunLaunchSettingsTests {
         environment: [String: String] = [:],
         bridgedNetwork: BridgedNetworkAvailability = .unavailable("Bridged networking is not available in Omarchy Installer."),
         bridgeInterfaces: [VMBridgeInterface] = [VMBridgeInterface(name: "en7", title: "USB LAN (en7)", isWiFi: false),
-                                                 VMBridgeInterface(name: "en0", title: "Wi-Fi (en0)", isWiFi: true)]
+                                                 VMBridgeInterface(name: "en0", title: "Wi-Fi (en0)", isWiFi: true)],
+        hostBridges: [VMHostBridge] = []
     ) -> Result<VMRunLaunchSettings, VMRunError> {
         VMRunLaunchSettings.make(
             baseEnvironment: environment,
@@ -498,6 +499,7 @@ struct VMRunLaunchSettingsTests {
             settings: { root in LauncherSettingsFile.vmSettings(legacy: nil) { root } },
             bridgedNetwork: { bridgedNetwork },
             bridgeInterfaces: { bridgeInterfaces },
+            hostBridges: { hostBridges },
             limits: limits,
             connectedUSBDevices: { [] },
             homeDirectory: "/Users/nobody",
@@ -607,6 +609,35 @@ struct VMRunLaunchSettingsTests {
         let bridged = try resolve(shared, bridgedNetwork: .available).get()
         #expect(bridged.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue)
         #expect(bridged.notice == nil)
+    }
+
+    @Test func aStoredJoinChoiceDoesNotStartSharedWhenBridgedNetworkingIsUnavailable() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let settings = fixture.vmSettings(legacy: false)
+        try VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences(
+            mode: .join, interface: "bridge0", wifiCompatibility: true, bridgedSSH: true, addressing: .dhcp))
+        try PortForwardingPreferenceStore(storage: settings).save([PortForwardPreset.ssh])
+        let shared = VMRunConfiguration(productName: "Omarchy Installer", storageRoot: fixture.root.path)
+        let unavailable = BridgedNetworkAvailability.unavailable("Omarchy Installer has not set up its networking helper.")
+        let resolved = try resolve(shared, bridgedNetwork: unavailable, hostBridges: []).get()
+        #expect(resolved.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.join.rawValue)
+        #expect(resolved.environment[VMNetworkPolicy.interfaceKey] == "bridge0")
+        #expect(resolved.environment[VMNetworkPolicy.addressingKey] == "dhcp")
+        #expect(resolved.environment[VMNetworkPolicy.compatibilityKey] == "0")
+        #expect(resolved.environment[VMNetworkPolicy.sshKey] == "1")
+        #expect(resolved.environment[PortForwardPolicy.environmentKey] == nil)
+        #expect(resolved.portForwardMappings.isEmpty)
+        #expect(resolved.notice == nil)
+
+        let liveBridge = VMHostBridge(name: "bridge0", title: "192.0.2.0/24 · bridge0", localizedName: nil,
+                                      cidr: "192.0.2.0/24", address: "192.0.2.1", prefix: 24, isActive: true)
+        guard case .failure(let error) = resolve(shared, bridgedNetwork: unavailable, hostBridges: [liveBridge]) else {
+            Issue.record("join with an active host bridge proceeded without a networking helper"); return
+        }
+        #expect(error.code == .bridgedNetworkUnavailable)
+        let online = try resolve(shared, bridgedNetwork: .available, hostBridges: [liveBridge]).get()
+        #expect(online.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.join.rawValue)
     }
 
     @Test func sharedNetworkingNeverAsksTheDaemon() throws {

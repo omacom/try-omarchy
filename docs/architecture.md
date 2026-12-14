@@ -97,14 +97,7 @@ Precise two-finger scrolling drives the same touchpad, so the guest sees finger 
 
 ## Host settings and the guest package
 
-The launcher never writes the guest's kernel command line. It passes its
-per-boot settings as the systemd credential `tryomarchy.host` over SMBIOS
-type 11: one line of tokens such as `tryomarchy.keyboard=jis`,
-`tryomarchy.locale=ja_JP.UTF-8`, `tryomarchy.timezone=Asia/Tokyo`,
-`tryomarchy.ssh_access=1`, `omarchy.shared_folder_name=<base64url>` and the
-VirGL flags. In the guest, `try-omarchy-host-config.service` publishes that
-line at `/run/try-omarchy/cmdline`, which the package's units and scripts
-read. systemd imports credentials natively and they have no length limit.
+The launcher never writes the guest's kernel command line. It passes its per-boot settings as the systemd credential `tryomarchy.host` over SMBIOS type 11: one line of tokens such as `tryomarchy.keyboard=jis`, `tryomarchy.locale=ja_JP.UTF-8`, `tryomarchy.timezone=Asia/Tokyo`, `tryomarchy.ssh_access=1`, `tryomarchy.net=dhcp` (or a manual IPv4 configuration), `omarchy.shared_folder_name=<base64url>` and the VirGL flags. In the guest, `try-omarchy-host-config.service` publishes that line at `/run/try-omarchy/cmdline`, which the package's units and scripts read. systemd imports credentials natively and they have no length limit.
 
 Everything Try Omarchy adds to the guest is the `try-omarchy` pacman package
 ([guest/package](../guest/package/README.md)). It installs under `/usr`,
@@ -234,15 +227,9 @@ again at every Swift-to-shell boundary, and translated into QEMU user-network
 launcher never creates wildcard or LAN-facing listeners. TCP and UDP occupy
 separate host-port namespaces, matching QEMU's socket behavior.
 
-**Add SSH** inserts an ordinary `tcp:2222:22` mapping into that same setting;
-there is no second SSH forwarding store or QEMU argument path. After the shell
-parser accepts the complete mapping list, any TCP rule targeting guest port 22
-also adds the fixed `tryomarchy.ssh_access=1` host setting. UDP port 22 and
-other guest ports do not. `try-omarchy-ssh-access.service` starts the vendor
-`sshd.service` for that boot and allows port 22 through Omarchy's ufw
-firewall from the NAT gateway (`10.0.2.2`), or from anywhere in bridged mode.
-On boots without the setting it removes that rule. `sshd` is never enabled
-persistently.
+**Add SSH** inserts an ordinary `tcp:2222:22` mapping into that same setting; there is no second SSH forwarding store or QEMU argument path. After the shell parser accepts the complete mapping list, any TCP rule targeting guest port 22 also adds the fixed `tryomarchy.ssh_access=1` host setting. UDP port 22 and other guest ports do not. `try-omarchy-ssh-access.service` starts the vendor `sshd.service` for that boot and allows port 22 through Omarchy's ufw firewall from the NAT gateway (`10.0.2.2`), or from anywhere in bridged or join mode. On boots without the setting it removes that rule. `sshd` is never enabled persistently.
+
+In join mode, `try-omarchy-net.service` applies a manual `tryomarchy.net` address to the virtio NIC before NetworkManager starts, and removes its profile on DHCP, NAT, bridged, or offline boots.
 
 SSH host keys belong to the writable guest disk. A persistent VM keeps them;
 Deleting the VM for a fresh one and each ephemeral disk generate new keys. Reusing the same
@@ -305,7 +292,7 @@ Normal launches keep one VM under
 | `shell/guest-status.json` | The guest's last status report |
 | `shell-factory/<sha256>.img` | The decompressed factory disk, kept once per factory |
 | `shell-factory/<sha256>.img.zst` | A release app's downloaded factory image (`.download` while incomplete), removed once the VM has started |
-| `network-identities/` | The bridged-mode MAC address |
+| `network-identities/` | The bridged and join MAC address |
 
 Development builds carry the compressed factory in `Resources/guest/`.
 Release builds carry `Resources/guest/download.json` instead: the compressed

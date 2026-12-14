@@ -1,6 +1,6 @@
 # Units are enabled through presets on first install; later upgrades keep the
 # administrator's choices. systemd and udev reload through their own pacman hooks.
-_units='try-omarchy-host-config.service try-omarchy-grow-root.service try-omarchy-ssh-access.service try-omarchy-guest-status.service
+_units='try-omarchy-host-config.service try-omarchy-grow-root.service try-omarchy-ssh-access.service try-omarchy-net.service try-omarchy-guest-status.service
 try-omarchy-package-install.service omarchy-native-battery-bridge.service omarchy-native-fido-bridge.service omarchy-native-mac-share.service
 try-omarchy-locale.service try-omarchy-timezone.service try-omarchy-clock-recovery.timer'
 _user_units='omarchy-native-audio-bridge.service omarchy-native-camera-bridge.service
@@ -92,6 +92,11 @@ post_upgrade() {
     fi
   fi
   rm -f /run/try-omarchy/fido-unit-present
+  if [ "$(vercmp "$2" 0.1.0-53)" -lt 0 ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl preset try-omarchy-net.service >/dev/null 2>&1 || true
+    systemctl start try-omarchy-net.service >/dev/null 2>&1 || true
+  fi
   # The app upgrades the package at boot, after the old host-config ran, and
   # before the desktop starts: run the new one so this boot already has the
   # camera cutouts, the display layout and the panel's output it writes.

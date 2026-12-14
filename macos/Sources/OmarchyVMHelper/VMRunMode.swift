@@ -97,8 +97,11 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
             mayCreateFactoryRoot: true
         )
         session.start(arguments: [], context: { context }, beforeLaunch: { context in
+            let networkMode = context.environment[VMNetworkPolicy.modeKey]
+            let interfaceName = context.environment[VMNetworkPolicy.interfaceKey] ?? ""
+            let joinAttaches = networkMode == VMNetworkMode.join.rawValue && VMHostBridges.attaches(interfaceName)
             if networkLayout.registration == .thisApp,
-               context.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue {
+               networkMode == VMNetworkMode.bridged.rawValue || joinAttaches {
                 try NetworkService.prepare()
                 try NetworkService.verifyConnection()
             }
