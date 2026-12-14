@@ -335,6 +335,39 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn("-Dvideo=true", builder)
         self.assertNotIn("-Dvideo=false", builder)
 
+        vt_patch_text = VIRGL_VT_PATCH.read_text(encoding="utf-8")
+        vt_renderer_section = patch_section(vt_patch_text, "src/vrend/vrend_renderer.c")
+        vt_renderer_added = "\n".join(
+            line[1:]
+            for line in vt_renderer_section.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("vrend_state.video_available = true;", vt_renderer_added)
+        self.assertIn("vrend_state.video_available = false;", vt_renderer_added)
+
+        vt_format_table_section = patch_section(vt_patch_text, "src/gallium/auxiliary/util/u_format_table.py")
+        vt_format_table_added = "\n".join(
+            line[1:]
+            for line in vt_format_table_section.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("CHROMA_SUBSAMP = ['400', '420', '422', '440', '444']", vt_format_table_added)
+        self.assertIn("PIPE_VIDEO_CHROMA_FORMAT_NONE = 0,", vt_format_table_added)
+
+        vt_video_section = patch_section(vt_patch_text, "src/vrend/vrend_video.c")
+        vt_video_added = "\n".join(
+            line[1:]
+            for line in vt_video_section.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("if (chroma_format > PIPE_VIDEO_CHROMA_FORMAT_444)", vt_video_added)
+        self.assertIn("upload_iosurface_uv_to_planar", vt_video_added)
+        self.assertIn("read_planar_uv_to_iosurface", vt_video_added)
+
+        vt_backend_text = extract_new_file(vt_patch_text, "src/vrend/virgl_video_vt.c")
+        self.assertIn("args->format != PIPE_FORMAT_YV12", vt_backend_text)
+        self.assertIn("args->format != PIPE_FORMAT_IYUV", vt_backend_text)
+
         for runner in (
             '"$virgl_tap/tests/run-driver-regressions.py"',
             '"$native_dir/Tests/virgl/run-regressions.py"',

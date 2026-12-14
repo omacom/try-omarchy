@@ -50,6 +50,15 @@ static bool test_mesa_26_3_enum_sync(void)
     CHECK(PIPE_VIDEO_ENTRYPOINT_BITSTREAM == 1, "ENTRYPOINT_BITSTREAM == 1");
     CHECK(PIPE_VIDEO_ENTRYPOINT_ENCODE == 4, "ENTRYPOINT_ENCODE == 4");
     CHECK(PIPE_VIDEO_ENTRYPOINT_PROCESSING == 5, "ENTRYPOINT_PROCESSING == 5");
+    CHECK(VT_CHROMA_FORMAT_420 == 2u, "VT_CHROMA_FORMAT_420 == 2");
+#ifndef VT_SYNTAX_TEST_ONLY
+    CHECK(PIPE_VIDEO_CHROMA_FORMAT_NONE == 0, "CHROMA_FORMAT_NONE == 0");
+    CHECK(PIPE_VIDEO_CHROMA_FORMAT_400 == 1, "CHROMA_FORMAT_400 == 1");
+    CHECK(PIPE_VIDEO_CHROMA_FORMAT_420 == 2, "CHROMA_FORMAT_420 == 2");
+    CHECK(PIPE_VIDEO_CHROMA_FORMAT_422 == 3, "CHROMA_FORMAT_422 == 3");
+    CHECK(PIPE_VIDEO_CHROMA_FORMAT_440 == 4, "CHROMA_FORMAT_440 == 4");
+    CHECK(PIPE_VIDEO_CHROMA_FORMAT_444 == 5, "CHROMA_FORMAT_444 == 5");
+#endif
     puts("PASS: pipe_video_profile and pipe_video_entrypoint match Mesa 26.3.1 wire values");
     return true;
 }
@@ -540,7 +549,7 @@ static bool test_framing_and_untrusted_bounds(void)
           "reject unsupported VP9 profile");
     CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
                                   PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  2u, 1920u, 1080u),
+                                  3u, 1920u, 1080u),
           "reject non-4:2:0 chroma format");
 
     puts("PASS: Annex-B <-> AVCC converters and untrusted-guest dimension/length validators reject malformed inputs");
@@ -725,6 +734,16 @@ static bool test_caps_and_resource_limits(void)
               "reject buffer beyond VT_MAX_ACTIVE_BUFFERS");
         for (unsigned i = 0; i < VT_MAX_ACTIVE_BUFFERS; i++)
             virgl_video_destroy_buffer(buffers[i]);
+
+        bargs.format = PIPE_FORMAT_YV12;
+        buffers[0] = virgl_video_create_buffer(&bargs);
+        CHECK(buffers[0] != NULL, "accept PIPE_FORMAT_YV12 3-plane video buffer");
+        virgl_video_destroy_buffer(buffers[0]);
+
+        bargs.format = PIPE_FORMAT_IYUV;
+        buffers[0] = virgl_video_create_buffer(&bargs);
+        CHECK(buffers[0] != NULL, "accept PIPE_FORMAT_IYUV 3-plane video buffer");
+        virgl_video_destroy_buffer(buffers[0]);
     }
 
     vrend_video_fini();
