@@ -27,6 +27,13 @@
     } \
 } while (0)
 
+#define CHECK_GOTO(cond, msg, label) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
+        goto label; \
+    } \
+} while (0)
+
 static bool test_mesa_26_3_enum_sync(void)
 {
     CHECK(PIPE_VIDEO_PROFILE_VC1_SIMPLE == 4, "VC1_SIMPLE == 4");
@@ -166,6 +173,7 @@ static void decode_h264_scaling_list(struct vt_ebsp_reader *r,
 
 static bool test_h264_param_set_synthesis(void)
 {
+    bool ok = false;
     uint8_t slice_rbsp[32];
     uint8_t slice_ebsp[64];
     size_t slice_ebsp_len = 0;
@@ -183,13 +191,13 @@ static bool test_h264_param_set_synthesis(void)
     vt_rbsp_put_ue(&w, 2u);
     vt_rbsp_put_ue(&w, 0u);
     vt_rbsp_trailing_bits(&w);
-    CHECK(vt_rbsp_to_ebsp_nalu(&slice_hdr, 1u, slice_rbsp, vt_rbsp_byte_len(&w),
-                               slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
-          "build synthetic H.264 IDR slice");
-    CHECK(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
-                                       &avcc_buf, &avcc_len, &avcc_cap,
-                                       VT_MAX_BITSTREAM_BYTES) == 0,
-          "frame synthetic H.264 IDR slice as AVCC");
+    CHECK_GOTO(vt_rbsp_to_ebsp_nalu(&slice_hdr, 1u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                    slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+               "build synthetic H.264 IDR slice", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                            &avcc_buf, &avcc_len, &avcc_cap,
+                                            VT_MAX_BITSTREAM_BYTES) == 0,
+               "frame synthetic H.264 IDR slice as AVCC", out);
 
     memset(&desc, 0, sizeof(desc));
     desc.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
@@ -218,95 +226,138 @@ static bool test_h264_param_set_synthesis(void)
             desc.pps.ScalingList8x8[m][i] = (uint8_t)(8u + m * 5u + (i * 3u) % 200u);
     }
 
-    CHECK(vt_synthesize_h264_param_sets(&desc,
-                                        PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
-                                        0u, 1920u, 1080u, 2u,
-                                        avcc_buf, avcc_len, &ps) == 0,
-          "synthesize H.264 SPS and PPS");
-    free(avcc_buf);
+    CHECK_GOTO(vt_synthesize_h264_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+                                             0u, 1920u, 1080u, 2u,
+                                             avcc_buf, avcc_len, &ps) == 0,
+               "synthesize H.264 SPS and PPS", out);
 
-    CHECK(ps.is_idr, "detected IDR VCL slice");
-    CHECK(ps.slice_pps_id == 2u, "parsed slice_pps_id == 2");
-    CHECK(ps.profile_idc == 100u, "upgraded profile_idc to High (100)");
-    CHECK(ps.sps[0] == 0x67u && ps.pps[0] == 0x68u, "SPS 0x67 and PPS 0x68 headers");
+    CHECK_GOTO(ps.is_idr, "detected IDR VCL slice", out);
+    CHECK_GOTO(ps.slice_pps_id == 2u, "parsed slice_pps_id == 2", out);
+    CHECK_GOTO(ps.profile_idc == 100u, "upgraded profile_idc to High (100)", out);
+    CHECK_GOTO(ps.sps[0] == 0x67u && ps.pps[0] == 0x68u, "SPS 0x67 and PPS 0x68 headers", out);
 
     vt_ebsp_reader_init(&r, ps.sps + 1u, ps.sps_len - 1u);
-    CHECK(vt_ebsp_get_u(&r, 8u) == 100u, "SPS profile_idc == 100");
-    CHECK(vt_ebsp_get_u(&r, 8u) == 0u, "SPS constraint flags");
-    CHECK(vt_ebsp_get_u(&r, 8u) >= 41u, "SPS inferred level_idc >= 41 for 1080p");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS id == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 1u, "SPS chroma_format_idc == 1");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS bit_depth_luma_minus8 == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS bit_depth_chroma_minus8 == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "SPS qpprime_y_zero_transform_bypass == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "SPS seq_scaling_matrix_present_flag == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 4u, "SPS log2_max_frame_num_minus4 == 4");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS pic_order_cnt_type == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 5u, "SPS log2_max_pic_order_cnt_lsb_minus4 == 5");
-    CHECK(vt_ebsp_get_ue(&r) == 4u, "SPS max_num_ref_frames == 4");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "SPS gaps_in_frame_num_value_allowed == 1");
-    CHECK(vt_ebsp_get_ue(&r) == 119u, "SPS pic_width_in_mbs_minus1 == 119");
-    CHECK(vt_ebsp_get_ue(&r) == 67u, "SPS pic_height_in_map_units_minus1 == 67");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "SPS frame_mbs_only_flag == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "SPS direct_8x8_inference_flag == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "SPS frame_cropping_flag == 1");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS crop_left == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS crop_right == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "SPS crop_top == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 4u, "SPS crop_bottom == 4 (1088 -> 1080)");
-    CHECK(!r.eof, "SPS parsed cleanly");
+    CHECK_GOTO(vt_ebsp_get_u(&r, 8u) == 100u, "SPS profile_idc == 100", out);
+    CHECK_GOTO(vt_ebsp_get_u(&r, 8u) == 0u, "SPS constraint flags", out);
+    CHECK_GOTO(vt_ebsp_get_u(&r, 8u) >= 41u, "SPS inferred level_idc >= 41 for 1080p", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS id == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 1u, "SPS chroma_format_idc == 1", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS bit_depth_luma_minus8 == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS bit_depth_chroma_minus8 == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "SPS qpprime_y_zero_transform_bypass == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "SPS seq_scaling_matrix_present_flag == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 4u, "SPS log2_max_frame_num_minus4 == 4", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS pic_order_cnt_type == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 5u, "SPS log2_max_pic_order_cnt_lsb_minus4 == 5", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 4u, "SPS max_num_ref_frames == 4", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "SPS gaps_in_frame_num_value_allowed == 1", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 119u, "SPS pic_width_in_mbs_minus1 == 119", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 67u, "SPS pic_height_in_map_units_minus1 == 67", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "SPS frame_mbs_only_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "SPS direct_8x8_inference_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "SPS frame_cropping_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS crop_left == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS crop_right == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "SPS crop_top == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 4u, "SPS crop_bottom == 4 (1088 -> 1080)", out);
+    CHECK_GOTO(!r.eof, "SPS parsed cleanly", out);
 
     vt_ebsp_reader_init(&r, ps.pps + 1u, ps.pps_len - 1u);
-    CHECK(vt_ebsp_get_ue(&r) == 2u, "PPS pic_parameter_set_id == 2");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "PPS seq_parameter_set_id == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "PPS entropy_coding_mode_flag == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "PPS bottom_field_pic_order == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "PPS num_slice_groups_minus1 forced to 0");
-    CHECK(vt_ebsp_get_ue(&r) == 3u, "PPS num_ref_idx_l0_default_active_minus1 == 3");
-    CHECK(vt_ebsp_get_ue(&r) == 1u, "PPS num_ref_idx_l1_default_active_minus1 == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "PPS weighted_pred_flag == 0");
-    CHECK(vt_ebsp_get_u(&r, 2u) == 0u, "PPS weighted_bipred_idc == 0");
-    CHECK(vt_ebsp_get_se(&r) == -2, "PPS pic_init_qp_minus26 == -2");
-    CHECK(vt_ebsp_get_se(&r) == 0, "PPS pic_init_qs_minus26 == 0");
-    CHECK(vt_ebsp_get_se(&r) == 1, "PPS chroma_qp_index_offset == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "PPS deblocking_filter_control_present_flag == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "PPS constrained_intra_pred_flag == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "PPS redundant_pic_cnt_present_flag == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "PPS transform_8x8_mode_flag == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "PPS pic_scaling_matrix_present_flag == 1");
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 2u, "PPS pic_parameter_set_id == 2", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "PPS seq_parameter_set_id == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "PPS entropy_coding_mode_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "PPS bottom_field_pic_order == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "PPS num_slice_groups_minus1 forced to 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 3u, "PPS num_ref_idx_l0_default_active_minus1 == 3", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 1u, "PPS num_ref_idx_l1_default_active_minus1 == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "PPS weighted_pred_flag == 0", out);
+    CHECK_GOTO(vt_ebsp_get_u(&r, 2u) == 0u, "PPS weighted_bipred_idc == 0", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == -2, "PPS pic_init_qp_minus26 == -2", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == 0, "PPS pic_init_qs_minus26 == 0", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == 1, "PPS chroma_qp_index_offset == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "PPS deblocking_filter_control_present_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "PPS constrained_intra_pred_flag == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "PPS redundant_pic_cnt_present_flag == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "PPS transform_8x8_mode_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "PPS pic_scaling_matrix_present_flag == 1", out);
 
     for (unsigned m = 0; m < 6u; m++) {
         uint8_t zz[16];
-        CHECK(vt_ebsp_get_bit(&r) == 1u, "PPS 4x4 scaling list present");
+        CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "PPS 4x4 scaling list present", out);
         decode_h264_scaling_list(&r, zz, 16u);
-        CHECK(zz[0] == desc.pps.ScalingList4x4[m][0] &&
-              zz[1] == desc.pps.ScalingList4x4[m][1] &&
-              zz[2] == desc.pps.ScalingList4x4[m][4] &&
-              zz[3] == desc.pps.ScalingList4x4[m][8] &&
-              zz[15] == desc.pps.ScalingList4x4[m][15],
-              "PPS 4x4 raster-to-zigzag scaling list exact match");
+        CHECK_GOTO(zz[0] == desc.pps.ScalingList4x4[m][0] &&
+                   zz[1] == desc.pps.ScalingList4x4[m][1] &&
+                   zz[2] == desc.pps.ScalingList4x4[m][4] &&
+                   zz[3] == desc.pps.ScalingList4x4[m][8] &&
+                   zz[15] == desc.pps.ScalingList4x4[m][15],
+                   "PPS 4x4 raster-to-zigzag scaling list exact match", out);
     }
     for (unsigned m = 0; m < 2u; m++) {
         uint8_t zz[64];
-        CHECK(vt_ebsp_get_bit(&r) == 1u, "PPS 8x8 scaling list present");
+        CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "PPS 8x8 scaling list present", out);
         decode_h264_scaling_list(&r, zz, 64u);
-        CHECK(zz[0] == desc.pps.ScalingList8x8[m][0] &&
-              zz[1] == desc.pps.ScalingList8x8[m][1] &&
-              zz[2] == desc.pps.ScalingList8x8[m][8] &&
-              zz[3] == desc.pps.ScalingList8x8[m][16] &&
-              zz[63] == desc.pps.ScalingList8x8[m][63],
-              "PPS 8x8 raster-to-zigzag scaling list exact match");
+        CHECK_GOTO(zz[0] == desc.pps.ScalingList8x8[m][0] &&
+                   zz[1] == desc.pps.ScalingList8x8[m][1] &&
+                   zz[2] == desc.pps.ScalingList8x8[m][8] &&
+                   zz[3] == desc.pps.ScalingList8x8[m][16] &&
+                   zz[63] == desc.pps.ScalingList8x8[m][63],
+                   "PPS 8x8 raster-to-zigzag scaling list exact match", out);
     }
 
-    CHECK(vt_ebsp_get_se(&r) == -3, "PPS second_chroma_qp_index_offset == -3");
-    CHECK(!r.eof, "PPS parsed cleanly");
+    CHECK_GOTO(vt_ebsp_get_se(&r) == -3, "PPS second_chroma_qp_index_offset == -3", out);
+    CHECK_GOTO(!r.eof, "PPS parsed cleanly", out);
 
-    puts("PASS: H.264 SPS/PPS synthesis handles slice_pps_id, High profile upgrade, zigzag scaling lists, and active ref counts");
-    return true;
+    desc.pps.sps.frame_mbs_only_flag = 0;
+    desc.pps.num_ref_idx_l0_default_active_minus1 = 5;
+    desc.pps.num_ref_idx_l1_default_active_minus1 = 4;
+    CHECK_GOTO(vt_synthesize_h264_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+                                             0u, 1920u, 1080u, 2u,
+                                             avcc_buf, avcc_len, &ps) == 0,
+               "synthesize H.264 SPS/PPS with frame_mbs_only_flag=0 and PPS ref defaults", out);
+
+    vt_ebsp_reader_init(&r, ps.sps + 1u, ps.sps_len - 1u);
+    (void)vt_ebsp_get_u(&r, 8u);
+    (void)vt_ebsp_get_u(&r, 8u);
+    (void)vt_ebsp_get_u(&r, 8u);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_ue(&r);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 33u, "SPS pic_height_in_map_units_minus1 == 33 for frame_mbs_only=0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "SPS frame_mbs_only_flag == 0 honored", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "SPS mb_adaptive_frame_field_flag == 0", out);
+    CHECK_GOTO(!r.eof, "SPS frame_mbs_only=0 parsed cleanly", out);
+
+    vt_ebsp_reader_init(&r, ps.pps + 1u, ps.pps_len - 1u);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_ue(&r);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 5u, "PPS num_ref_idx_l0_default_active_minus1 takes precedence over desc", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 4u, "PPS num_ref_idx_l1_default_active_minus1 takes precedence over desc", out);
+    CHECK_GOTO(!r.eof, "PPS ref defaults parsed cleanly", out);
+
+    puts("PASS: H.264 SPS/PPS synthesis handles slice_pps_id, High profile upgrade, zigzag scaling lists, frame_mbs_only_flag, and PPS ref defaults");
+    ok = true;
+out:
+    free(avcc_buf);
+    return ok;
 }
 
 static bool test_hevc_param_set_synthesis(void)
 {
+    bool ok = false;
     uint8_t slice_rbsp[32];
     uint8_t slice_ebsp[64];
     size_t slice_ebsp_len = 0;
@@ -386,86 +437,125 @@ static bool test_hevc_param_set_synthesis(void)
     vt_rbsp_put_bit(&w, 1u);
     vt_rbsp_put_bit(&w, 1u);
     vt_rbsp_trailing_bits(&w);
-    CHECK(vt_rbsp_to_ebsp_nalu(slice_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
-                               slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
-          "build synthetic HEVC TRAIL_R slice");
-    CHECK(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
-                                       &hvcc_buf, &hvcc_len, &hvcc_cap,
-                                       VT_MAX_BITSTREAM_BYTES) == 0,
-          "frame synthetic HEVC slice as HVCC");
+    CHECK_GOTO(vt_rbsp_to_ebsp_nalu(slice_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                    slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+               "build synthetic HEVC TRAIL_R slice", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                            &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                            VT_MAX_BITSTREAM_BYTES) == 0,
+               "frame synthetic HEVC slice as HVCC", out);
 
-    CHECK(vt_synthesize_hevc_param_sets(&desc,
-                                        PIPE_VIDEO_PROFILE_HEVC_MAIN,
-                                        153u, 1920u, 1080u, 4u,
-                                        hvcc_buf, hvcc_len,
-                                        &rps_state, &ps) == 0,
-          "synthesize HEVC VPS, SPS, and PPS");
-    free(hvcc_buf);
+    CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                             153u, 1920u, 1080u, 4u,
+                                             hvcc_buf, hvcc_len,
+                                             &rps_state, &ps) == 0,
+               "synthesize HEVC VPS, SPS, and PPS", out);
 
-    CHECK(!ps.is_irap, "non-IRAP TRAIL_R slice detected");
-    CHECK(ps.slice_pps_id == 3u, "parsed HEVC slice_pps_id == 3");
-    CHECK(ps.st_rps_updated && ps.updated_st_rps_idx == 1u,
-          "reconstructed st_rps[1] from DPB");
-    CHECK(rps_state.sets[1].valid &&
-          rps_state.sets[1].num_negative_pics == 2u &&
-          rps_state.sets[1].delta_poc_s0_minus1[0] == 1u &&
-          rps_state.sets[1].delta_poc_s0_minus1[1] == 1u &&
-          rps_state.sets[1].used_by_curr_pic_s0_flag[0] == 1u &&
-          rps_state.sets[1].used_by_curr_pic_s0_flag[1] == 1u &&
-          rps_state.sets[1].num_positive_pics == 1u &&
-          rps_state.sets[1].delta_poc_s1_minus1[0] == 3u &&
-          rps_state.sets[1].used_by_curr_pic_s1_flag[0] == 1u,
-          "HEVC DPB POC deltas match ITU-T H.265 7.3.7");
-    CHECK(ps.vps[0] == 0x40u && ps.vps[1] == 0x01u &&
-          ps.sps[0] == 0x42u && ps.sps[1] == 0x01u &&
-          ps.pps[0] == 0x44u && ps.pps[1] == 0x01u,
-          "HEVC VPS/SPS/PPS 2-byte NALU headers");
+    CHECK_GOTO(!ps.is_irap, "non-IRAP TRAIL_R slice detected", out);
+    CHECK_GOTO(ps.slice_pps_id == 3u, "parsed HEVC slice_pps_id == 3", out);
+    CHECK_GOTO(ps.st_rps_updated && ps.updated_st_rps_idx == 1u,
+               "reconstructed st_rps[1] from DPB", out);
+    CHECK_GOTO(rps_state.sets[1].valid &&
+               rps_state.sets[1].num_negative_pics == 2u &&
+               rps_state.sets[1].delta_poc_s0_minus1[0] == 1u &&
+               rps_state.sets[1].delta_poc_s0_minus1[1] == 1u &&
+               rps_state.sets[1].used_by_curr_pic_s0_flag[0] == 1u &&
+               rps_state.sets[1].used_by_curr_pic_s0_flag[1] == 1u &&
+               rps_state.sets[1].num_positive_pics == 1u &&
+               rps_state.sets[1].delta_poc_s1_minus1[0] == 3u &&
+               rps_state.sets[1].used_by_curr_pic_s1_flag[0] == 1u,
+               "HEVC DPB POC deltas match ITU-T H.265 7.3.7", out);
+    CHECK_GOTO(ps.vps[0] == 0x40u && ps.vps[1] == 0x01u &&
+               ps.sps[0] == 0x42u && ps.sps[1] == 0x01u &&
+               ps.pps[0] == 0x44u && ps.pps[1] == 0x01u,
+               "HEVC VPS/SPS/PPS 2-byte NALU headers", out);
 
     vt_ebsp_reader_init(&r, ps.pps + 2u, ps.pps_len - 2u);
-    CHECK(vt_ebsp_get_ue(&r) == 3u, "HEVC PPS pps_pic_parameter_set_id == 3");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "HEVC PPS pps_seq_parameter_set_id == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS dependent_slice_segments == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS output_flag_present == 0");
-    CHECK(vt_ebsp_get_u(&r, 3u) == 0u, "HEVC PPS num_extra_slice_header_bits == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS sign_data_hiding == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS cabac_init_present == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "HEVC PPS l0_default_active_minus1 == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 0u, "HEVC PPS l1_default_active_minus1 == 0");
-    CHECK(vt_ebsp_get_se(&r) == 0, "HEVC PPS init_qp_minus26 == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS constrained_intra_pred == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS transform_skip == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS cu_qp_delta_enabled == 0");
-    CHECK(vt_ebsp_get_se(&r) == 0, "HEVC PPS cb_qp_offset == 0");
-    CHECK(vt_ebsp_get_se(&r) == 0, "HEVC PPS cr_qp_offset == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS slice_chroma_qp_offsets == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS weighted_pred == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS weighted_bipred == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS transquant_bypass == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS tiles_enabled_flag == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS entropy_coding_sync == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 1u, "HEVC PPS num_tile_columns_minus1 == 1");
-    CHECK(vt_ebsp_get_ue(&r) == 1u, "HEVC PPS num_tile_rows_minus1 == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS uniform_spacing_flag forced to 0");
-    CHECK(vt_ebsp_get_ue(&r) == 14u, "HEVC PPS column_width_minus1[0] == 14");
-    CHECK(vt_ebsp_get_ue(&r) == 8u, "HEVC PPS row_height_minus1[0] == 8");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS loop_filter_across_tiles == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS loop_filter_across_slices == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS deblocking_filter_control_present forced to 1");
-    CHECK(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS deblocking_filter_override == 1");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS deblocking_filter_disabled == 0");
-    CHECK(vt_ebsp_get_se(&r) == -2, "HEVC PPS beta_offset_div2 == -2");
-    CHECK(vt_ebsp_get_se(&r) == 3, "HEVC PPS tc_offset_div2 == 3");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS scaling_list_data_present == 0");
-    CHECK(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS lists_modification_present == 0");
-    CHECK(vt_ebsp_get_ue(&r) == 1u, "HEVC PPS log2_parallel_merge_level_minus2 == 1");
-    CHECK(!r.eof, "HEVC PPS parsed cleanly");
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 3u, "HEVC PPS pps_pic_parameter_set_id == 3", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "HEVC PPS pps_seq_parameter_set_id == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS dependent_slice_segments == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS output_flag_present == 0", out);
+    CHECK_GOTO(vt_ebsp_get_u(&r, 3u) == 0u, "HEVC PPS num_extra_slice_header_bits == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS sign_data_hiding == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS cabac_init_present == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "HEVC PPS l0_default_active_minus1 == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 0u, "HEVC PPS l1_default_active_minus1 == 0", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == 0, "HEVC PPS init_qp_minus26 == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS constrained_intra_pred == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS transform_skip == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS cu_qp_delta_enabled == 0", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == 0, "HEVC PPS cb_qp_offset == 0", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == 0, "HEVC PPS cr_qp_offset == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS slice_chroma_qp_offsets == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS weighted_pred == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS weighted_bipred == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS transquant_bypass == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS tiles_enabled_flag == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS entropy_coding_sync == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 1u, "HEVC PPS num_tile_columns_minus1 == 1", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 1u, "HEVC PPS num_tile_rows_minus1 == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS uniform_spacing_flag forced to 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 14u, "HEVC PPS column_width_minus1[0] == 14", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 8u, "HEVC PPS row_height_minus1[0] == 8", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS loop_filter_across_tiles == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS loop_filter_across_slices == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS deblocking_filter_control_present forced to 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 1u, "HEVC PPS deblocking_filter_override == 1", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS deblocking_filter_disabled == 0", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == -2, "HEVC PPS beta_offset_div2 == -2", out);
+    CHECK_GOTO(vt_ebsp_get_se(&r) == 3, "HEVC PPS tc_offset_div2 == 3", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS scaling_list_data_present == 0", out);
+    CHECK_GOTO(vt_ebsp_get_bit(&r) == 0u, "HEVC PPS lists_modification_present == 0", out);
+    CHECK_GOTO(vt_ebsp_get_ue(&r) == 1u, "HEVC PPS log2_parallel_merge_level_minus2 == 1", out);
+    CHECK_GOTO(!r.eof, "HEVC PPS parsed cleanly", out);
 
-    puts("PASS: HEVC VPS/SPS/PPS synthesis handles slice_pps_id, deblocking control, explicit tiles, scaling lists, and DPB st_ref_pic_set");
-    return true;
+    desc.pps.sps.long_term_ref_pics_present_flag = 1;
+    desc.pps.sps.num_long_term_ref_pics_sps = 1;
+    CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                             153u, 1920u, 1080u, 4u,
+                                             hvcc_buf, hvcc_len,
+                                             &rps_state, &ps) == -1,
+               "reject HEVC SPS with num_long_term_ref_pics_sps > 0", out);
+    desc.pps.sps.long_term_ref_pics_present_flag = 0;
+    desc.pps.sps.num_long_term_ref_pics_sps = 0;
+
+    /* Explicit short-term RPS predicting from unpopulated SPS slot 0 must fail. */
+    hvcc_len = 0;
+    vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_ue(&w, 3u);
+    vt_rbsp_put_ue(&w, 1u);
+    vt_rbsp_put_u(&w, 4u, 8u);
+    vt_rbsp_put_bit(&w, 0u);
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_ue(&w, 1u);
+    vt_rbsp_trailing_bits(&w);
+    CHECK_GOTO(vt_rbsp_to_ebsp_nalu(slice_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                    slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+               "build synthetic HEVC explicit-RPS-pred slice", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                            &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                            VT_MAX_BITSTREAM_BYTES) == 0,
+               "frame synthetic HEVC explicit-RPS-pred slice", out);
+    CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                             153u, 1920u, 1080u, 4u,
+                                             hvcc_buf, hvcc_len,
+                                             &rps_state, &ps) == -1,
+               "reject HEVC explicit short-term RPS predicting from unpopulated SPS slot", out);
+
+    puts("PASS: HEVC VPS/SPS/PPS synthesis handles slice_pps_id, deblocking control, explicit tiles, scaling lists, DPB st_ref_pic_set, and LTR/RPS validation");
+    ok = true;
+out:
+    free(hvcc_buf);
+    return ok;
 }
 
 static bool test_framing_and_untrusted_bounds(void)
 {
+    bool ok = false;
     static const uint8_t annexb_in[] = {
         0x00u, 0x00u, 0x00u, 0x01u, 0x67u, 0x64u, 0x00u, 0x28u,
         0x00u, 0x00u, 0x01u, 0x65u, 0x88u, 0x84u
@@ -479,112 +569,112 @@ static bool test_framing_and_untrusted_bounds(void)
     const size_t ps_sizes[2] = { sizeof(ps0), sizeof(ps1) };
     uint8_t *annexb_out = NULL;
     size_t annexb_out_len = 0;
+    uint8_t *tiny_buf = NULL;
+    size_t tiny_len = 0, tiny_cap = 0;
 
-    CHECK(vt_annexb_to_length_prefixed(annexb_in, sizeof(annexb_in),
-                                       &lp_buf, &lp_len, &lp_cap, 1024u) == 0,
-          "Annex-B 3-byte and 4-byte start codes to AVCC");
-    CHECK(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
-                                       &lp_buf, &lp_len, &lp_cap, 1024u) == 0,
-          "raw start-code-free NALU appended to AVCC");
-    CHECK(lp_len == (4u + 4u) + (4u + 3u) + (4u + 3u), "exact AVCC output size");
-    CHECK(vt_strip_inband_param_sets(false, lp_buf, &lp_len) == 0,
-          "strip in-band H.264 SPS from AVCC buffer");
-    CHECK(lp_len == (4u + 3u) + (4u + 3u), "only VCL slices remain after strip");
+    CHECK_GOTO(vt_annexb_to_length_prefixed(annexb_in, sizeof(annexb_in),
+                                            &lp_buf, &lp_len, &lp_cap, 1024u) == 0,
+               "Annex-B 3-byte and 4-byte start codes to AVCC", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
+                                            &lp_buf, &lp_len, &lp_cap, 1024u) == 0,
+               "raw start-code-free NALU appended to AVCC", out);
+    CHECK_GOTO(lp_len == (4u + 4u) + (4u + 3u) + (4u + 3u), "exact AVCC output size", out);
+    CHECK_GOTO(vt_strip_inband_param_sets(false, lp_buf, &lp_len) == 0,
+               "strip in-band H.264 SPS from AVCC buffer", out);
+    CHECK_GOTO(lp_len == (4u + 3u) + (4u + 3u), "only VCL slices remain after strip", out);
 
-    CHECK(vt_avcc_to_annexb(2u, ps_ptrs, ps_sizes, lp_buf, lp_len, 4u,
-                            &annexb_out, &annexb_out_len) == 0,
-          "AVCC + parameter sets to Annex-B");
-    CHECK(annexb_out_len == (4u + 4u) + (4u + 4u) + (4u + 3u) + (4u + 3u),
-          "exact Annex-B output size");
-    CHECK(annexb_out[0] == 0 && annexb_out[1] == 0 &&
-          annexb_out[2] == 0 && annexb_out[3] == 1 &&
-          annexb_out[4] == 0x67u,
-          "Annex-B starts with 00 00 00 01 + SPS");
+    CHECK_GOTO(vt_avcc_to_annexb(2u, ps_ptrs, ps_sizes, lp_buf, lp_len, 4u,
+                                 &annexb_out, &annexb_out_len) == 0,
+               "AVCC + parameter sets to Annex-B", out);
+    CHECK_GOTO(annexb_out_len == (4u + 4u) + (4u + 4u) + (4u + 3u) + (4u + 3u),
+               "exact Annex-B output size", out);
+    CHECK_GOTO(annexb_out[0] == 0 && annexb_out[1] == 0 &&
+               annexb_out[2] == 0 && annexb_out[3] == 1 &&
+               annexb_out[4] == 0x67u,
+               "Annex-B starts with 00 00 00 01 + SPS", out);
     free(annexb_out);
     annexb_out = NULL;
 
     {
         static const uint8_t truncated_hdr[] = { 0x00u, 0x00u, 0x01u };
         static const uint8_t truncated_nalu[] = { 0x00u, 0x00u, 0x00u, 0x10u, 0x65u, 0x88u };
+        const uint8_t *huge_ps[1] = { ps0 };
+        const size_t huge_ps_sizes[1] = { VT_MAX_CODED_BYTES - 3u };
 
-        CHECK(vt_avcc_to_annexb(0u, NULL, NULL, truncated_hdr, sizeof(truncated_hdr),
-                                4u, &annexb_out, &annexb_out_len) != 0,
-              "reject truncated 4-byte NALU length prefix");
-        CHECK(vt_avcc_to_annexb(0u, NULL, NULL, truncated_nalu, sizeof(truncated_nalu),
-                                4u, &annexb_out, &annexb_out_len) != 0,
-              "reject NALU length exceeding buffer");
-        CHECK(vt_avcc_to_annexb(0u, NULL, NULL, lp_buf, lp_len,
-                                3u, &annexb_out, &annexb_out_len) != 0,
-              "reject invalid nal_len_size == 3");
-        CHECK(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
-                                           &lp_buf, &lp_len, &lp_cap,
-                                           lp_len + 2u) != 0,
-              "reject bitstream exceeding max_total_bytes cap");
-        {
-            uint8_t *tiny_buf = NULL;
-            size_t tiny_len = 0, tiny_cap = 0;
-            const uint8_t *huge_ps[1] = { ps0 };
-            const size_t huge_ps_sizes[1] = { VT_MAX_CODED_BYTES - 3u };
-
-            CHECK(vt_avcc_to_annexb(1u, huge_ps, huge_ps_sizes, lp_buf, lp_len,
-                                    4u, &annexb_out, &annexb_out_len) != 0,
-                  "reject param_set_size == VT_MAX_CODED_BYTES - 3 without underflow");
-            CHECK(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
-                                               &tiny_buf, &tiny_len, &tiny_cap,
-                                               3u) != 0,
-                  "reject annexb append when max_total_bytes < 4");
-            CHECK(vt_prepend_length_prefixed_nalu(raw_slice, sizeof(raw_slice),
-                                                  &tiny_buf, &tiny_len, &tiny_cap,
-                                                  3u) != 0,
-                  "reject prepend when max_total_bytes < 4");
-            free(tiny_buf);
-        }
+        CHECK_GOTO(vt_avcc_to_annexb(0u, NULL, NULL, truncated_hdr, sizeof(truncated_hdr),
+                                     4u, &annexb_out, &annexb_out_len) != 0,
+                   "reject truncated 4-byte NALU length prefix", out);
+        CHECK_GOTO(vt_avcc_to_annexb(0u, NULL, NULL, truncated_nalu, sizeof(truncated_nalu),
+                                     4u, &annexb_out, &annexb_out_len) != 0,
+                   "reject NALU length exceeding buffer", out);
+        CHECK_GOTO(vt_avcc_to_annexb(0u, NULL, NULL, lp_buf, lp_len,
+                                     3u, &annexb_out, &annexb_out_len) != 0,
+                   "reject invalid nal_len_size == 3", out);
+        CHECK_GOTO(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
+                                                &lp_buf, &lp_len, &lp_cap,
+                                                lp_len + 2u) != 0,
+                   "reject bitstream exceeding max_total_bytes cap", out);
+        CHECK_GOTO(vt_avcc_to_annexb(1u, huge_ps, huge_ps_sizes, lp_buf, lp_len,
+                                     4u, &annexb_out, &annexb_out_len) != 0,
+                   "reject param_set_size == VT_MAX_CODED_BYTES - 3 without underflow", out);
+        CHECK_GOTO(vt_annexb_to_length_prefixed(raw_slice, sizeof(raw_slice),
+                                                &tiny_buf, &tiny_len, &tiny_cap,
+                                                3u) != 0,
+                   "reject annexb append when max_total_bytes < 4", out);
+        CHECK_GOTO(vt_prepend_length_prefixed_nalu(raw_slice, sizeof(raw_slice),
+                                                   &tiny_buf, &tiny_len, &tiny_cap,
+                                                   3u) != 0,
+                   "reject prepend when max_total_bytes < 4", out);
     }
-    free(lp_buf);
 
-    CHECK(vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
-                                 PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                 VT_CHROMA_FORMAT_420, 1920u, 1080u),
-          "accept 1920x1080 H.264 decode");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
-                                  PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  VT_CHROMA_FORMAT_420, 1921u, 1080u),
-          "reject odd width");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
-                                  PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  VT_CHROMA_FORMAT_420, 1920u, 1081u),
-          "reject odd height");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
-                                  PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  VT_CHROMA_FORMAT_420, 126u, 128u),
-          "reject < 128 dimension");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
-                                  PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  VT_CHROMA_FORMAT_420, 4098u, 2160u),
-          "reject > 4096 H.264 width");
-    CHECK(vt_validate_codec_args(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
-                                 PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                 VT_CHROMA_FORMAT_420, 8192u, 8192u),
-          "accept 8192x8192 HEVC decode");
-    CHECK(vt_validate_codec_args(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
-                                 PIPE_VIDEO_ENTRYPOINT_ENCODE,
-                                 VT_CHROMA_FORMAT_420, 8192u, 4320u),
-          "accept 8192x4320 HEVC encode");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
-                                  PIPE_VIDEO_ENTRYPOINT_ENCODE,
-                                  VT_CHROMA_FORMAT_420, 3840u, 4322u),
-          "reject > 4320 HEVC encode height");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_VP9_PROFILE0,
-                                  PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  VT_CHROMA_FORMAT_420, 1920u, 1080u),
-          "reject unsupported VP9 profile");
-    CHECK(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
-                                  PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-                                  3u, 1920u, 1080u),
-          "reject non-4:2:0 chroma format");
+    CHECK_GOTO(vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                      PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                      VT_CHROMA_FORMAT_420, 1920u, 1080u),
+               "accept 1920x1080 H.264 decode", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420, 1921u, 1080u),
+               "reject odd width", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420, 1920u, 1081u),
+               "reject odd height", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420, 126u, 128u),
+               "reject < 128 dimension", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420, 4098u, 2160u),
+               "reject > 4096 H.264 width", out);
+    CHECK_GOTO(vt_validate_codec_args(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
+                                      PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                      VT_CHROMA_FORMAT_420, 8192u, 8192u),
+               "accept 8192x8192 HEVC decode", out);
+    CHECK_GOTO(vt_validate_codec_args(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
+                                      PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                      VT_CHROMA_FORMAT_420, 8192u, 4320u),
+               "accept 8192x4320 HEVC encode", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
+                                       PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                       VT_CHROMA_FORMAT_420, 3840u, 4322u),
+               "reject > 4320 HEVC encode height", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_VP9_PROFILE0,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420, 1920u, 1080u),
+               "reject unsupported VP9 profile", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       3u, 1920u, 1080u),
+               "reject non-4:2:0 chroma format", out);
 
     puts("PASS: Annex-B <-> AVCC converters and untrusted-guest dimension/length validators reject malformed inputs");
-    return true;
+    ok = true;
+out:
+    free(tiny_buf);
+    free(annexb_out);
+    free(lp_buf);
+    return ok;
 }
 
 #ifndef VT_SYNTAX_TEST_ONLY
@@ -668,8 +758,15 @@ static void install_gl_stubs(void)
     epoxy_glGetMultisamplefv = stub_get_ms;
 }
 
+static bool require_vt_hw(void)
+{
+    const char *env = getenv("OMARCHY_REQUIRE_VT");
+    return env != NULL && strcmp(env, "1") == 0;
+}
+
 static bool test_caps_and_resource_limits(void)
 {
+    bool ok = false;
     static const struct {
         uint32_t profile;
         uint32_t entrypoint;
@@ -693,6 +790,9 @@ static bool test_caps_and_resource_limits(void)
     struct virgl_video_codec *codecs[VT_MAX_ACTIVE_CODECS];
     struct virgl_video_buffer *buffers[VT_MAX_ACTIVE_BUFFERS];
 
+    memset(codecs, 0, sizeof(codecs));
+    memset(buffers, 0, sizeof(buffers));
+
     install_gl_stubs();
     vrend_state.use_core_profile = true;
     vrend_video_fini();
@@ -700,34 +800,33 @@ static bool test_caps_and_resource_limits(void)
     memset(&caps, 0xff, sizeof(caps));
     vrend_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VIRGL2,
                              VREND_CAPSET_VIRGL2_MAX_VERSION, &caps);
-    CHECK(caps.v2.num_video_caps == 0u,
-          "num_video_caps == 0 when video is uninitialized");
+    CHECK_GOTO(caps.v2.num_video_caps == 0u,
+               "num_video_caps == 0 when video is uninitialized", out);
 
-    CHECK(vrend_video_init(-1) == 0, "vrend_video_init(-1) succeeds");
+    CHECK_GOTO(vrend_video_init(-1) == 0, "vrend_video_init(-1) succeeds", out);
     memset(&caps, 0, sizeof(caps));
     vrend_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VIRGL2,
                              VREND_CAPSET_VIRGL2_MAX_VERSION, &caps);
     if (caps.v2.num_video_caps == 0u) {
-        CHECK(virgl_video_init(-1, NULL, 1u) == 0,
-              "virgl_video_init with software-cap flag on headless VM");
-        vrend_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VIRGL2,
-                                 VREND_CAPSET_VIRGL2_MAX_VERSION, &caps);
-    }
-
-    CHECK(caps.v2.num_video_caps == 10u, "num_video_caps == 10 when initialized");
-    for (unsigned i = 0; i < 10u; i++) {
-        const struct virgl_video_caps *vc = &caps.v2.video_caps[i];
-        CHECK(vc->profile == expected[i].profile &&
-              vc->entrypoint == expected[i].entrypoint &&
-              vc->max_width == expected[i].max_w &&
-              vc->max_height == expected[i].max_h &&
-              vc->max_level == expected[i].max_lvl &&
-              vc->prefered_format == expected[i].fmt &&
-              vc->max_macroblocks == 65535u &&
-              vc->npot_texture == 1u &&
-              vc->supports_progressive == 1u &&
-              vc->supports_interlaced == 0u,
-              "virgl_video_caps entry matches Mesa 26.3 VideoToolbox contract");
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but VideoToolbox hardware decode unavailable", out);
+        puts("SKIP: VideoToolbox hardware decode unavailable; skipping 10-caps assertion");
+    } else {
+        CHECK_GOTO(caps.v2.num_video_caps == 10u, "num_video_caps == 10 when initialized", out);
+        for (unsigned i = 0; i < 10u; i++) {
+            const struct virgl_video_caps *vc = &caps.v2.video_caps[i];
+            CHECK_GOTO(vc->profile == expected[i].profile &&
+                       vc->entrypoint == expected[i].entrypoint &&
+                       vc->max_width == expected[i].max_w &&
+                       vc->max_height == expected[i].max_h &&
+                       vc->max_level == expected[i].max_lvl &&
+                       vc->prefered_format == expected[i].fmt &&
+                       vc->max_macroblocks == 65535u &&
+                       vc->npot_texture == 1u &&
+                       vc->supports_progressive == 1u &&
+                       vc->supports_interlaced == 0u,
+                       "virgl_video_caps entry matches Mesa 26.3 VideoToolbox contract", out);
+        }
     }
 
     {
@@ -742,12 +841,14 @@ static bool test_caps_and_resource_limits(void)
         };
         for (unsigned i = 0; i < VT_MAX_ACTIVE_CODECS; i++) {
             codecs[i] = virgl_video_create_codec(&cargs);
-            CHECK(codecs[i] != NULL, "allocate codec within VT_MAX_ACTIVE_CODECS");
+            CHECK_GOTO(codecs[i] != NULL, "allocate codec within VT_MAX_ACTIVE_CODECS", out);
         }
-        CHECK(virgl_video_create_codec(&cargs) == NULL,
-              "reject codec beyond VT_MAX_ACTIVE_CODECS");
-        for (unsigned i = 0; i < VT_MAX_ACTIVE_CODECS; i++)
+        CHECK_GOTO(virgl_video_create_codec(&cargs) == NULL,
+                   "reject codec beyond VT_MAX_ACTIVE_CODECS", out);
+        for (unsigned i = 0; i < VT_MAX_ACTIVE_CODECS; i++) {
             virgl_video_destroy_codec(codecs[i]);
+            codecs[i] = NULL;
+        }
     }
 
     {
@@ -759,33 +860,48 @@ static bool test_caps_and_resource_limits(void)
         };
         for (unsigned i = 0; i < VT_MAX_ACTIVE_BUFFERS; i++) {
             buffers[i] = virgl_video_create_buffer(&bargs);
-            CHECK(buffers[i] != NULL, "allocate buffer within VT_MAX_ACTIVE_BUFFERS");
+            CHECK_GOTO(buffers[i] != NULL, "allocate buffer within VT_MAX_ACTIVE_BUFFERS", out);
         }
-        CHECK(virgl_video_create_buffer(&bargs) == NULL,
-              "reject buffer beyond VT_MAX_ACTIVE_BUFFERS");
-        for (unsigned i = 0; i < VT_MAX_ACTIVE_BUFFERS; i++)
+        CHECK_GOTO(virgl_video_create_buffer(&bargs) == NULL,
+                   "reject buffer beyond VT_MAX_ACTIVE_BUFFERS", out);
+        for (unsigned i = 0; i < VT_MAX_ACTIVE_BUFFERS; i++) {
             virgl_video_destroy_buffer(buffers[i]);
+            buffers[i] = NULL;
+        }
 
         bargs.format = PIPE_FORMAT_YV12;
         buffers[0] = virgl_video_create_buffer(&bargs);
-        CHECK(buffers[0] != NULL, "accept PIPE_FORMAT_YV12 3-plane video buffer");
+        CHECK_GOTO(buffers[0] != NULL, "accept PIPE_FORMAT_YV12 3-plane video buffer", out);
         virgl_video_destroy_buffer(buffers[0]);
+        buffers[0] = NULL;
 
         bargs.format = PIPE_FORMAT_IYUV;
         buffers[0] = virgl_video_create_buffer(&bargs);
-        CHECK(buffers[0] != NULL, "accept PIPE_FORMAT_IYUV 3-plane video buffer");
+        CHECK_GOTO(buffers[0] != NULL, "accept PIPE_FORMAT_IYUV 3-plane video buffer", out);
         virgl_video_destroy_buffer(buffers[0]);
+        buffers[0] = NULL;
     }
 
     vrend_video_fini();
     memset(&caps, 0xff, sizeof(caps));
     vrend_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VIRGL2,
                              VREND_CAPSET_VIRGL2_MAX_VERSION, &caps);
-    CHECK(caps.v2.num_video_caps == 0u,
-          "num_video_caps resets to 0 after vrend_video_fini()");
+    CHECK_GOTO(caps.v2.num_video_caps == 0u,
+               "num_video_caps resets to 0 after vrend_video_fini()", out);
 
     puts("PASS: vrend_renderer_fill_caps and codec/buffer cap limits verified");
-    return true;
+    ok = true;
+out:
+    for (unsigned i = 0; i < VT_MAX_ACTIVE_CODECS; i++) {
+        if (codecs[i])
+            virgl_video_destroy_codec(codecs[i]);
+    }
+    for (unsigned i = 0; i < VT_MAX_ACTIVE_BUFFERS; i++) {
+        if (buffers[i])
+            virgl_video_destroy_buffer(buffers[i]);
+    }
+    vrend_video_fini();
+    return ok;
 }
 
 #ifdef __APPLE__
@@ -823,13 +939,26 @@ static void rt_encode_upload_cb(UNUSED struct virgl_video_codec *codec,
         size_t uv_w = IOSurfaceGetWidthOfPlane(ios, 1);
         size_t uv_h = IOSurfaceGetHeightOfPlane(ios, 1);
 
-        for (size_t row = 0; row < y_h; row++) {
-            for (size_t col = 0; col < y_w; col++)
-                y_base[row * y_bpr + col] = (col < y_w / 2u) ? 210u : 45u;
-        }
-        for (size_t row = 0; row < uv_h; row++) {
-            for (size_t col = 0; col < uv_w * 2u; col++)
-                uv_base[row * uv_bpr + col] = 128u;
+        if (dmabuf->is_16bit) {
+            for (size_t row = 0; row < y_h; row++) {
+                uint16_t *y_row = (uint16_t *)(y_base + row * y_bpr);
+                for (size_t col = 0; col < y_w; col++)
+                    y_row[col] = (uint16_t)((col < y_w / 2u) ? (210u << 8) : (45u << 8));
+            }
+            for (size_t row = 0; row < uv_h; row++) {
+                uint16_t *uv_row = (uint16_t *)(uv_base + row * uv_bpr);
+                for (size_t col = 0; col < uv_w * 2u; col++)
+                    uv_row[col] = (uint16_t)(128u << 8);
+            }
+        } else {
+            for (size_t row = 0; row < y_h; row++) {
+                for (size_t col = 0; col < y_w; col++)
+                    y_base[row * y_bpr + col] = (col < y_w / 2u) ? 210u : 45u;
+            }
+            for (size_t row = 0; row < uv_h; row++) {
+                for (size_t col = 0; col < uv_w * 2u; col++)
+                    uv_base[row * uv_bpr + col] = 128u;
+            }
         }
         rt_state.upload_called = true;
         IOSurfaceUnlock(ios, 0, NULL);
@@ -883,10 +1012,19 @@ static void rt_decode_completed_cb(UNUSED struct virgl_video_codec *codec,
         if (y_base && uv_base && y_w >= 128u && y_h >= 128u) {
             rt_state.decoded_w = (uint32_t)y_w;
             rt_state.decoded_h = (uint32_t)y_h;
-            rt_state.left_luma = y_base[64u * y_bpr + 32u];
-            rt_state.right_luma = y_base[64u * y_bpr + 96u];
-            rt_state.mid_cb = uv_base[32u * uv_bpr + 64u];
-            rt_state.mid_cr = uv_base[32u * uv_bpr + 65u];
+            if (dmabuf->is_16bit) {
+                const uint16_t *y_row = (const uint16_t *)(y_base + 64u * y_bpr);
+                const uint16_t *uv_row = (const uint16_t *)(uv_base + 32u * uv_bpr);
+                rt_state.left_luma = (uint8_t)(y_row[32u] >> 8);
+                rt_state.right_luma = (uint8_t)(y_row[96u] >> 8);
+                rt_state.mid_cb = (uint8_t)(uv_row[64u] >> 8);
+                rt_state.mid_cr = (uint8_t)(uv_row[65u] >> 8);
+            } else {
+                rt_state.left_luma = y_base[64u * y_bpr + 32u];
+                rt_state.right_luma = y_base[64u * y_bpr + 96u];
+                rt_state.mid_cb = uv_base[32u * uv_bpr + 64u];
+                rt_state.mid_cr = uv_base[32u * uv_bpr + 65u];
+            }
             rt_state.decode_called = true;
         }
         IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
@@ -1047,76 +1185,379 @@ static void populate_h264_desc_from_encoded_annexb(const uint8_t *annexb,
     }
 
     (void)vt_strip_inband_param_sets(false, lp_buf, &lp_len);
-    *out_vcl_avcc = lp_buf;
-    *out_vcl_len = lp_len;
+    if (out_vcl_avcc)
+        *out_vcl_avcc = lp_buf;
+    else
+        free(lp_buf);
+    if (out_vcl_len)
+        *out_vcl_len = lp_len;
 }
 
-static bool test_apple_videotoolbox_roundtrip(void)
+static void skip_hevc_profile_tier_level(struct vt_ebsp_reader *r,
+                                         unsigned max_sub_layers_minus1)
 {
+    bool sub_prof[8] = { false };
+    bool sub_lvl[8] = { false };
+
+    (void)vt_ebsp_get_u(r, 8u);
+    (void)vt_ebsp_get_u(r, 32u);
+    (void)vt_ebsp_get_u(r, 16u);
+    (void)vt_ebsp_get_u(r, 32u);
+    (void)vt_ebsp_get_u(r, 8u);
+    for (unsigned i = 0; i < max_sub_layers_minus1 && i < 8u && !r->eof; i++) {
+        sub_prof[i] = vt_ebsp_get_bit(r) != 0;
+        sub_lvl[i] = vt_ebsp_get_bit(r) != 0;
+    }
+    if (max_sub_layers_minus1 > 0) {
+        for (unsigned i = max_sub_layers_minus1; i < 8u && !r->eof; i++)
+            (void)vt_ebsp_get_u(r, 2u);
+    }
+    for (unsigned i = 0; i < max_sub_layers_minus1 && i < 8u && !r->eof; i++) {
+        if (sub_prof[i]) {
+            (void)vt_ebsp_get_u(r, 8u);
+            (void)vt_ebsp_get_u(r, 32u);
+            (void)vt_ebsp_get_u(r, 16u);
+            (void)vt_ebsp_get_u(r, 32u);
+        }
+        if (sub_lvl[i])
+            (void)vt_ebsp_get_u(r, 8u);
+    }
+}
+
+static void skip_hevc_scaling_list_data(struct vt_ebsp_reader *r)
+{
+    for (unsigned size_id = 0; size_id < 4u && !r->eof; size_id++) {
+        unsigned num_matrices = (size_id == 3u) ? 2u : 6u;
+        for (unsigned matrix_id = 0; matrix_id < num_matrices && !r->eof; matrix_id++) {
+            if (!vt_ebsp_get_bit(r)) {
+                (void)vt_ebsp_get_ue(r);
+            } else {
+                unsigned coef_num = (size_id == 0u) ? 16u : 64u;
+                if (size_id > 1u)
+                    (void)vt_ebsp_get_se(r);
+                for (unsigned i = 0; i < coef_num && !r->eof; i++)
+                    (void)vt_ebsp_get_se(r);
+            }
+        }
+    }
+}
+
+static void populate_hevc_desc_from_encoded_annexb(const uint8_t *annexb,
+                                                   size_t annexb_len,
+                                                   enum pipe_video_profile profile,
+                                                   struct virgl_h265_picture_desc *out_desc,
+                                                   uint32_t *out_coded_w,
+                                                   uint32_t *out_coded_h,
+                                                   uint8_t **out_vcl_hvcc,
+                                                   size_t *out_vcl_len)
+{
+    uint8_t *lp_buf = NULL;
+    size_t lp_len = 0, lp_cap = 0;
+    size_t off = 0;
+
+    if (out_vcl_hvcc)
+        *out_vcl_hvcc = NULL;
+    if (out_vcl_len)
+        *out_vcl_len = 0;
+
+    memset(out_desc, 0, sizeof(*out_desc));
+    out_desc->base.profile = profile;
+    out_desc->IDRPicFlag = 1;
+    out_desc->RAPPicFlag = 1;
+
+    if (vt_annexb_to_length_prefixed(annexb, annexb_len,
+                                     &lp_buf, &lp_len, &lp_cap,
+                                     VT_MAX_BITSTREAM_BYTES) != 0)
+        return;
+
+    while (off + 4u <= lp_len) {
+        uint32_t nlen = ((uint32_t)lp_buf[off] << 24) |
+                        ((uint32_t)lp_buf[off + 1u] << 16) |
+                        ((uint32_t)lp_buf[off + 2u] << 8) |
+                        (uint32_t)lp_buf[off + 3u];
+        const uint8_t *nalu = lp_buf + off + 4u;
+        uint8_t ntype;
+
+        off += 4u;
+        if (nlen < 2u || nlen > lp_len - off)
+            break;
+        off += nlen;
+        ntype = (nalu[0] >> 1) & 0x3fu;
+
+        if (ntype == 33u && nlen > 2u) {
+            struct vt_ebsp_reader r;
+            unsigned max_sub_layers;
+            bool sub_layer_ordering;
+            uint32_t cf, w, h, num_st_rps;
+            unsigned rps_num_delta[64] = { 0 };
+
+            vt_ebsp_reader_init(&r, nalu + 2u, nlen - 2u);
+            (void)vt_ebsp_get_u(&r, 4u);
+            max_sub_layers = vt_ebsp_get_u(&r, 3u);
+            (void)vt_ebsp_get_bit(&r);
+            skip_hevc_profile_tier_level(&r, max_sub_layers);
+            (void)vt_ebsp_get_ue(&r);
+            cf = vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.chroma_format_idc = (uint8_t)cf;
+            if (cf == 3u)
+                out_desc->pps.sps.separate_colour_plane_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            w = vt_ebsp_get_ue(&r);
+            h = vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.pic_width_in_luma_samples = (uint16_t)w;
+            out_desc->pps.sps.pic_height_in_luma_samples = (uint16_t)h;
+            if (out_coded_w && w > 0)
+                *out_coded_w = w;
+            if (out_coded_h && h > 0)
+                *out_coded_h = h;
+            if (vt_ebsp_get_bit(&r)) {
+                (void)vt_ebsp_get_ue(&r);
+                (void)vt_ebsp_get_ue(&r);
+                (void)vt_ebsp_get_ue(&r);
+                (void)vt_ebsp_get_ue(&r);
+            }
+            out_desc->pps.sps.bit_depth_luma_minus8 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.bit_depth_chroma_minus8 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.log2_max_pic_order_cnt_lsb_minus4 = (uint8_t)vt_ebsp_get_ue(&r);
+            sub_layer_ordering = vt_ebsp_get_bit(&r) != 0;
+            for (unsigned i = sub_layer_ordering ? 0u : max_sub_layers;
+                 i <= max_sub_layers && !r.eof; i++) {
+                out_desc->pps.sps.sps_max_dec_pic_buffering_minus1 = (uint8_t)vt_ebsp_get_ue(&r);
+                (void)vt_ebsp_get_ue(&r);
+                (void)vt_ebsp_get_ue(&r);
+            }
+            out_desc->pps.sps.log2_min_luma_coding_block_size_minus3 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.log2_diff_max_min_luma_coding_block_size = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.log2_min_transform_block_size_minus2 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.log2_diff_max_min_transform_block_size = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.max_transform_hierarchy_depth_inter = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.max_transform_hierarchy_depth_intra = (uint8_t)vt_ebsp_get_ue(&r);
+            if (vt_ebsp_get_bit(&r)) {
+                if (vt_ebsp_get_bit(&r))
+                    skip_hevc_scaling_list_data(&r);
+            }
+            out_desc->pps.sps.amp_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.sps.sample_adaptive_offset_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.sps.pcm_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            if (out_desc->pps.sps.pcm_enabled_flag) {
+                out_desc->pps.sps.pcm_sample_bit_depth_luma_minus1 = (uint8_t)vt_ebsp_get_u(&r, 4u);
+                out_desc->pps.sps.pcm_sample_bit_depth_chroma_minus1 = (uint8_t)vt_ebsp_get_u(&r, 4u);
+                out_desc->pps.sps.log2_min_pcm_luma_coding_block_size_minus3 = (uint8_t)vt_ebsp_get_ue(&r);
+                out_desc->pps.sps.log2_diff_max_min_pcm_luma_coding_block_size = (uint8_t)vt_ebsp_get_ue(&r);
+                out_desc->pps.sps.pcm_loop_filter_disabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            }
+            num_st_rps = vt_ebsp_get_ue(&r);
+            out_desc->pps.sps.num_short_term_ref_pic_sets = (uint8_t)(num_st_rps > 64u ? 64u : num_st_rps);
+            for (unsigned i = 0; i < num_st_rps && i < 64u && !r.eof; i++) {
+                uint32_t inter_pred = (i > 0u) ? vt_ebsp_get_bit(&r) : 0u;
+                if (inter_pred) {
+                    unsigned ref_cnt = rps_num_delta[i - 1u];
+                    unsigned cnt = 0;
+                    (void)vt_ebsp_get_bit(&r);
+                    (void)vt_ebsp_get_ue(&r);
+                    for (unsigned j = 0; j <= ref_cnt && !r.eof; j++) {
+                        uint32_t used = vt_ebsp_get_bit(&r);
+                        uint32_t use_delta = used ? 1u : vt_ebsp_get_bit(&r);
+                        if (used || use_delta)
+                            cnt++;
+                    }
+                    rps_num_delta[i] = cnt;
+                } else {
+                    uint32_t neg = vt_ebsp_get_ue(&r);
+                    uint32_t pos = vt_ebsp_get_ue(&r);
+                    for (unsigned j = 0; j < neg && !r.eof; j++) {
+                        (void)vt_ebsp_get_ue(&r);
+                        (void)vt_ebsp_get_bit(&r);
+                    }
+                    for (unsigned j = 0; j < pos && !r.eof; j++) {
+                        (void)vt_ebsp_get_ue(&r);
+                        (void)vt_ebsp_get_bit(&r);
+                    }
+                    rps_num_delta[i] = neg + pos;
+                }
+            }
+            out_desc->pps.sps.long_term_ref_pics_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            if (out_desc->pps.sps.long_term_ref_pics_present_flag) {
+                uint32_t num_lt = vt_ebsp_get_ue(&r);
+                unsigned poc_bits = out_desc->pps.sps.log2_max_pic_order_cnt_lsb_minus4 + 4u;
+                out_desc->pps.sps.num_long_term_ref_pics_sps = (uint8_t)num_lt;
+                for (unsigned i = 0; i < num_lt && !r.eof; i++) {
+                    (void)vt_ebsp_get_u(&r, poc_bits);
+                    (void)vt_ebsp_get_bit(&r);
+                }
+            }
+            out_desc->pps.sps.sps_temporal_mvp_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.sps.strong_intra_smoothing_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+        } else if (ntype == 34u && nlen > 2u) {
+            struct vt_ebsp_reader r;
+
+            vt_ebsp_reader_init(&r, nalu + 2u, nlen - 2u);
+            (void)vt_ebsp_get_ue(&r);
+            (void)vt_ebsp_get_ue(&r);
+            out_desc->pps.dependent_slice_segments_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.output_flag_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.num_extra_slice_header_bits = (uint8_t)vt_ebsp_get_u(&r, 3u);
+            out_desc->pps.sign_data_hiding_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.cabac_init_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.num_ref_idx_l0_default_active_minus1 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.num_ref_idx_l1_default_active_minus1 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.init_qp_minus26 = (int8_t)vt_ebsp_get_se(&r);
+            out_desc->pps.constrained_intra_pred_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.transform_skip_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.cu_qp_delta_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            if (out_desc->pps.cu_qp_delta_enabled_flag)
+                out_desc->pps.diff_cu_qp_delta_depth = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.pps_cb_qp_offset = (int8_t)vt_ebsp_get_se(&r);
+            out_desc->pps.pps_cr_qp_offset = (int8_t)vt_ebsp_get_se(&r);
+            out_desc->pps.pps_slice_chroma_qp_offsets_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.weighted_pred_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.weighted_bipred_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.transquant_bypass_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.tiles_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.entropy_coding_sync_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            if (out_desc->pps.tiles_enabled_flag) {
+                uint32_t cols = vt_ebsp_get_ue(&r);
+                uint32_t rows = vt_ebsp_get_ue(&r);
+                out_desc->pps.num_tile_columns_minus1 = (uint8_t)cols;
+                out_desc->pps.num_tile_rows_minus1 = (uint8_t)rows;
+                out_desc->pps.uniform_spacing_flag = (uint8_t)vt_ebsp_get_bit(&r);
+                if (!out_desc->pps.uniform_spacing_flag) {
+                    for (unsigned i = 0; i < cols && !r.eof; i++) {
+                        uint32_t cw = vt_ebsp_get_ue(&r);
+                        if (i < 19u)
+                            out_desc->pps.column_width_minus1[i] = (uint16_t)cw;
+                    }
+                    for (unsigned i = 0; i < rows && !r.eof; i++) {
+                        uint32_t rh = vt_ebsp_get_ue(&r);
+                        if (i < 21u)
+                            out_desc->pps.row_height_minus1[i] = (uint16_t)rh;
+                    }
+                }
+                out_desc->pps.loop_filter_across_tiles_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            }
+            out_desc->pps.pps_loop_filter_across_slices_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.deblocking_filter_control_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            if (out_desc->pps.deblocking_filter_control_present_flag) {
+                out_desc->pps.deblocking_filter_override_enabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+                out_desc->pps.pps_deblocking_filter_disabled_flag = (uint8_t)vt_ebsp_get_bit(&r);
+                if (!out_desc->pps.pps_deblocking_filter_disabled_flag) {
+                    out_desc->pps.pps_beta_offset_div2 = (int8_t)vt_ebsp_get_se(&r);
+                    out_desc->pps.pps_tc_offset_div2 = (int8_t)vt_ebsp_get_se(&r);
+                }
+            }
+            if (vt_ebsp_get_bit(&r))
+                skip_hevc_scaling_list_data(&r);
+            out_desc->pps.lists_modification_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+            out_desc->pps.log2_parallel_merge_level_minus2 = (uint8_t)vt_ebsp_get_ue(&r);
+            out_desc->pps.slice_segment_header_extension_present_flag = (uint8_t)vt_ebsp_get_bit(&r);
+        }
+    }
+
+    (void)vt_strip_inband_param_sets(true, lp_buf, &lp_len);
+    if (out_vcl_hvcc)
+        *out_vcl_hvcc = lp_buf;
+    else
+        free(lp_buf);
+    if (out_vcl_len)
+        *out_vcl_len = lp_len;
+}
+
+static bool run_apple_roundtrip_case(enum pipe_video_profile profile,
+                                     enum pipe_format pix_fmt,
+                                     const char *label)
+{
+    bool ok = false;
+    bool vt_inited = false;
+    bool is_hevc = vt_profile_is_hevc(profile);
+    CMVideoCodecType vt_codec = is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     struct virgl_video_callbacks cbs = {
         .decode_completed = rt_decode_completed_cb,
         .encode_upload_picture = rt_encode_upload_cb,
         .encode_completed = rt_encode_completed_cb,
     };
     struct virgl_video_create_codec_args enc_args = {
-        .profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+        .profile = profile,
         .entrypoint = PIPE_VIDEO_ENTRYPOINT_ENCODE,
         .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
-        .level = 41u,
+        .level = is_hevc ? 153u : 41u,
         .width = 128u,
         .height = 128u,
         .max_references = 2u,
     };
     struct virgl_video_create_codec_args dec_args = enc_args;
     struct virgl_video_create_buffer_args buf_args = {
-        .format = PIPE_FORMAT_NV12,
+        .format = pix_fmt,
         .width = 128u,
         .height = 128u,
         .interlaced = false,
     };
-    struct virgl_video_codec *enc_codec, *dec_codec;
-    struct virgl_video_buffer *src_buf, *dst_buf;
+    struct virgl_video_codec *enc_codec = NULL, *dec_codec = NULL;
+    struct virgl_video_buffer *src_buf = NULL, *dst_buf = NULL;
     union virgl_picture_desc enc_desc, dec_desc;
     uint8_t *vcl_avcc = NULL;
     size_t vcl_avcc_len = 0;
+    uint32_t dec_coded_w = 128u;
+    uint32_t dec_coded_h = 128u;
 
-    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) {
-        puts("SKIP: VTIsHardwareDecodeSupported(H264) unavailable on headless VM runner");
+    if (!VTIsHardwareDecodeSupported(vt_codec)) {
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but VTIsHardwareDecodeSupported returned false", out);
+        printf("SKIP: VTIsHardwareDecodeSupported(%s) unavailable on headless VM runner\n", label);
         return true;
     }
 
     memset(&rt_state, 0, sizeof(rt_state));
-    CHECK(virgl_video_init(-1, &cbs, 0u) == 0, "init virgl_video_vt for roundtrip");
+    CHECK_GOTO(virgl_video_init(-1, &cbs, 0u) == 0, "init virgl_video_vt for roundtrip", out);
+    vt_inited = true;
 
     enc_codec = virgl_video_create_codec(&enc_args);
     src_buf = virgl_video_create_buffer(&buf_args);
-    CHECK(enc_codec && src_buf, "create H.264 encoder and NV12 source buffer");
+    CHECK_GOTO(enc_codec && src_buf, "create encoder and source buffer", out);
 
     memset(&enc_desc, 0, sizeof(enc_desc));
-    enc_desc.h264_enc.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH;
-    enc_desc.h264_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
-    enc_desc.h264_enc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
-    enc_desc.h264_enc.rate_ctrl[0].target_bitrate = 2000000u;
-    enc_desc.h264_enc.rate_ctrl[0].frame_rate_num = 30u;
-    enc_desc.h264_enc.rate_ctrl[0].frame_rate_den = 1u;
-    enc_desc.h264_enc.pic_ctrl.enc_cabac_enable = 1u;
-    enc_desc.h264_enc.intra_idr_period = 30u;
-    enc_desc.h264_enc.quant_i_frames = 20u;
-    enc_desc.h264_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+    if (!is_hevc) {
+        enc_desc.h264_enc.base.profile = profile;
+        enc_desc.h264_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
+        enc_desc.h264_enc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+        enc_desc.h264_enc.rate_ctrl[0].target_bitrate = 2000000u;
+        enc_desc.h264_enc.rate_ctrl[0].frame_rate_num = 30u;
+        enc_desc.h264_enc.rate_ctrl[0].frame_rate_den = 1u;
+        enc_desc.h264_enc.pic_ctrl.enc_cabac_enable = 1u;
+        enc_desc.h264_enc.intra_idr_period = 30u;
+        enc_desc.h264_enc.quant_i_frames = 20u;
+        enc_desc.h264_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+    } else {
+        enc_desc.h265_enc.base.profile = profile;
+        enc_desc.h265_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
+        enc_desc.h265_enc.seq.pic_width_in_luma_samples = 128u;
+        enc_desc.h265_enc.seq.pic_height_in_luma_samples = 128u;
+        enc_desc.h265_enc.seq.intra_period = 30u;
+        enc_desc.h265_enc.rc.rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+        enc_desc.h265_enc.rc.target_bitrate = 2000000u;
+        enc_desc.h265_enc.rc.frame_rate_num = 30u;
+        enc_desc.h265_enc.rc.frame_rate_den = 1u;
+        enc_desc.h265_enc.rc.quant_i_frames = 20u;
+        enc_desc.h265_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+    }
 
-    CHECK(virgl_video_begin_frame(enc_codec, src_buf) == 0, "encode begin_frame");
-    CHECK(virgl_video_encode_bitstream(enc_codec, src_buf, &enc_desc) == 0, "encode_bitstream");
-    CHECK(virgl_video_end_frame(enc_codec, src_buf) == 0, "encode end_frame");
-    CHECK(rt_state.upload_called && rt_state.encoded_annexb && rt_state.encoded_len > 16u,
-          "VTCompressionSession produced Annex-B H.264 bitstream");
+    CHECK_GOTO(virgl_video_begin_frame(enc_codec, src_buf) == 0, "encode begin_frame", out);
+    CHECK_GOTO(virgl_video_encode_bitstream(enc_codec, src_buf, &enc_desc) == 0, "encode_bitstream", out);
+    CHECK_GOTO(virgl_video_end_frame(enc_codec, src_buf) == 0, "encode end_frame", out);
+    CHECK_GOTO(rt_state.upload_called && rt_state.encoded_annexb && rt_state.encoded_len > 16u,
+               "VTCompressionSession produced Annex-B bitstream", out);
 
-    uint32_t dec_coded_w = 128u;
-    uint32_t dec_coded_h = 128u;
     memset(&dec_desc, 0, sizeof(dec_desc));
-    populate_h264_desc_from_encoded_annexb(rt_state.encoded_annexb, rt_state.encoded_len,
-                                           &dec_desc.h264, &dec_coded_w, &dec_coded_h,
-                                           &vcl_avcc, &vcl_avcc_len);
-    CHECK(vcl_avcc && vcl_avcc_len > 4u, "extracted VCL IDR slice without encoder SPS/PPS");
+    if (!is_hevc) {
+        populate_h264_desc_from_encoded_annexb(rt_state.encoded_annexb, rt_state.encoded_len,
+                                               &dec_desc.h264, &dec_coded_w, &dec_coded_h,
+                                               &vcl_avcc, &vcl_avcc_len);
+        dec_desc.h264.base.profile = profile;
+    } else {
+        populate_hevc_desc_from_encoded_annexb(rt_state.encoded_annexb, rt_state.encoded_len,
+                                               profile, &dec_desc.h265,
+                                               &dec_coded_w, &dec_coded_h,
+                                               &vcl_avcc, &vcl_avcc_len);
+    }
+    CHECK_GOTO(vcl_avcc && vcl_avcc_len > 4u, "extracted VCL IDR slice without encoder parameter sets", out);
 
     dec_args.entrypoint = PIPE_VIDEO_ENTRYPOINT_BITSTREAM;
     dec_args.width = dec_coded_w;
@@ -1125,7 +1566,7 @@ static bool test_apple_videotoolbox_roundtrip(void)
     buf_args.width = dec_coded_w;
     buf_args.height = dec_coded_h;
     dst_buf = virgl_video_create_buffer(&buf_args);
-    CHECK(dec_codec && dst_buf, "create H.264 decoder and NV12 target buffer");
+    CHECK_GOTO(dec_codec && dst_buf, "create decoder and target buffer", out);
 
     {
         const void *slice_ptrs[16];
@@ -1139,44 +1580,66 @@ static bool test_apple_videotoolbox_roundtrip(void)
                             ((uint32_t)vcl_avcc[off + 2u] << 8) |
                             (uint32_t)vcl_avcc[off + 3u];
             const uint8_t *nalu = vcl_avcc + off + 4u;
+            bool is_vcl;
 
             off += 4u;
             if (nlen == 0 || nlen > vcl_avcc_len - off)
                 break;
             off += nlen;
-            if ((nalu[0] & 0x1fu) >= 1u && (nalu[0] & 0x1fu) <= 5u) {
+            if (!is_hevc)
+                is_vcl = (nalu[0] & 0x1fu) >= 1u && (nalu[0] & 0x1fu) <= 5u;
+            else
+                is_vcl = nlen >= 2u && (((nalu[0] >> 1) & 0x3fu) <= 31u);
+            if (is_vcl) {
                 slice_ptrs[num_slices] = nalu;
                 slice_sizes[num_slices] = nlen;
                 num_slices++;
             }
         }
 
-        CHECK(num_slices > 0, "found at least one VCL IDR slice NALU");
-        CHECK(virgl_video_begin_frame(dec_codec, dst_buf) == 0, "decode begin_frame");
-        CHECK(virgl_video_decode_bitstream(dec_codec, dst_buf, &dec_desc,
-                                           num_slices, slice_ptrs, slice_sizes) == 0,
-              "decode_bitstream raw VCL IDR slice");
-        CHECK(virgl_video_end_frame(dec_codec, dst_buf) == 0, "decode end_frame");
+        CHECK_GOTO(num_slices > 0, "found at least one VCL IDR slice NALU", out);
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst_buf) == 0, "decode begin_frame", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst_buf, &dec_desc,
+                                                num_slices, slice_ptrs, slice_sizes) == 0,
+                   "decode_bitstream raw VCL IDR slice", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_buf) == 0, "decode end_frame", out);
     }
 
-    CHECK(rt_state.decode_called &&
-          rt_state.decoded_w == dec_coded_w && rt_state.decoded_h == dec_coded_h &&
-          rt_state.left_luma > 170u && rt_state.right_luma < 85u &&
-          rt_state.mid_cb >= 110u && rt_state.mid_cb <= 146u &&
-          rt_state.mid_cr >= 110u && rt_state.mid_cr <= 146u,
-          "VTDecompressionSession decoded synthesized SPS/PPS + IDR slice with accurate NV12 pixels");
+    CHECK_GOTO(rt_state.decode_called &&
+               rt_state.decoded_w == dec_coded_w && rt_state.decoded_h == dec_coded_h &&
+               rt_state.left_luma > 170u && rt_state.right_luma < 85u &&
+               rt_state.mid_cb >= 110u && rt_state.mid_cb <= 146u &&
+               rt_state.mid_cr >= 110u && rt_state.mid_cr <= 146u,
+               "VTDecompressionSession decoded synthesized param sets + IDR slice with accurate pixels", out);
 
+    printf("PASS: hardware VTCompressionSession -> Annex-B -> synthesized param sets -> VTDecompressionSession 128x128 %s roundtrip\n",
+           label);
+    ok = true;
+out:
     free(vcl_avcc);
     free(rt_state.encoded_annexb);
     rt_state.encoded_annexb = NULL;
-    virgl_video_destroy_codec(dec_codec);
-    virgl_video_destroy_buffer(dst_buf);
-    virgl_video_destroy_codec(enc_codec);
-    virgl_video_destroy_buffer(src_buf);
-    virgl_video_destroy();
+    if (dec_codec)
+        virgl_video_destroy_codec(dec_codec);
+    if (dst_buf)
+        virgl_video_destroy_buffer(dst_buf);
+    if (enc_codec)
+        virgl_video_destroy_codec(enc_codec);
+    if (src_buf)
+        virgl_video_destroy_buffer(src_buf);
+    if (vt_inited)
+        virgl_video_destroy();
+    return ok;
+}
 
-    puts("PASS: hardware VTCompressionSession -> Annex-B -> synthesized SPS/PPS -> VTDecompressionSession 128x128 NV12 roundtrip");
-    return true;
+static bool test_apple_videotoolbox_roundtrip(void)
+{
+    return run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+                                    PIPE_FORMAT_NV12, "H.264 Main NV12") &&
+           run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                    PIPE_FORMAT_NV12, "HEVC Main NV12") &&
+           run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
+                                    PIPE_FORMAT_P010, "HEVC Main10 P010");
 }
 #endif
 #endif

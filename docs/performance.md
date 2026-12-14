@@ -282,14 +282,7 @@ not sleep/wake, physical audio, or long-session certification.
 
 ### Video acceleration
 
-FFmpeg lists VA-API among its compiled methods, and initializing the guest's
-`/dev/dri/renderD128` VA-API device succeeds. Neither proves codec acceleration.
-Querying the actual VA-API 1.24 profiles returned only `VAProfileNone (-1)` with
-`VAEntrypointVideoProc (10)`, with no codec decode profiles. Those constants are
-defined in the [primary libva API](https://github.com/intel/libva/blob/master/va/va.h).
-`vainfo` was not installed; the check called libva's profile/entrypoint APIs directly instead.
-
-By default (`OMARCHY_QEMU_GPU_VIDEO=0`), QEMU leaves VirGL video off and hardware video decoding is unavailable through this VA-API path. Enabling the Beta **Video Acceleration** setting (`OMARCHY_QEMU_GPU_VIDEO=1`) turns on `virtio-gpu-gl-pci` video support and forwards guest H.264 and HEVC VA-API decoding and encoding through macOS VideoToolbox. Video playback CPU, dropped frames, and battery cost need separate measurements.
+By default (`OMARCHY_QEMU_GPU_VIDEO=0`), the guest VA-API device (`/dev/dri/renderD128`) exposes only `VAProfileNone` with no codec profiles, so video decoding and encoding run on the CPU. Enabling the Beta **Video Acceleration** setting (`OMARCHY_QEMU_GPU_VIDEO=1`) forwards guest H.264 and HEVC VA-API decoding and encoding through macOS VideoToolbox. Playback CPU, dropped frames, and battery cost need separate measurements.
 
 ### Verification and remaining work
 

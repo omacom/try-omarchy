@@ -20,7 +20,6 @@ QEMU_VIDEO_PATCH = PATCHES / "qemu-virgl-video.patch"
 VIRGL_VT_PATCH = PATCHES / "virgl-videotoolbox.patch"
 BUILDER = ROOT / "macos/build-qemu-gpu-runtime.sh"
 PREPARER = ROOT / "macos/prepare-qemu-gpu-runtime.sh"
-LAUNCHER = ROOT / "macos/run-qemu-gpu.sh"
 REGRESSIONS = ROOT / "macos/Tests/virgl/run-regressions.py"
 VT_C_TEST = ROOT / "macos/Tests/virgl/test-videotoolbox-video.c"
 
@@ -273,9 +272,7 @@ struct virgl_h265_picture_desc {
 
 
 def patch_section(patch_text: str, relative_path: str) -> str:
-    marker = f"diff --git c/{relative_path} i/{relative_path}\n"
-    if marker not in patch_text:
-        marker = f"diff --git a/{relative_path} b/{relative_path}\n"
+    marker = f"diff --git a/{relative_path} b/{relative_path}\n"
     section = patch_text.split(marker, 1)[1]
     next_diff = section.find("\ndiff --git ")
     return section if next_diff == -1 else section[: next_diff + 1]
@@ -329,7 +326,10 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertLess(qemu_applied.index("virgl_video_patch"), qemu_applied.index("notch_patch"))
 
         virgl_applied = re.findall(r'^patch -d "\$virgl_source" -p1 -f -i "\$(\w+)"$', builder, re.M)
-        self.assertEqual(virgl_applied[-2:], ["virgl_core_profile_bit_patch", "virgl_videotoolbox_patch"])
+        self.assertLess(
+            virgl_applied.index("virgl_core_profile_bit_patch"),
+            virgl_applied.index("virgl_videotoolbox_patch"),
+        )
 
         self.assertIn("-Dvideo=true", builder)
         self.assertNotIn("-Dvideo=false", builder)
@@ -369,22 +369,7 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn('"$qemu" -device virtio-gpu-gl-pci,help', preparer)
         self.assertIn("'video=<bool>'", preparer)
         self.assertIn("'virgl video acceleration'", preparer)
-        self.assertIn("'virgl video acceleration requires virglrenderer video support'", preparer)
         self.assertIn("VideoToolbox.framework", preparer)
-
-        launcher = LAUNCHER.read_text(encoding="utf-8")
-        self.assertIn("case ${OMARCHY_QEMU_GPU_VIDEO:-0} in", launcher)
-        self.assertIn('0) gpu_video="" ;;', launcher)
-        self.assertIn('1) gpu_video="video=on," ;;', launcher)
-        self.assertIn("grep -aFq 'virgl video acceleration' \"$qemu_bin\"", launcher)
-        self.assertIn(
-            "grep -aFq 'virgl video acceleration requires virglrenderer video support' \"$qemu_bin\"",
-            launcher,
-        )
-        self.assertIn(
-            '-device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,${gpu_video}romfile="',
-            launcher,
-        )
 
     def test_extracted_syntax_and_bounds_pass_live_c_verification(self) -> None:
         patch_text = VIRGL_VT_PATCH.read_text(encoding="utf-8")

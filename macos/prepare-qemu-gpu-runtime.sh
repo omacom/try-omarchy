@@ -468,8 +468,6 @@ verify_runtime_tree() {
     LC_ALL=C grep -aFq "$marker" "$qemu" || \
       die "relocated QEMU is missing the $marker integration hook"
   done
-  ! LC_ALL=C grep -aFq 'virgl video acceleration requires virglrenderer video support' "$qemu" || \
-    die "relocated QEMU was built without virglrenderer video support"
   virgl_links=$(otool -L "$root/lib/libvirglrenderer"*.dylib 2>&1) || \
     die "could not inspect libvirglrenderer dependencies"
   [[ $virgl_links == *VideoToolbox.framework* ]] || \

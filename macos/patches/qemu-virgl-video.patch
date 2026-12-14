@@ -23,17 +23,12 @@ index bd453f3..a292a03 100644
  #include <virglrenderer.h>
  
  /*
-@@ -1539,11 +1540,24 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+@@ -1539,11 +1540,19 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
              return -EINVAL;
          }
      }
 +    if (virtio_gpu_video_enabled(g->parent_obj.conf)) {
-+#ifdef VIRGL_RENDERER_USE_VIDEO
 +        flags |= VIRGL_RENDERER_USE_VIDEO;
-+#else
-+        error_report("virgl video acceleration requires virglrenderer video support");
-+        return -EINVAL;
-+#endif
 +    }
  #endif
  

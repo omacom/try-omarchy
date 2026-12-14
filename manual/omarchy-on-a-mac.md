@@ -30,7 +30,7 @@ Omarchy runs as it does on any computer. Try Omarchy connects it to your Mac in 
 ## Different from real hardware
 
 - **No suspend.** Omarchy hides Suspend and Hibernate. When the Mac sleeps, the VM pauses with it.
-- **Video decoding and encoding use the CPU** by default, so high-resolution playback can stutter. Turn on **Virtual Machine → Video Acceleration** (Beta) in the launcher to use macOS VideoToolbox for H.264 and HEVC decoding and encoding on the next launch.
+- **Video decoding and encoding use the CPU** by default, so high-resolution playback can stutter. Turn on **Virtual Machine → Video Acceleration** (Beta) in the launcher to use macOS VideoToolbox for H.264 and HEVC decoding and encoding in apps that use VA-API on the next launch.
 - **No Vulkan.** Apps that need it, such as Zed and Steam games, install but don't run.
 - **Some apps draw without the GPU.** Ghostty and Kitty use software rendering. They work, just with less acceleration.
 - **Nested virtualization is off.**

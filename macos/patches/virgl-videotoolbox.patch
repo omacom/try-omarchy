@@ -184,10 +184,10 @@ index e954559..1900dc3 100644
      struct virgl_video_dma_buf_plane {
 diff --git a/src/vrend/virgl_video_vt.c b/src/vrend/virgl_video_vt.c
 new file mode 100644
-index 0000000..7b7b5bd
+index 0000000..075f09c
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt.c
-@@ -0,0 +1,1530 @@
+@@ -0,0 +1,1551 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -216,8 +216,6 @@ index 0000000..7b7b5bd
 +#include "virgl_video_hw.h"
 +#include "virgl_video_vt_syntax.h"
 +#include "vrend_debug.h"
-+
-+#define VIRGL_VIDEO_VT_ALLOW_SW_CAPS (1u << 0)
 +
 +struct virgl_video_buffer {
 +    uint32_t id;
@@ -291,7 +289,6 @@ index 0000000..7b7b5bd
 +};
 +
 +static bool vt_initialized = false;
-+static unsigned int vt_init_flags = 0;
 +static struct virgl_video_callbacks *vt_callbacks = NULL;
 +static uint32_t vt_active_codecs = 0;
 +static uint32_t vt_active_buffers = 0;
@@ -367,6 +364,11 @@ index 0000000..7b7b5bd
 +    codec->last_vps_len = 0;
 +    codec->last_sps_len = 0;
 +    codec->last_pps_len = 0;
++    memset(&codec->hevc_rps, 0, sizeof(codec->hevc_rps));
++    free(codec->frame_avcc_buf);
++    codec->frame_avcc_buf = NULL;
++    codec->frame_avcc_len = 0;
++    codec->frame_avcc_cap = 0;
 +}
 +
 +static void vt_destroy_enc_session(struct virgl_video_codec *codec)
@@ -397,8 +399,8 @@ index 0000000..7b7b5bd
 +                     unsigned int flags)
 +{
 +    (void)drm_fd;
++    (void)flags;
 +    vt_callbacks = cbs;
-+    vt_init_flags = flags;
 +    vt_initialized = true;
 +    return 0;
 +}
@@ -406,7 +408,6 @@ index 0000000..7b7b5bd
 +void virgl_video_destroy(void)
 +{
 +    vt_initialized = false;
-+    vt_init_flags = 0;
 +    vt_callbacks = NULL;
 +}
 +
@@ -447,7 +448,6 @@ index 0000000..7b7b5bd
 +
 +int virgl_video_fill_caps(union virgl_caps *caps)
 +{
-+    bool allow_sw;
 +    bool h264_ok;
 +    bool hevc_ok;
 +
@@ -458,9 +458,8 @@ index 0000000..7b7b5bd
 +    if (!vt_initialized)
 +        return 0;
 +
-+    allow_sw = (vt_init_flags & VIRGL_VIDEO_VT_ALLOW_SW_CAPS) != 0;
-+    h264_ok = allow_sw || VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
-+    hevc_ok = allow_sw || VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
++    h264_ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
++    hevc_ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
 +
 +    if (h264_ok) {
 +        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE,
@@ -518,19 +517,12 @@ index 0000000..7b7b5bd
 +    if (vt_active_codecs >= VT_MAX_ACTIVE_CODECS)
 +        return NULL;
 +
-+    if (args->chroma_format != PIPE_VIDEO_CHROMA_FORMAT_420 &&
-+        args->chroma_format != PIPE_VIDEO_CHROMA_FORMAT_400 &&
-+        args->chroma_format != PIPE_VIDEO_CHROMA_FORMAT_NONE) {
-+        virgl_error("virgl_video_vt: create_codec unsupported chroma_format=%d\n",
-+                    (int)args->chroma_format);
-+        return NULL;
-+    }
-+
 +    if (!vt_validate_codec_args(args->profile, args->entrypoint,
-+                                VT_CHROMA_FORMAT_420,
++                                (uint32_t)args->chroma_format,
 +                                args->width, args->height)) {
-+        virgl_error("virgl_video_vt: create_codec rejected profile=%d ep=%d size=%ux%u\n",
-+                    (int)args->profile, (int)args->entrypoint, args->width, args->height);
++        virgl_error("virgl_video_vt: create_codec rejected profile=%d ep=%d chroma=%d size=%ux%u\n",
++                    (int)args->profile, (int)args->entrypoint,
++                    (int)args->chroma_format, args->width, args->height);
 +        return NULL;
 +    }
 +
@@ -655,6 +647,11 @@ index 0000000..7b7b5bd
 +        return -1;
 +
 +    if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM) {
++        if (codec->frame_avcc_cap > (4u * 1024u * 1024u)) {
++            free(codec->frame_avcc_buf);
++            codec->frame_avcc_buf = NULL;
++            codec->frame_avcc_cap = 0;
++        }
 +        codec->frame_avcc_len = 0;
 +        codec->frame_has_desc = false;
 +    } else if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
@@ -848,6 +845,7 @@ index 0000000..7b7b5bd
 +    struct vt_h264_param_sets h264_ps;
 +    struct vt_hevc_param_sets hevc_ps;
 +    bool vps_changed, sps_changed, pps_changed;
++    bool fmt_current = true;
 +    CMBlockBufferRef block_buf = NULL;
 +    CMSampleBufferRef sample_buf = NULL;
 +    struct vt_decode_frame_ctx *fctx = &codec->dec_frame_ctx;
@@ -962,6 +960,7 @@ index 0000000..7b7b5bd
 +            }
 +        } else {
 +            /* Keep the active session so mid-GOP DPB reference frames stay intact. */
++            fmt_current = false;
 +            if (vt_prepend_changed_param_sets(codec, is_hevc,
 +                                              vps_changed, vps_ptr, vps_len,
 +                                              sps_changed, sps_ptr, sps_len,
@@ -973,14 +972,6 @@ index 0000000..7b7b5bd
 +    }
 +
 +    CFRelease(new_fmt);
-+
-+    if (vps_len > 0 && vps_len <= sizeof(codec->last_vps))
-+        memcpy(codec->last_vps, vps_ptr, vps_len);
-+    codec->last_vps_len = vps_len;
-+    memcpy(codec->last_sps, sps_ptr, sps_len);
-+    codec->last_sps_len = sps_len;
-+    memcpy(codec->last_pps, pps_ptr, pps_len);
-+    codec->last_pps_len = pps_len;
 +
 +    status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,
 +                                                NULL,
@@ -1044,6 +1035,15 @@ index 0000000..7b7b5bd
 +
 +    if (status == kVTVideoDecoderReferenceMissingErr ||
 +        cb_status == kVTVideoDecoderReferenceMissingErr) {
++        if (fmt_current) {
++            if (vps_len > 0 && vps_len <= sizeof(codec->last_vps))
++                memcpy(codec->last_vps, vps_ptr, vps_len);
++            codec->last_vps_len = vps_len;
++            memcpy(codec->last_sps, sps_ptr, sps_len);
++            codec->last_sps_len = sps_len;
++            memcpy(codec->last_pps, pps_ptr, pps_len);
++            codec->last_pps_len = pps_len;
++        }
 +        if (decoded_pb)
 +            CVPixelBufferRelease(decoded_pb);
 +        return 0;
@@ -1055,6 +1055,16 @@ index 0000000..7b7b5bd
 +        if (decoded_pb)
 +            CVPixelBufferRelease(decoded_pb);
 +        return -1;
++    }
++
++    if (fmt_current) {
++        if (vps_len > 0 && vps_len <= sizeof(codec->last_vps))
++            memcpy(codec->last_vps, vps_ptr, vps_len);
++        codec->last_vps_len = vps_len;
++        memcpy(codec->last_sps, sps_ptr, sps_len);
++        codec->last_sps_len = sps_len;
++        memcpy(codec->last_pps, pps_ptr, pps_len);
++        codec->last_pps_len = pps_len;
 +    }
 +
 +    {
@@ -1206,23 +1216,27 @@ index 0000000..7b7b5bd
 +    free(scratch);
 +}
 +
-+static void vt_set_prop(VTSessionRef session, CFStringRef key, CFTypeRef val,
-+                        const char *name)
++static OSStatus vt_set_prop(VTSessionRef session, CFStringRef key, CFTypeRef val,
++                            const char *name)
 +{
 +    OSStatus status = VTSessionSetProperty(session, key, val);
 +    if (status != noErr)
 +        virgl_warn("virgl_video_vt: VTSessionSetProperty(%s) failed (status=%d)\n",
 +                   name, (int)status);
++    return status;
 +}
 +
-+static void vt_set_int32_prop(VTSessionRef session, CFStringRef key, int32_t val,
-+                              const char *name)
++static OSStatus vt_set_int32_prop(VTSessionRef session, CFStringRef key, int32_t val,
++                                  const char *name)
 +{
 +    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &val);
++    OSStatus status = -1;
++
 +    if (num) {
-+        vt_set_prop(session, key, num, name);
++        status = vt_set_prop(session, key, num, name);
 +        CFRelease(num);
 +    }
++    return status;
 +}
 +
 +static void vt_set_f64_prop(VTSessionRef session, CFStringRef key, double val,
@@ -1233,6 +1247,36 @@ index 0000000..7b7b5bd
 +        vt_set_prop(session, key, num, name);
 +        CFRelease(num);
 +    }
++}
++
++static void vt_set_avg_and_limits(VTCompressionSessionRef session,
++                                  int32_t avg_i32,
++                                  uint32_t peak_bitrate)
++{
++    uint32_t peak = (peak_bitrate >= (uint32_t)avg_i32)
++        ? peak_bitrate
++        : ((uint32_t)avg_i32 * 2u);
++    int32_t peak_bytes = (int32_t)(CLAMP(peak, (uint32_t)avg_i32, 400000000u) / 8u);
++    double one_sec = 1.0;
++    CFNumberRef bytes_num;
++    CFNumberRef sec_num;
++
++    vt_set_int32_prop(session, kVTCompressionPropertyKey_AverageBitRate, avg_i32,
++                      "AverageBitRate");
++    bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &peak_bytes);
++    sec_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &one_sec);
++    if (bytes_num && sec_num) {
++        const void *items[2] = { bytes_num, sec_num };
++        CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, items, 2,
++                                          &kCFTypeArrayCallBacks);
++        if (limits) {
++            vt_set_prop(session, kVTCompressionPropertyKey_DataRateLimits,
++                        limits, "DataRateLimits");
++            CFRelease(limits);
++        }
++    }
++    vt_release_cf(bytes_num);
++    vt_release_cf(sec_num);
 +}
 +
 +static void vt_apply_rate_control(VTCompressionSessionRef session,
@@ -1246,40 +1290,18 @@ index 0000000..7b7b5bd
 +        uint32_t br = target_bitrate ? target_bitrate : 4000000u;
 +        int32_t br_i32 = (int32_t)CLAMP(br, 64000u, 200000000u);
 +
-+        vt_set_int32_prop(session, kVTCompressionPropertyKey_AverageBitRate, br_i32,
-+                          "AverageBitRate");
-+        vt_set_int32_prop(session, kVTCompressionPropertyKey_ConstantBitRate, br_i32,
-+                          "ConstantBitRate");
++        if (vt_set_int32_prop(session, kVTCompressionPropertyKey_ConstantBitRate, br_i32,
++                              "ConstantBitRate") != noErr) {
++            vt_set_avg_and_limits(session, br_i32, (uint32_t)br_i32);
++        }
 +    } else if (rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE ||
 +               rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE_SKIP ||
 +               (rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE &&
 +                target_bitrate > 0 && qp_i == 0)) {
 +        uint32_t avg = target_bitrate ? target_bitrate : 4000000u;
 +        int32_t avg_i32 = (int32_t)CLAMP(avg, 64000u, 200000000u);
-+        uint32_t peak = (peak_bitrate >= (uint32_t)avg_i32)
-+            ? peak_bitrate
-+            : ((uint32_t)avg_i32 * 2u);
-+        int32_t peak_bytes = (int32_t)(CLAMP(peak, (uint32_t)avg_i32, 400000000u) / 8u);
-+        double one_sec = 1.0;
-+        CFNumberRef bytes_num;
-+        CFNumberRef sec_num;
 +
-+        vt_set_int32_prop(session, kVTCompressionPropertyKey_AverageBitRate, avg_i32,
-+                          "AverageBitRate");
-+        bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &peak_bytes);
-+        sec_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &one_sec);
-+        if (bytes_num && sec_num) {
-+            const void *items[2] = { bytes_num, sec_num };
-+            CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, items, 2,
-+                                              &kCFTypeArrayCallBacks);
-+            if (limits) {
-+                vt_set_prop(session, kVTCompressionPropertyKey_DataRateLimits,
-+                            limits, "DataRateLimits");
-+                CFRelease(limits);
-+            }
-+        }
-+        vt_release_cf(bytes_num);
-+        vt_release_cf(sec_num);
++        vt_set_avg_and_limits(session, avg_i32, peak_bitrate);
 +    } else {
 +        uint32_t qp = (qp_i > 0 && qp_i <= 51u) ? qp_i : 26u;
 +        double quality = CLAMP((51.0 - (double)qp) / 51.0, 0.05, 1.0);
@@ -1395,14 +1417,13 @@ index 0000000..7b7b5bd
 +    if (codec->enc_session) {
 +        if (enc_w == codec->enc_width &&
 +            enc_h == codec->enc_height &&
-+            is_16bit == codec->enc_is_16bit) {
-+            if (rc_method != codec->enc_rc_method ||
-+                target_br != codec->enc_target_br ||
++            is_16bit == codec->enc_is_16bit &&
++            rc_method == codec->enc_rc_method) {
++            if (target_br != codec->enc_target_br ||
 +                peak_br != codec->enc_peak_br ||
 +                qp_i != codec->enc_qp_i) {
 +                vt_apply_rate_control(codec->enc_session, rc_method,
 +                                      target_br, peak_br, qp_i);
-+                codec->enc_rc_method = rc_method;
 +                codec->enc_target_br = target_br;
 +                codec->enc_peak_br = peak_br;
 +                codec->enc_qp_i = qp_i;
@@ -1720,10 +1741,10 @@ index 0000000..7b7b5bd
 +}
 diff --git a/src/vrend/virgl_video_vt_syntax.c b/src/vrend/virgl_video_vt_syntax.c
 new file mode 100644
-index 0000000..3b3af6c
+index 0000000..cb2f0be
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.c
-@@ -0,0 +1,1715 @@
+@@ -0,0 +1,1756 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -2643,9 +2664,11 @@ index 0000000..3b3af6c
 +        }
 +    }
 +
-+    frame_mbs_only = (desc->field_pic_flag || sps->mb_adaptive_frame_field_flag)
-+        ? 0u
-+        : 1u;
++    frame_mbs_only = (sps->frame_mbs_only_flag &&
++                      !desc->field_pic_flag &&
++                      !sps->mb_adaptive_frame_field_flag)
++        ? 1u
++        : 0u;
 +    map_unit_h = frame_mbs_only ? 16u : 32u;
 +    aligned_w = (codec_width + 15u) & ~15u;
 +    aligned_h = (codec_height + map_unit_h - 1u) & ~(map_unit_h - 1u);
@@ -2751,12 +2774,12 @@ index 0000000..3b3af6c
 +                             out->sps, sizeof(out->sps), &out->sps_len) != 0)
 +        return -1;
 +
-+    l0_active = desc->num_ref_idx_l0_active_minus1
-+        ? desc->num_ref_idx_l0_active_minus1
-+        : pps->num_ref_idx_l0_default_active_minus1;
-+    l1_active = desc->num_ref_idx_l1_active_minus1
-+        ? desc->num_ref_idx_l1_active_minus1
-+        : pps->num_ref_idx_l1_default_active_minus1;
++    l0_active = pps->num_ref_idx_l0_default_active_minus1
++        ? pps->num_ref_idx_l0_default_active_minus1
++        : desc->num_ref_idx_l0_active_minus1;
++    l1_active = pps->num_ref_idx_l1_default_active_minus1
++        ? pps->num_ref_idx_l1_default_active_minus1
++        : desc->num_ref_idx_l1_active_minus1;
 +    l0_active = clamp_u32(l0_active, 0u, 31u);
 +    l1_active = clamp_u32(l1_active, 0u, 31u);
 +
@@ -2810,13 +2833,15 @@ index 0000000..3b3af6c
 +    return 0;
 +}
 +
-+int vt_parse_hevc_first_vcl_slice(const uint8_t *hvcc_data,
-+                                  size_t hvcc_len,
-+                                  const struct virgl_h265_picture_desc *desc,
-+                                  uint32_t *out_pps_id,
-+                                  bool *out_is_irap,
-+                                  bool *out_st_rps_in_sps,
-+                                  uint32_t *out_st_rps_idx)
++static int parse_hevc_first_vcl_slice_ex(const uint8_t *hvcc_data,
++                                         size_t hvcc_len,
++                                         const struct virgl_h265_picture_desc *desc,
++                                         uint32_t *out_pps_id,
++                                         bool *out_is_irap,
++                                         bool *out_st_rps_in_sps,
++                                         uint32_t *out_st_rps_idx,
++                                         bool *out_explicit_rps_pred,
++                                         uint32_t *out_explicit_ref_rps_idx)
 +{
 +    size_t offset = 0;
 +
@@ -2828,6 +2853,10 @@ index 0000000..3b3af6c
 +        *out_st_rps_in_sps = false;
 +    if (out_st_rps_idx)
 +        *out_st_rps_idx = 0;
++    if (out_explicit_rps_pred)
++        *out_explicit_rps_pred = false;
++    if (out_explicit_ref_rps_idx)
++        *out_explicit_ref_rps_idx = 0;
 +    if (!hvcc_data || hvcc_len < 7u)
 +        return -1;
 +
@@ -2891,6 +2920,19 @@ index 0000000..3b3af6c
 +                            if (out_st_rps_idx)
 +                                *out_st_rps_idx = rps_idx;
 +                        }
++                    } else if (!r.eof && sps_flag == 0u && num_st_rps > 0) {
++                        uint32_t inter_pred = vt_ebsp_get_bit(&r);
++                        if (!r.eof && inter_pred == 1u) {
++                            uint32_t delta_idx_minus1 = vt_ebsp_get_ue(&r);
++                            if (out_explicit_rps_pred)
++                                *out_explicit_rps_pred = true;
++                            if (r.eof || delta_idx_minus1 >= num_st_rps) {
++                                if (out_explicit_ref_rps_idx)
++                                    *out_explicit_ref_rps_idx = num_st_rps;
++                            } else if (out_explicit_ref_rps_idx) {
++                                *out_explicit_ref_rps_idx = num_st_rps - 1u - delta_idx_minus1;
++                            }
++                        }
 +                    }
 +                }
 +            }
@@ -2900,6 +2942,20 @@ index 0000000..3b3af6c
 +    }
 +
 +    return -1;
++}
++
++int vt_parse_hevc_first_vcl_slice(const uint8_t *hvcc_data,
++                                  size_t hvcc_len,
++                                  const struct virgl_h265_picture_desc *desc,
++                                  uint32_t *out_pps_id,
++                                  bool *out_is_irap,
++                                  bool *out_st_rps_in_sps,
++                                  uint32_t *out_st_rps_idx)
++{
++    return parse_hevc_first_vcl_slice_ex(hvcc_data, hvcc_len, desc,
++                                         out_pps_id, out_is_irap,
++                                         out_st_rps_in_sps, out_st_rps_idx,
++                                         NULL, NULL);
 +}
 +
 +struct hevc_poc_entry {
@@ -3147,6 +3203,8 @@ index 0000000..3b3af6c
 +    bool is_irap = false;
 +    bool st_rps_in_sps = false;
 +    uint32_t st_rps_idx = 0;
++    bool explicit_rps_pred = false;
++    uint32_t explicit_ref_rps_idx = 0;
 +    bool is_main10;
 +    uint8_t level_idc;
 +    uint32_t num_st_rps;
@@ -3164,15 +3222,20 @@ index 0000000..3b3af6c
 +    sps = &desc->pps.sps;
 +    pps = &desc->pps;
 +
++    if (sps->long_term_ref_pics_present_flag && sps->num_long_term_ref_pics_sps > 0)
++        return -1;
++
 +    if (!rps_state) {
 +        memset(&local_rps, 0, sizeof(local_rps));
 +        rps_state = &local_rps;
 +    }
 +
 +    if (hvcc_data && hvcc_len >= 7u) {
-+        (void)vt_parse_hevc_first_vcl_slice(hvcc_data, hvcc_len, desc,
++        (void)parse_hevc_first_vcl_slice_ex(hvcc_data, hvcc_len, desc,
 +                                            &slice_pps_id, &is_irap,
-+                                            &st_rps_in_sps, &st_rps_idx);
++                                            &st_rps_in_sps, &st_rps_idx,
++                                            &explicit_rps_pred,
++                                            &explicit_ref_rps_idx);
 +    } else {
 +        is_irap = (desc->IDRPicFlag || desc->RAPPicFlag);
 +        if (!desc->IDRPicFlag && sps->num_short_term_ref_pic_sets > 0 &&
@@ -3184,6 +3247,11 @@ index 0000000..3b3af6c
 +    }
 +
 +    num_st_rps = clamp_u32(sps->num_short_term_ref_pic_sets, 0u, 64u);
++    if (explicit_rps_pred &&
++        (explicit_ref_rps_idx >= num_st_rps ||
++         explicit_ref_rps_idx >= 64u ||
++         !rps_state->sets[explicit_ref_rps_idx].valid))
++        return -1;
 +    if (st_rps_in_sps && st_rps_idx < num_st_rps && st_rps_idx < 64u) {
 +        struct vt_hevc_st_rps new_rps;
 +
@@ -3347,14 +3415,8 @@ index 0000000..3b3af6c
 +        write_hevc_st_rps(&w, i, &rps_state->sets[i]);
 +
 +    vt_rbsp_put_bit(&w, sps->long_term_ref_pics_present_flag ? 1u : 0u);
-+    if (sps->long_term_ref_pics_present_flag) {
-+        uint32_t num_lt = clamp_u32(sps->num_long_term_ref_pics_sps, 0u, 32u);
-+        vt_rbsp_put_ue(&w, num_lt);
-+        for (uint32_t i = 0; i < num_lt; i++) {
-+            vt_rbsp_put_u(&w, 0u, poc_lsb_minus4 + 4u);
-+            vt_rbsp_put_bit(&w, 0u);
-+        }
-+    }
++    if (sps->long_term_ref_pics_present_flag)
++        vt_rbsp_put_ue(&w, 0u);
 +
 +    vt_rbsp_put_bit(&w, sps->sps_temporal_mvp_enabled_flag ? 1u : 0u);
 +    vt_rbsp_put_bit(&w, sps->strong_intra_smoothing_enabled_flag ? 1u : 0u);
@@ -3657,7 +3719,7 @@ index 02dfdfd..779fa0c 100644
  
     vrend_destroy_context(vrend_state.ctx0);
 diff --git a/src/vrend/vrend_video.c b/src/vrend/vrend_video.c
-index 57341d8..18e1c05 100644
+index 57341d8..3de8a96 100644
 --- a/src/vrend/vrend_video.c
 +++ b/src/vrend/vrend_video.c
 @@ -66,6 +66,15 @@
@@ -3676,7 +3738,19 @@ index 57341d8..18e1c05 100644
  #include "virgl_video.h"
  #include "virgl_video_hw.h"
  
-@@ -95,7 +104,9 @@ struct vrend_video_plane {
+@@ -85,8 +94,9 @@ struct vrend_video_context {
+ struct vrend_video_codec {
+     struct virgl_video_codec *codec;
+     uint32_t handle;
+-    struct vrend_resource *feed_res;    /* encoding feedback */
+-    struct vrend_resource *dest_res;    /* encoding coded buffer */
++    uint32_t feed_handle;
++    uint32_t dest_handle;
++    bool has_encode_handles;
+     struct vrend_video_context *ctx;
+     struct list_head head;
+ };
+@@ -95,7 +105,9 @@ struct vrend_video_plane {
      uint32_t res_handle;
      GLuint texture;         /* texture for temporary use */
      GLuint framebuffer;     /* framebuffer for temporary use */
@@ -3686,7 +3760,7 @@ index 57341d8..18e1c05 100644
  };
  
  struct vrend_video_buffer {
-@@ -104,6 +115,9 @@ struct vrend_video_buffer {
+@@ -104,6 +116,9 @@ struct vrend_video_buffer {
      uint32_t handle;
      struct vrend_video_context *ctx;
      struct list_head head;
@@ -3696,7 +3770,7 @@ index 57341d8..18e1c05 100644
  
      uint32_t num_planes;
      struct vrend_video_plane planes[3];
-@@ -146,6 +160,615 @@ static struct vrend_video_buffer *get_video_buffer(
+@@ -146,6 +161,617 @@ static struct vrend_video_buffer *get_video_buffer(
  }
  
  
@@ -4106,10 +4180,11 @@ index 57341d8..18e1c05 100644
 +                GLint dy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
 +                GLint dy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
 +
++                while (glGetError() != GL_NO_ERROR) {}
 +                glBlitFramebuffer(0, 0, copy_w, copy_h,
 +                                  0, dy0, copy_w, dy1,
 +                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
-+                blitted = true;
++                blitted = (glGetError() == GL_NO_ERROR);
 +            }
 +
 +            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -4273,10 +4348,11 @@ index 57341d8..18e1c05 100644
 +                GLint sy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
 +                GLint sy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
 +
++                while (glGetError() != GL_NO_ERROR) {}
 +                glBlitFramebuffer(0, sy0, copy_w, sy1,
 +                                  0, 0, copy_w, copy_h,
 +                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
-+                blitted = true;
++                blitted = (glGetError() == GL_NO_ERROR);
 +            }
 +
 +            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -4312,7 +4388,7 @@ index 57341d8..18e1c05 100644
  static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
                                         const struct virgl_video_dma_buf *dmabuf)
  {
-@@ -268,6 +891,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
+@@ -268,6 +894,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
  
      return 0;
  }
@@ -4320,7 +4396,7 @@ index 57341d8..18e1c05 100644
  
  
  static void vrend_video_decode_completed(
-@@ -293,6 +917,107 @@ static void vrend_video_enocde_upload_picture(
+@@ -293,6 +920,107 @@ static void vrend_video_enocde_upload_picture(
      sync_video_buffer_to_dmabuf(buf, dmabuf);
  }
  
@@ -4428,7 +4504,7 @@ index 57341d8..18e1c05 100644
  static void vrend_video_encode_completed(
                                  struct virgl_video_codec *codec,
                                  const struct virgl_video_dma_buf *src_buf,
-@@ -301,8 +1026,10 @@ static void vrend_video_encode_completed(
+@@ -301,49 +1029,117 @@ static void vrend_video_encode_completed(
                                  const void * const *coded_bufs,
                                  const unsigned *coded_sizes)
  {
@@ -4438,10 +4514,28 @@ index 57341d8..18e1c05 100644
 +    size_t total_coded_size = 0;
 +    size_t dest_cap, iov_cap, fb_size;
 +    bool valid = true;
++    uint32_t dest_handle, feed_handle;
++    struct vrend_resource *dest_res, *feed_res;
      struct virgl_video_encode_feedback feedback;
      struct vrend_video_codec *cdc = vrend_video_codec(codec);
  
-@@ -314,33 +1041,89 @@ static void vrend_video_encode_completed(
+     (void)src_buf;
+     (void)ref_buf;
+ 
+-    if (!cdc->dest_res || !cdc->feed_res)
++    if (!cdc->has_encode_handles)
++        return;
++
++    dest_handle = cdc->dest_handle;
++    feed_handle = cdc->feed_handle;
++    cdc->dest_handle = 0;
++    cdc->feed_handle = 0;
++    cdc->has_encode_handles = false;
++
++    dest_res = vrend_renderer_ctx_res_lookup(cdc->ctx->ctx, dest_handle);
++    feed_res = vrend_renderer_ctx_res_lookup(cdc->ctx->ctx, feed_handle);
++    if (!dest_res || !feed_res)
+         return;
  
      memset(&feedback, 0, sizeof(feedback));
  
@@ -4485,42 +4579,44 @@ index 57341d8..18e1c05 100644
 -    vrend_write_to_iovec(cdc->feed_res->iov, cdc->feed_res->num_iovs,
 -                         0, (char *)(&feedback),
 -                         MIN2(cdc->feed_res->base.width0, sizeof(feedback)));
-+    bool has_iov = (cdc->dest_res->iov != NULL && cdc->dest_res->num_iovs > 0);
-+    dest_cap = cdc->dest_res->base.width0;
++    bool has_iov = (dest_res->iov != NULL && dest_res->num_iovs > 0);
++    dest_cap = dest_res->base.width0;
 +    iov_cap = has_iov
-+        ? vrend_get_iovec_size(cdc->dest_res->iov, cdc->dest_res->num_iovs)
++        ? vrend_get_iovec_size(dest_res->iov, dest_res->num_iovs)
 +        : 0;
 +    if (has_iov && iov_cap < dest_cap)
 +        dest_cap = iov_cap;
-+
+ 
+-    cdc->dest_res = NULL;
+-    cdc->feed_res = NULL;
 +    if (!valid || total_coded_size == 0 || total_coded_size > dest_cap ||
 +        total_coded_size > UINT32_MAX) {
 +        virgl_error("vrend_video_encode_completed: invalid/oversized coded output (valid=%d size=%zu dest_cap=%zu iov_cap=%zu bits=0x%x)\n",
-+                    valid ? 1 : 0, total_coded_size, dest_cap, iov_cap, cdc->dest_res->storage_bits);
++                    valid ? 1 : 0, total_coded_size, dest_cap, iov_cap, dest_res->storage_bits);
 +        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
 +        feedback.coded_size = 0;
 +    } else {
 +        bool wrote_any = false;
 +
-+        if (has_iov || cdc->dest_res->ptr) {
++        if (has_iov || dest_res->ptr) {
 +            size_t offset = 0;
 +            for (i = 0; i < num_coded_bufs; i++) {
 +                if (coded_sizes[i] == 0)
 +                    continue;
 +                if (has_iov) {
-+                    vrend_write_to_iovec(cdc->dest_res->iov, cdc->dest_res->num_iovs,
++                    vrend_write_to_iovec(dest_res->iov, dest_res->num_iovs,
 +                                         offset, (const char *)coded_bufs[i],
 +                                         coded_sizes[i]);
 +                }
-+                if (cdc->dest_res->ptr)
-+                    memcpy(cdc->dest_res->ptr + offset, coded_bufs[i], coded_sizes[i]);
++                if (dest_res->ptr)
++                    memcpy(dest_res->ptr + offset, coded_bufs[i], coded_sizes[i]);
 +                offset += coded_sizes[i];
 +            }
 +            wrote_any = true;
 +        }
 +
-+        if (has_bit(cdc->dest_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
-+            if (write_gl_buffer_slices(cdc->dest_res, num_coded_bufs,
++        if (has_bit(dest_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++            if (write_gl_buffer_slices(dest_res, num_coded_bufs,
 +                                       coded_bufs, coded_sizes, total_coded_size))
 +                wrote_any = true;
 +        }
@@ -4530,32 +4626,32 @@ index 57341d8..18e1c05 100644
 +            feedback.coded_size = (uint32_t)total_coded_size;
 +        } else {
 +            virgl_error("vrend_video_encode_completed: no writable backing store (target=0x%x gl_id=%u size=%zu bits=0x%x)\n",
-+                        cdc->dest_res->target, cdc->dest_res->gl_id,
-+                        total_coded_size, cdc->dest_res->storage_bits);
++                        dest_res->target, dest_res->gl_id,
++                        total_coded_size, dest_res->storage_bits);
 +            feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
 +            feedback.coded_size = 0;
 +        }
 +    }
 +
-+    fb_size = MIN2((size_t)cdc->feed_res->base.width0, sizeof(feedback));
++    fb_size = MIN2((size_t)feed_res->base.width0, sizeof(feedback));
 +    if (fb_size > 0) {
-+        if (cdc->feed_res->iov && cdc->feed_res->num_iovs > 0) {
-+            vrend_write_to_iovec(cdc->feed_res->iov, cdc->feed_res->num_iovs,
++        if (feed_res->iov && feed_res->num_iovs > 0) {
++            vrend_write_to_iovec(feed_res->iov, feed_res->num_iovs,
 +                                 0, (const char *)&feedback, fb_size);
 +        }
-+        if (cdc->feed_res->ptr)
-+            memcpy(cdc->feed_res->ptr, &feedback, fb_size);
-+        if (has_bit(cdc->feed_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++        if (feed_res->ptr)
++            memcpy(feed_res->ptr, &feedback, fb_size);
++        if (has_bit(feed_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
 +            const void *fb_ptrs[1] = { &feedback };
 +            unsigned fb_sizes[1] = { (unsigned)fb_size };
 +
-+            (void)write_gl_buffer_slices(cdc->feed_res, 1u, fb_ptrs, fb_sizes, fb_size);
++            (void)write_gl_buffer_slices(feed_res, 1u, fb_ptrs, fb_sizes, fb_size);
 +        }
 +    }
+ }
  
-     cdc->dest_res = NULL;
-     cdc->feed_res = NULL;
-@@ -354,8 +1137,10 @@ static struct virgl_video_callbacks video_callbacks = {
+ static struct virgl_video_callbacks video_callbacks = {
+@@ -354,8 +1150,10 @@ static struct virgl_video_callbacks video_callbacks = {
  
  int vrend_video_init(int drm_fd)
  {
@@ -4566,7 +4662,7 @@ index 57341d8..18e1c05 100644
  
      return virgl_video_init(drm_fd, &video_callbacks, 0);
  }
-@@ -367,6 +1152,10 @@ void vrend_video_fini(void)
+@@ -367,6 +1165,10 @@ void vrend_video_fini(void)
  
  int vrend_video_fill_caps(union virgl_caps *caps)
  {
@@ -4577,7 +4673,7 @@ index 57341d8..18e1c05 100644
      return virgl_video_fill_caps(caps);
  }
  
-@@ -395,7 +1184,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
+@@ -395,7 +1197,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
          entrypoint > PIPE_VIDEO_ENTRYPOINT_ENCODE)
          return -1;
  
@@ -4586,7 +4682,7 @@ index 57341d8..18e1c05 100644
          return -1;
  
      if (!width || !height)
-@@ -483,8 +1272,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -483,8 +1285,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          return -1;
      }
  
@@ -4599,16 +4695,15 @@ index 57341d8..18e1c05 100644
  
      for (i = 0, buf->num_planes = 0;
           i < num_res && buf->num_planes < ARRAY_SIZE(buf->planes); i++) {
-@@ -496,12 +1289,16 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -495,6 +1301,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+         plane = &buf->planes[buf->num_planes++];
          plane->res_handle = res_handles[i];
          glGenFramebuffers(1, &plane->framebuffer);
-         glGenTextures(1, &plane->texture);
 +#ifndef __APPLE__
-+        /* Binding a texture ID to GL_TEXTURE_2D permanently prevents rebinding
-+         * it to GL_TEXTURE_RECTANGLE for CGLTexImageIOSurface2D on OpenGL 4.1 Core. */
+         glGenTextures(1, &plane->texture);
          glBindTexture(GL_TEXTURE_2D, plane->texture);
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+@@ -502,6 +1309,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
          glBindTexture(GL_TEXTURE_2D, 0);
@@ -4616,7 +4711,7 @@ index 57341d8..18e1c05 100644
      }
  
      buf->handle = handle;
-@@ -524,11 +1321,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
+@@ -524,11 +1332,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
      for (i = 0; i < buf->num_planes; i++) {
          plane = &buf->planes[i];
  
@@ -4624,9 +4719,8 @@ index 57341d8..18e1c05 100644
 +        if (plane->texture)
 +            glDeleteTextures(1, &plane->texture);
          glDeleteFramebuffers(1, &plane->framebuffer);
--        if (plane->egl_image == EGL_NO_IMAGE_KHR)
 +#ifndef __APPLE__
-+        if (plane->egl_image != EGL_NO_IMAGE_KHR)
+         if (plane->egl_image == EGL_NO_IMAGE_KHR)
              eglDestroyImageKHR(eglGetCurrentDisplay(), plane->egl_image);
 +#endif
      }
@@ -4637,7 +4731,7 @@ index 57341d8..18e1c05 100644
  
      virgl_video_destroy_buffer(buf->buffer);
  
-@@ -703,6 +1507,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -703,6 +1518,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
@@ -4647,7 +4741,7 @@ index 57341d8..18e1c05 100644
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
          modify_h265_picture_desc(cdc, tgt, &desc->h265);
          break;
-@@ -723,6 +1530,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -723,6 +1541,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
          modify_vp9_picture_desc(cdc, tgt, &desc->vp9);
          break;
      case PIPE_VIDEO_PROFILE_AV1_MAIN:
@@ -4655,7 +4749,7 @@ index 57341d8..18e1c05 100644
          modify_av1_picture_desc(cdc, tgt, &desc->av1);
          break;
      default:
-@@ -730,6 +1538,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -730,6 +1549,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      }
  }
  
@@ -4664,7 +4758,7 @@ index 57341d8..18e1c05 100644
  int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   uint32_t cdc_handle,
                                   uint32_t tgt_handle,
-@@ -739,42 +1549,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -739,42 +1560,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   const uint32_t *buffer_sizes)
  {
      int err = -1;
@@ -4745,7 +4839,7 @@ index 57341d8..18e1c05 100644
          num_bs++;
      }
  
-@@ -792,5 +1625,10 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -792,6 +1636,11 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                             num_bs, (const void * const *)bs_buffers, bs_sizes);
  
  err:
@@ -4756,3 +4850,25 @@ index 57341d8..18e1c05 100644
 +    }
      free(bs_buffers);
      free(bs_sizes);
+ 
+@@ -837,10 +1686,17 @@ int vrend_video_encode_bitstream(struct vrend_video_context *ctx,
+         return -1;
+     }
+ 
+-    cdc->feed_res = feed_res;
+-    cdc->dest_res = dest_res;
++    cdc->feed_handle = feed_handle;
++    cdc->dest_handle = dest_handle;
++    cdc->has_encode_handles = true;
+ 
+-    return virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
++    int ret = virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
++    if (ret != 0) {
++        cdc->feed_handle = 0;
++        cdc->dest_handle = 0;
++        cdc->has_encode_handles = false;
++    }
++    return ret;
+ }
+ 
+ int vrend_video_end_frame(struct vrend_video_context *ctx,

@@ -556,11 +556,6 @@ assert_contains "$output" "lacks hardware video acceleration"
 launch_env=(OMARCHY_QEMU_GPU_VIDEO=0)
 output=$(launch)
 assert_not_contains "$output" "video=on"
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration requires virglrenderer video support'
-launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
-output=$(launch) && fail "a QEMU built without virglrenderer video support was accepted"
-assert_contains "$output" "lacks hardware video acceleration"
-write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
 for video in 2 yes; do
   launch_env=(OMARCHY_QEMU_GPU_VIDEO="$video" OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
   output=$(launch) && fail "video acceleration $video was accepted"

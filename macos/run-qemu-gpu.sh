@@ -549,9 +549,15 @@ case ${OMARCHY_QEMU_GPU_VIDEO:-0} in
   *) fail "OMARCHY_QEMU_GPU_VIDEO must be 0 or 1" ;;
 esac
 if [[ -n $gpu_video ]]; then
-  if ! LC_ALL=C grep -aFq 'virgl video acceleration' "$qemu_bin" ||
-     LC_ALL=C grep -aFq 'virgl video acceleration requires virglrenderer video support' "$qemu_bin"; then
+  LC_ALL=C grep -aFq 'virgl video acceleration' "$qemu_bin" ||
     fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
+  if command -v otool >/dev/null 2>&1; then
+    for virgl_lib in "$resources_dir/runtime/lib"/libvirglrenderer*.dylib; do
+      [[ -f $virgl_lib ]] || continue
+      virgl_links=$(otool -L "$virgl_lib" 2>/dev/null) || virgl_links=""
+      [[ $virgl_links == *VideoToolbox.framework* ]] ||
+        fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
+    done
   fi
 fi
 
