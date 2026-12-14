@@ -4,8 +4,8 @@
 #include <string.h>
 #include "util/u_formats.h"
 #include "tgsi/tgsi_text.h"
-#include "vrend_shader.h"
-#include "vrend_strbuf.h"
+#include "vrend/vrend_shader.h"
+#include "vrend/vrend_strbuf.h"
 
 static bool translate_shader(const char *tgsi,
                              const struct vrend_shader_key *key,
