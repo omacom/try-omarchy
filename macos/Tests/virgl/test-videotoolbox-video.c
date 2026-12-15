@@ -521,7 +521,7 @@ static bool test_hevc_param_set_synthesis(void)
     desc.pps.sps.long_term_ref_pics_present_flag = 0;
     desc.pps.sps.num_long_term_ref_pics_sps = 0;
 
-    /* Explicit short-term RPS predicting from unpopulated SPS slot 0 must fail. */
+    /* Truncated explicit short-term RPS predicting from unpopulated SPS slot 0 must fail. */
     hvcc_len = 0;
     vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
     vt_rbsp_put_bit(&w, 1u);
@@ -534,19 +534,370 @@ static bool test_hevc_param_set_synthesis(void)
     vt_rbsp_trailing_bits(&w);
     CHECK_GOTO(vt_rbsp_to_ebsp_nalu(slice_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
                                     slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
-               "build synthetic HEVC explicit-RPS-pred slice", out);
+               "build synthetic HEVC truncated explicit-RPS-pred slice", out);
     CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
                                             &hvcc_buf, &hvcc_len, &hvcc_cap,
                                             VT_MAX_BITSTREAM_BYTES) == 0,
-               "frame synthetic HEVC explicit-RPS-pred slice", out);
+               "frame synthetic HEVC truncated explicit-RPS-pred slice", out);
     CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
                                              PIPE_VIDEO_PROFILE_HEVC_MAIN,
                                              153u, 1920u, 1080u, 4u,
                                              hvcc_buf, hvcc_len,
                                              &rps_state, &ps) == -1,
-               "reject HEVC explicit short-term RPS predicting from unpopulated SPS slot", out);
+               "reject truncated HEVC explicit short-term RPS predicting from unpopulated SPS slot", out);
 
     puts("PASS: HEVC VPS/SPS/PPS synthesis handles slice_pps_id, deblocking control, explicit tiles, scaling lists, DPB st_ref_pic_set, and LTR/RPS validation");
+    ok = true;
+out:
+    free(hvcc_buf);
+    return ok;
+}
+
+static bool parse_synthesized_hevc_sps_st_rps(const uint8_t *sps_nalu,
+                                              size_t sps_len,
+                                              unsigned target_idx,
+                                              unsigned *out_n0,
+                                              unsigned *out_n1,
+                                              int64_t *out_s0,
+                                              int64_t *out_s1)
+{
+    struct vt_ebsp_reader r;
+    uint32_t chroma_idc, num_st_rps;
+
+    if (!sps_nalu || sps_len <= 2u)
+        return false;
+
+    vt_ebsp_reader_init(&r, sps_nalu + 2u, sps_len - 2u);
+    (void)vt_ebsp_get_u(&r, 4u);
+    (void)vt_ebsp_get_u(&r, 3u);
+    (void)vt_ebsp_get_bit(&r);
+    /* profile_tier_level(1, 0): 96 bits total */
+    (void)vt_ebsp_get_u(&r, 32u);
+    (void)vt_ebsp_get_u(&r, 32u);
+    (void)vt_ebsp_get_u(&r, 32u);
+    (void)vt_ebsp_get_ue(&r);
+    chroma_idc = vt_ebsp_get_ue(&r);
+    if (chroma_idc == 3u)
+        (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    if (vt_ebsp_get_bit(&r)) {
+        (void)vt_ebsp_get_ue(&r);
+        (void)vt_ebsp_get_ue(&r);
+        (void)vt_ebsp_get_ue(&r);
+        (void)vt_ebsp_get_ue(&r);
+    }
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    (void)vt_ebsp_get_ue(&r);
+    if (vt_ebsp_get_bit(&r))
+        return false;
+    (void)vt_ebsp_get_bit(&r);
+    (void)vt_ebsp_get_bit(&r);
+    if (vt_ebsp_get_bit(&r))
+        return false;
+
+    num_st_rps = vt_ebsp_get_ue(&r);
+    if (r.eof || target_idx >= num_st_rps)
+        return false;
+
+    for (unsigned idx = 0; idx <= target_idx; idx++) {
+        uint32_t n0, n1;
+        int64_t acc = 0;
+
+        if (idx > 0u && vt_ebsp_get_bit(&r) != 0u)
+            return false;
+        n0 = vt_ebsp_get_ue(&r);
+        n1 = vt_ebsp_get_ue(&r);
+        if (r.eof || n0 > 15u || n1 > 15u)
+            return false;
+
+        for (unsigned j = 0; j < n0; j++) {
+            uint32_t d_m1 = vt_ebsp_get_ue(&r);
+            (void)vt_ebsp_get_bit(&r);
+            acc -= (int64_t)d_m1 + 1;
+            if (idx == target_idx)
+                out_s0[j] = acc;
+        }
+        acc = 0;
+        for (unsigned j = 0; j < n1; j++) {
+            uint32_t d_m1 = vt_ebsp_get_ue(&r);
+            (void)vt_ebsp_get_bit(&r);
+            acc += (int64_t)d_m1 + 1;
+            if (idx == target_idx)
+                out_s1[j] = acc;
+        }
+        if (idx == target_idx) {
+            *out_n0 = n0;
+            *out_n1 = n1;
+        }
+    }
+
+    return !r.eof;
+}
+
+static bool test_hevc_inter_rps_reconstruction(void)
+{
+    bool ok = false;
+    uint8_t slice_rbsp[64];
+    uint8_t slice_ebsp[128];
+    size_t slice_ebsp_len = 0;
+    uint8_t *hvcc_buf = NULL;
+    size_t hvcc_len = 0, hvcc_cap = 0;
+    const uint8_t idr_hdr[2] = { (19u << 1), 0x01u };
+    const uint8_t trail_hdr[2] = { (1u << 1), 0x01u };
+    struct vt_rbsp_writer w;
+    struct virgl_h265_picture_desc desc;
+    struct vt_hevc_rps_state rps_state;
+    struct vt_hevc_param_sets ps;
+
+    memset(&desc, 0, sizeof(desc));
+    memset(&rps_state, 0, sizeof(rps_state));
+    desc.base.profile = PIPE_VIDEO_PROFILE_HEVC_MAIN;
+    desc.pps.sps.pic_width_in_luma_samples = 1280;
+    desc.pps.sps.pic_height_in_luma_samples = 720;
+    desc.pps.sps.chroma_format_idc = 1;
+    desc.pps.sps.log2_max_pic_order_cnt_lsb_minus4 = 4;
+    desc.pps.sps.sps_max_dec_pic_buffering_minus1 = 5;
+    desc.pps.sps.log2_min_luma_coding_block_size_minus3 = 0;
+    desc.pps.sps.log2_diff_max_min_luma_coding_block_size = 3;
+    desc.pps.sps.log2_min_transform_block_size_minus2 = 0;
+    desc.pps.sps.log2_diff_max_min_transform_block_size = 3;
+    desc.pps.sps.max_transform_hierarchy_depth_inter = 2;
+    desc.pps.sps.max_transform_hierarchy_depth_intra = 2;
+    desc.pps.sps.num_short_term_ref_pic_sets = 2;
+
+    /* Frame 1: IRAP (IDR_W_RADL) clears RPS state. */
+    desc.IDRPicFlag = 1;
+    desc.RAPPicFlag = 1;
+    desc.CurrPicOrderCntVal = 0;
+    vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_bit(&w, 0u);
+    vt_rbsp_put_ue(&w, 0u);
+    vt_rbsp_put_ue(&w, 2u);
+    vt_rbsp_trailing_bits(&w);
+    CHECK_GOTO(vt_rbsp_to_ebsp_nalu(idr_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                    slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+               "build synthetic HEVC IDR slice", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                            &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                            VT_MAX_BITSTREAM_BYTES) == 0,
+               "frame synthetic HEVC IDR slice", out);
+    memset(&rps_state, 0, sizeof(rps_state));
+    CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                             153u, 1280u, 720u, 5u,
+                                             hvcc_buf, hvcc_len,
+                                             &rps_state, &ps) == 0,
+               "synthesize HEVC param sets for IDR frame", out);
+    CHECK_GOTO(ps.is_irap, "IDR frame detected as IRAP", out);
+
+    /*
+     * Frame 2: Non-IRAP with short_term_ref_pic_set_sps_flag=0 and
+     * inter_ref_pic_set_prediction_flag=1 predicting from unseen SPS slot 0,
+     * with sign-crossing delta_rps = -4, a dropped slot (j=1), an StFoll ref
+     * (j=3, used=0, use_delta=1), and j=NumDeltaPocs kept (used=1).
+     */
+    {
+        static const uint8_t used_flags[5] = { 1u, 0u, 1u, 0u, 1u };
+        static const uint8_t use_delta[5] = { 1u, 0u, 1u, 1u, 1u };
+        const int64_t delta_rps = -4;
+        unsigned ref_n0 = 0, ref_n1 = 0;
+        int64_t ref_s0[15] = { 0 };
+        int64_t ref_s1[15] = { 0 };
+        int64_t fwd_dpoc[16] = { 0 };
+        uint8_t fwd_used[16] = { 0 };
+        unsigned fwd_cnt = 0;
+
+        desc.IDRPicFlag = 0;
+        desc.RAPPicFlag = 0;
+        desc.CurrPicOrderCntVal = 6;
+        desc.NumDeltaPocsOfRefRpsIdx = 4;
+        desc.ref[0] = 10u;
+        desc.PicOrderCntVal[0] = 0;
+        desc.ref[1] = 11u;
+        desc.PicOrderCntVal[1] = 2;
+        desc.ref[2] = 12u;
+        desc.PicOrderCntVal[2] = 4;
+        desc.ref[3] = 13u;
+        desc.PicOrderCntVal[3] = 8;
+        desc.NumPocStCurrBefore = 3;
+        desc.RefPicSetStCurrBefore[0] = 0;
+        desc.RefPicSetStCurrBefore[1] = 1;
+        desc.RefPicSetStCurrBefore[2] = 2;
+        desc.NumPocStCurrAfter = 0;
+
+        hvcc_len = 0;
+        vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
+        vt_rbsp_put_bit(&w, 1u);
+        vt_rbsp_put_ue(&w, 0u);
+        vt_rbsp_put_ue(&w, 1u);
+        vt_rbsp_put_u(&w, 6u, 8u);
+        vt_rbsp_put_bit(&w, 0u);
+        vt_rbsp_put_bit(&w, 1u);
+        vt_rbsp_put_ue(&w, 1u);
+        vt_rbsp_put_bit(&w, 1u);
+        vt_rbsp_put_ue(&w, 3u);
+        for (unsigned j = 0; j <= 4u; j++) {
+            vt_rbsp_put_bit(&w, used_flags[j]);
+            if (!used_flags[j])
+                vt_rbsp_put_bit(&w, use_delta[j]);
+        }
+        vt_rbsp_trailing_bits(&w);
+        CHECK_GOTO(vt_rbsp_to_ebsp_nalu(trail_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                        slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+                   "build synthetic HEVC inter-RPS-pred slice", out);
+        CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                                &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                                VT_MAX_BITSTREAM_BYTES) == 0,
+                   "frame synthetic HEVC inter-RPS-pred slice", out);
+
+        CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                                 PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                                 153u, 1280u, 720u, 5u,
+                                                 hvcc_buf, hvcc_len,
+                                                 &rps_state, &ps) == 0,
+                   "reconstruct unseen SPS slot 0 for HEVC inter-RPS prediction", out);
+        CHECK_GOTO(ps.st_rps_updated && ps.updated_st_rps_idx == 0u,
+                   "inter-RPS reconstruction marked SPS slot 0 updated", out);
+        CHECK_GOTO(parse_synthesized_hevc_sps_st_rps(ps.sps, ps.sps_len, 0u,
+                                                     &ref_n0, &ref_n1, ref_s0, ref_s1),
+                   "parse reconstructed SPS slot 0 from emitted SPS NALU", out);
+        CHECK_GOTO(ref_n0 + ref_n1 == desc.NumDeltaPocsOfRefRpsIdx,
+                   "reconstructed SPS slot 0 NumDeltaPocs matches NumDeltaPocsOfRefRpsIdx", out);
+
+        for (unsigned j = 0; j < ref_n0; j++) {
+            if (use_delta[j]) {
+                fwd_dpoc[fwd_cnt] = ref_s0[j] + delta_rps;
+                fwd_used[fwd_cnt] = used_flags[j];
+                fwd_cnt++;
+            }
+        }
+        for (unsigned j = 0; j < ref_n1; j++) {
+            if (use_delta[ref_n0 + j]) {
+                fwd_dpoc[fwd_cnt] = ref_s1[j] + delta_rps;
+                fwd_used[fwd_cnt] = used_flags[ref_n0 + j];
+                fwd_cnt++;
+            }
+        }
+        if (use_delta[ref_n0 + ref_n1]) {
+            fwd_dpoc[fwd_cnt] = delta_rps;
+            fwd_used[fwd_cnt] = used_flags[ref_n0 + ref_n1];
+            fwd_cnt++;
+        }
+
+        CHECK_GOTO(fwd_cnt == 4u, "forward inter-RPS prediction produced 4 refs", out);
+        {
+            static const int64_t expect_dpoc[4] = { -6, -4, -2, 2 };
+            static const uint8_t expect_used[4] = { 1u, 1u, 1u, 0u };
+
+            for (unsigned e = 0; e < 4u; e++) {
+                bool found = false;
+                for (unsigned f = 0; f < fwd_cnt; f++) {
+                    if (fwd_dpoc[f] == expect_dpoc[e] && fwd_used[f] == expect_used[e]) {
+                        found = true;
+                        break;
+                    }
+                }
+                CHECK_GOTO(found, "forward inter-RPS prediction reproduces exact curr_dPoc and used flag", out);
+            }
+        }
+    }
+
+    /* Frame 3: Directly select SPS slot 0 (short_term_ref_pic_set_sps_flag=1) and update it. */
+    memset(desc.ref, 0, sizeof(desc.ref));
+    memset(desc.PicOrderCntVal, 0, sizeof(desc.PicOrderCntVal));
+    desc.CurrPicOrderCntVal = 10;
+    desc.NumDeltaPocsOfRefRpsIdx = 0;
+    desc.ref[0] = 20u;
+    desc.PicOrderCntVal[0] = 8;
+    desc.ref[1] = 21u;
+    desc.PicOrderCntVal[1] = 6;
+    desc.NumPocStCurrBefore = 2;
+    desc.RefPicSetStCurrBefore[0] = 0;
+    desc.RefPicSetStCurrBefore[1] = 1;
+    desc.NumPocStCurrAfter = 0;
+
+    hvcc_len = 0;
+    vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_ue(&w, 0u);
+    vt_rbsp_put_ue(&w, 1u);
+    vt_rbsp_put_u(&w, 10u, 8u);
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_bit(&w, 0u);
+    vt_rbsp_trailing_bits(&w);
+    CHECK_GOTO(vt_rbsp_to_ebsp_nalu(trail_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                    slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+               "build synthetic HEVC direct SPS slot 0 slice", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                            &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                            VT_MAX_BITSTREAM_BYTES) == 0,
+               "frame synthetic HEVC direct SPS slot 0 slice", out);
+    CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                             153u, 1280u, 720u, 5u,
+                                             hvcc_buf, hvcc_len,
+                                             &rps_state, &ps) == 0,
+               "update SPS slot 0 from subsequent direct-SPS-RPS frame", out);
+    CHECK_GOTO(ps.st_rps_updated && ps.updated_st_rps_idx == 0u &&
+               rps_state.sets[0].valid &&
+               rps_state.sets[0].num_negative_pics == 2u &&
+               rps_state.sets[0].num_positive_pics == 0u &&
+               rps_state.sets[0].delta_poc_s0_minus1[0] == 1u &&
+               rps_state.sets[0].delta_poc_s0_minus1[1] == 1u,
+               "subsequent direct-SPS-RPS frame updated slot 0 accurately", out);
+
+    /* Frame 4: Malformed inconsistent inter-RPS frame (claims j=NumDeltaPocs kept, missing from DPB) must fail. */
+    memset(&rps_state, 0, sizeof(rps_state));
+    desc.CurrPicOrderCntVal = 10;
+    desc.NumDeltaPocsOfRefRpsIdx = 1;
+    desc.ref[0] = 30u;
+    desc.PicOrderCntVal[0] = 8;
+    desc.ref[1] = 0u;
+    desc.NumPocStCurrBefore = 1;
+    desc.RefPicSetStCurrBefore[0] = 0;
+
+    hvcc_len = 0;
+    vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_ue(&w, 0u);
+    vt_rbsp_put_ue(&w, 1u);
+    vt_rbsp_put_u(&w, 10u, 8u);
+    vt_rbsp_put_bit(&w, 0u);
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_ue(&w, 1u);
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_ue(&w, 4u);
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_put_bit(&w, 1u);
+    vt_rbsp_trailing_bits(&w);
+    CHECK_GOTO(vt_rbsp_to_ebsp_nalu(trail_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                    slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+               "build synthetic HEVC inconsistent inter-RPS slice", out);
+    CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                            &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                            VT_MAX_BITSTREAM_BYTES) == 0,
+               "frame synthetic HEVC inconsistent inter-RPS slice", out);
+    CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                             153u, 1280u, 720u, 5u,
+                                             hvcc_buf, hvcc_len,
+                                             &rps_state, &ps) == -1,
+               "reject malformed inconsistent HEVC inter-RPS frame", out);
+
+    puts("PASS: HEVC inter-RPS reconstruction handles unseen SPS slots after IRAP, direct slot updates, and malformed rejection");
     ok = true;
 out:
     free(hvcc_buf);
@@ -1652,6 +2003,7 @@ int main(void)
     ok = ok && test_rbsp_ebsp_roundtrip();
     ok = ok && test_h264_param_set_synthesis();
     ok = ok && test_hevc_param_set_synthesis();
+    ok = ok && test_hevc_inter_rps_reconstruction();
     ok = ok && test_framing_and_untrusted_bounds();
 #ifndef VT_SYNTAX_TEST_ONLY
     ok = ok && test_caps_and_resource_limits();

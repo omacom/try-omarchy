@@ -481,6 +481,7 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
                 "PASS: RBSP->EBSP 0x000003 emulation prevention and EBSP Exp-Golomb reader roundtrip",
                 "PASS: H.264 SPS/PPS synthesis",
                 "PASS: HEVC VPS/SPS/PPS synthesis",
+                "PASS: HEVC inter-RPS reconstruction",
                 "PASS: Annex-B <-> AVCC converters and untrusted-guest dimension/length validators",
             ):
                 self.assertIn(expected, result.stdout)

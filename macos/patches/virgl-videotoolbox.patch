@@ -167,10 +167,10 @@ index dc1e8cd..aeaac7b 100644
        return VAProfileNone;
     default:
 diff --git a/src/vrend/virgl_video.h b/src/vrend/virgl_video.h
-index e954559..1900dc3 100644
+index e954559..e873b72 100644
 --- a/src/vrend/virgl_video.h
 +++ b/src/vrend/virgl_video.h
-@@ -87,6 +87,11 @@ struct virgl_video_dma_buf {
+@@ -87,6 +87,12 @@ struct virgl_video_dma_buf {
      uint32_t width;
      uint32_t height;
      uint32_t flags;
@@ -178,16 +178,17 @@ index e954559..1900dc3 100644
 +    void *iosurface;
 +    enum pipe_format format;
 +    bool is_16bit;
++    int *upload_status;
 +#endif
  
      uint32_t num_planes;
      struct virgl_video_dma_buf_plane {
 diff --git a/src/vrend/virgl_video_vt.c b/src/vrend/virgl_video_vt.c
 new file mode 100644
-index 0000000..94e4545
+index 0000000..88534b6
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt.c
-@@ -0,0 +1,1563 @@
+@@ -0,0 +1,1573 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -378,6 +379,7 @@ index 0000000..94e4545
 +        CVPixelBufferRelease(codec->enc_pending_pb);
 +        codec->enc_pending_pb = NULL;
 +    }
++    codec->enc_has_desc = false;
 +    if (codec->enc_session) {
 +        VTCompressionSessionInvalidate(codec->enc_session);
 +        CFRelease(codec->enc_session);
@@ -1591,6 +1593,7 @@ index 0000000..94e4545
 +{
 +    CVPixelBufferRef pb;
 +    IOSurfaceRef ios;
++    int upload_status = -1;
 +
 +    if (!vt_initialized || !codec || !source || !desc)
 +        return -1;
@@ -1614,6 +1617,7 @@ index 0000000..94e4545
 +        CVPixelBufferRelease(codec->enc_pending_pb);
 +        codec->enc_pending_pb = NULL;
 +    }
++    codec->enc_has_desc = false;
 +
 +    pb = vt_alloc_encode_pixel_buffer(codec);
 +    if (!pb)
@@ -1640,11 +1644,18 @@ index 0000000..94e4545
 +    source->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(pb);
 +    source->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
 +    source->dmabuf.flags = VIRGL_VIDEO_DMABUF_WRITE_ONLY;
++    source->dmabuf.upload_status = &upload_status;
 +
 +    if (vt_callbacks && vt_callbacks->encode_upload_picture)
 +        vt_callbacks->encode_upload_picture(codec, &source->dmabuf);
 +
++    source->dmabuf.upload_status = NULL;
 +    source->dmabuf.iosurface = NULL;
++    if (upload_status != 0) {
++        CVPixelBufferRelease(pb);
++        return -1;
++    }
++
 +    codec->enc_desc = *desc;
 +    codec->enc_has_desc = true;
 +    codec->enc_pending_pb = pb;
@@ -1753,10 +1764,10 @@ index 0000000..94e4545
 +}
 diff --git a/src/vrend/virgl_video_vt_syntax.c b/src/vrend/virgl_video_vt_syntax.c
 new file mode 100644
-index 0000000..cb2f0be
+index 0000000..c017fe7
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.c
-@@ -0,0 +1,1756 @@
+@@ -0,0 +1,2093 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -2845,6 +2856,15 @@ index 0000000..cb2f0be
 +    return 0;
 +}
 +
++struct vt_hevc_inter_rps_pred {
++    bool parsed;
++    uint8_t delta_rps_sign;
++    uint32_t abs_delta_rps_minus1;
++    uint32_t num_delta_pocs;
++    uint8_t used_by_curr_pic_flag[16];
++    uint8_t use_delta_flag[16];
++};
++
 +static int parse_hevc_first_vcl_slice_ex(const uint8_t *hvcc_data,
 +                                         size_t hvcc_len,
 +                                         const struct virgl_h265_picture_desc *desc,
@@ -2853,7 +2873,8 @@ index 0000000..cb2f0be
 +                                         bool *out_st_rps_in_sps,
 +                                         uint32_t *out_st_rps_idx,
 +                                         bool *out_explicit_rps_pred,
-+                                         uint32_t *out_explicit_ref_rps_idx)
++                                         uint32_t *out_explicit_ref_rps_idx,
++                                         struct vt_hevc_inter_rps_pred *out_explicit_pred)
 +{
 +    size_t offset = 0;
 +
@@ -2869,6 +2890,8 @@ index 0000000..cb2f0be
 +        *out_explicit_rps_pred = false;
 +    if (out_explicit_ref_rps_idx)
 +        *out_explicit_ref_rps_idx = 0;
++    if (out_explicit_pred)
++        memset(out_explicit_pred, 0, sizeof(*out_explicit_pred));
 +    if (!hvcc_data || hvcc_len < 7u)
 +        return -1;
 +
@@ -2941,8 +2964,28 @@ index 0000000..cb2f0be
 +                            if (r.eof || delta_idx_minus1 >= num_st_rps) {
 +                                if (out_explicit_ref_rps_idx)
 +                                    *out_explicit_ref_rps_idx = num_st_rps;
-+                            } else if (out_explicit_ref_rps_idx) {
-+                                *out_explicit_ref_rps_idx = num_st_rps - 1u - delta_idx_minus1;
++                            } else {
++                                if (out_explicit_ref_rps_idx)
++                                    *out_explicit_ref_rps_idx = num_st_rps - 1u - delta_idx_minus1;
++                                if (out_explicit_pred) {
++                                    uint32_t delta_rps_sign = vt_ebsp_get_bit(&r);
++                                    uint32_t abs_delta_rps_minus1 = vt_ebsp_get_ue(&r);
++                                    uint32_t num_delta_pocs = desc->NumDeltaPocsOfRefRpsIdx;
++
++                                    if (!r.eof && num_delta_pocs <= 15u) {
++                                        out_explicit_pred->delta_rps_sign = (uint8_t)delta_rps_sign;
++                                        out_explicit_pred->abs_delta_rps_minus1 = abs_delta_rps_minus1;
++                                        out_explicit_pred->num_delta_pocs = num_delta_pocs;
++                                        for (uint32_t j = 0; j <= num_delta_pocs && !r.eof; j++) {
++                                            uint32_t used = vt_ebsp_get_bit(&r);
++                                            uint32_t use_delta = used ? 1u : vt_ebsp_get_bit(&r);
++                                            out_explicit_pred->used_by_curr_pic_flag[j] = (uint8_t)used;
++                                            out_explicit_pred->use_delta_flag[j] = (uint8_t)use_delta;
++                                        }
++                                        if (!r.eof)
++                                            out_explicit_pred->parsed = true;
++                                    }
++                                }
 +                            }
 +                        }
 +                    }
@@ -2967,7 +3010,7 @@ index 0000000..cb2f0be
 +    return parse_hevc_first_vcl_slice_ex(hvcc_data, hvcc_len, desc,
 +                                         out_pps_id, out_is_irap,
 +                                         out_st_rps_in_sps, out_st_rps_idx,
-+                                         NULL, NULL);
++                                         NULL, NULL, NULL);
 +}
 +
 +struct hevc_poc_entry {
@@ -3112,6 +3155,299 @@ index 0000000..cb2f0be
 +    }
 +}
 +
++struct hevc_dpoc_entry {
++    int64_t dpoc;
++    uint8_t used;
++};
++
++static bool fill_hevc_ref_rps_neg(unsigned n0,
++                                  const uint8_t *use_delta,
++                                  const uint8_t *used_flag,
++                                  const struct hevc_dpoc_entry *neg,
++                                  unsigned neg_cnt,
++                                  int64_t *out_vals)
++{
++    unsigned kept_idx[15];
++    unsigned k = 0;
++
++    for (unsigned j = 0; j < n0; j++) {
++        if (use_delta[j]) {
++            if (k >= neg_cnt || used_flag[j] != neg[k].used)
++                return false;
++            kept_idx[k] = j;
++            out_vals[j] = neg[k].dpoc;
++            k++;
++        }
++    }
++    if (k != neg_cnt)
++        return false;
++
++    for (unsigned seg = 0; seg <= neg_cnt; seg++) {
++        unsigned start = (seg == 0) ? 0u : (kept_idx[seg - 1u] + 1u);
++        unsigned end = (seg == neg_cnt) ? n0 : kept_idx[seg];
++        unsigned m = end - start;
++        int64_t upper = (seg == 0) ? 0 : neg[seg - 1u].dpoc;
++
++        if (m == 0)
++            continue;
++
++        if (seg < neg_cnt) {
++            int64_t lower = neg[seg].dpoc;
++            int64_t gap = upper - lower;
++            int64_t step;
++
++            if (gap < (int64_t)m + 1)
++                return false;
++            step = gap / ((int64_t)m + 1);
++            for (unsigned t = 0; t < m; t++)
++                out_vals[start + t] = upper - (int64_t)(t + 1u) * step;
++        } else {
++            for (unsigned t = 0; t < m; t++)
++                out_vals[start + t] = upper - (int64_t)(t + 1u);
++        }
++    }
++
++    for (unsigned j = 0; j < n0; j++) {
++        int64_t prev = (j == 0) ? 0 : out_vals[j - 1u];
++        int64_t delta_minus1 = prev - out_vals[j] - 1;
++        if (delta_minus1 < 0 || delta_minus1 > 32767)
++            return false;
++    }
++
++    return true;
++}
++
++static bool fill_hevc_ref_rps_pos(unsigned n1,
++                                  const uint8_t *use_delta,
++                                  const uint8_t *used_flag,
++                                  const struct hevc_dpoc_entry *pos,
++                                  unsigned pos_cnt,
++                                  int64_t *out_vals)
++{
++    unsigned kept_idx[15];
++    unsigned k = 0;
++
++    for (unsigned j = 0; j < n1; j++) {
++        if (use_delta[j]) {
++            if (k >= pos_cnt || used_flag[j] != pos[k].used)
++                return false;
++            kept_idx[k] = j;
++            out_vals[j] = pos[k].dpoc;
++            k++;
++        }
++    }
++    if (k != pos_cnt)
++        return false;
++
++    for (unsigned seg = 0; seg <= pos_cnt; seg++) {
++        unsigned start = (seg == 0) ? 0u : (kept_idx[seg - 1u] + 1u);
++        unsigned end = (seg == pos_cnt) ? n1 : kept_idx[seg];
++        unsigned m = end - start;
++        int64_t lower = (seg == 0) ? 0 : pos[seg - 1u].dpoc;
++
++        if (m == 0)
++            continue;
++
++        if (seg < pos_cnt) {
++            int64_t upper = pos[seg].dpoc;
++            int64_t gap = upper - lower;
++            int64_t step;
++
++            if (gap < (int64_t)m + 1)
++                return false;
++            step = gap / ((int64_t)m + 1);
++            for (unsigned t = 0; t < m; t++)
++                out_vals[start + t] = lower + (int64_t)(t + 1u) * step;
++        } else {
++            for (unsigned t = 0; t < m; t++)
++                out_vals[start + t] = lower + (int64_t)(t + 1u);
++        }
++    }
++
++    for (unsigned j = 0; j < n1; j++) {
++        int64_t prev = (j == 0) ? 0 : out_vals[j - 1u];
++        int64_t delta_minus1 = out_vals[j] - prev - 1;
++        if (delta_minus1 < 0 || delta_minus1 > 32767)
++            return false;
++    }
++
++    return true;
++}
++
++static bool reconstruct_hevc_ref_st_rps_from_pred(const struct virgl_h265_picture_desc *desc,
++                                                  const struct vt_hevc_inter_rps_pred *pred,
++                                                  struct vt_hevc_st_rps *out_rps)
++{
++    bool slot_present[16] = { false };
++    bool slot_used[16] = { false };
++    bool slot_lt[16] = { false };
++    struct hevc_dpoc_entry curr[16];
++    struct hevc_dpoc_entry neg[15];
++    struct hevc_dpoc_entry pos[15];
++    unsigned curr_cnt = 0, neg_cnt = 0, pos_cnt = 0;
++    unsigned num_delta_pocs, kept_count = 0, prefix_kept = 0;
++    bool found_zero = false;
++    uint8_t zero_used = 0;
++    int64_t delta_rps;
++    int32_t curr_poc;
++
++    if (!desc || !pred || !out_rps || !pred->parsed ||
++        pred->num_delta_pocs > 15u || pred->abs_delta_rps_minus1 > 32767u)
++        return false;
++
++    num_delta_pocs = pred->num_delta_pocs;
++    delta_rps = (pred->delta_rps_sign ? -1 : 1) *
++                ((int64_t)pred->abs_delta_rps_minus1 + 1);
++    curr_poc = desc->CurrPicOrderCntVal;
++
++    for (unsigned i = 0; i < 16u; i++) {
++        if (desc->IsLongTerm[i])
++            slot_lt[i] = true;
++        if (desc->ref[i] != 0u && desc->ref[i] != 0xffffffffu)
++            slot_present[i] = true;
++    }
++
++    for (unsigned k = 0; k < desc->NumPocLtCurr && k < 8u; k++) {
++        uint8_t idx = desc->RefPicSetLtCurr[k];
++        if (idx < 16u)
++            slot_lt[idx] = true;
++    }
++
++    for (unsigned k = 0; k < desc->NumPocStCurrBefore && k < 8u; k++) {
++        uint8_t idx = desc->RefPicSetStCurrBefore[k];
++        if (idx < 16u && !slot_lt[idx]) {
++            slot_present[idx] = true;
++            slot_used[idx] = true;
++        }
++    }
++
++    for (unsigned k = 0; k < desc->NumPocStCurrAfter && k < 8u; k++) {
++        uint8_t idx = desc->RefPicSetStCurrAfter[k];
++        if (idx < 16u && !slot_lt[idx]) {
++            slot_present[idx] = true;
++            slot_used[idx] = true;
++        }
++    }
++
++    for (unsigned i = 0; i < 16u; i++) {
++        int64_t dpoc;
++        bool dup = false;
++
++        if (!slot_present[i] || slot_lt[i])
++            continue;
++        dpoc = (int64_t)desc->PicOrderCntVal[i] - (int64_t)curr_poc;
++        if (dpoc == 0)
++            continue;
++
++        for (unsigned j = 0; j < curr_cnt; j++) {
++            if (curr[j].dpoc == dpoc) {
++                curr[j].used |= slot_used[i] ? 1u : 0u;
++                dup = true;
++                break;
++            }
++        }
++        if (!dup) {
++            curr[curr_cnt].dpoc = dpoc;
++            curr[curr_cnt].used = slot_used[i] ? 1u : 0u;
++            curr_cnt++;
++        }
++    }
++
++    for (unsigned i = 0; i < curr_cnt; i++) {
++        int64_t cand_ref = curr[i].dpoc - delta_rps;
++
++        if (cand_ref == 0) {
++            if (found_zero)
++                return false;
++            found_zero = true;
++            zero_used = curr[i].used;
++        } else if (cand_ref < 0) {
++            if (neg_cnt >= 15u)
++                return false;
++            neg[neg_cnt].dpoc = cand_ref;
++            neg[neg_cnt].used = curr[i].used;
++            neg_cnt++;
++        } else {
++            if (pos_cnt >= 15u)
++                return false;
++            pos[pos_cnt].dpoc = cand_ref;
++            pos[pos_cnt].used = curr[i].used;
++            pos_cnt++;
++        }
++    }
++
++    if (pred->use_delta_flag[num_delta_pocs]) {
++        if (!found_zero || zero_used != pred->used_by_curr_pic_flag[num_delta_pocs])
++            return false;
++    } else if (found_zero) {
++        return false;
++    }
++
++    for (unsigned j = 0; j < num_delta_pocs; j++) {
++        if (pred->use_delta_flag[j])
++            kept_count++;
++    }
++    if (neg_cnt + pos_cnt != kept_count)
++        return false;
++
++    for (unsigned i = 1; i < neg_cnt; i++) {
++        struct hevc_dpoc_entry key = neg[i];
++        unsigned j = i;
++        while (j > 0 && neg[j - 1u].dpoc < key.dpoc) {
++            neg[j] = neg[j - 1u];
++            j--;
++        }
++        neg[j] = key;
++    }
++
++    for (unsigned i = 1; i < pos_cnt; i++) {
++        struct hevc_dpoc_entry key = pos[i];
++        unsigned j = i;
++        while (j > 0 && pos[j - 1u].dpoc > key.dpoc) {
++            pos[j] = pos[j - 1u];
++            j--;
++        }
++        pos[j] = key;
++    }
++
++    for (unsigned n0 = 0; n0 <= num_delta_pocs; n0++) {
++        if (prefix_kept == neg_cnt) {
++            unsigned n1 = num_delta_pocs - n0;
++            int64_t neg_vals[15];
++            int64_t pos_vals[15];
++
++            if (fill_hevc_ref_rps_neg(n0, pred->use_delta_flag,
++                                      pred->used_by_curr_pic_flag,
++                                      neg, neg_cnt, neg_vals) &&
++                fill_hevc_ref_rps_pos(n1, pred->use_delta_flag + n0,
++                                      pred->used_by_curr_pic_flag + n0,
++                                      pos, pos_cnt, pos_vals)) {
++                memset(out_rps, 0, sizeof(*out_rps));
++                out_rps->valid = true;
++                out_rps->num_negative_pics = (uint8_t)n0;
++                out_rps->num_positive_pics = (uint8_t)n1;
++
++                for (unsigned j = 0; j < n0; j++) {
++                    int64_t prev = (j == 0) ? 0 : neg_vals[j - 1u];
++                    out_rps->delta_poc_s0_minus1[j] = (uint16_t)(prev - neg_vals[j] - 1);
++                    out_rps->used_by_curr_pic_s0_flag[j] = 1u;
++                }
++                for (unsigned j = 0; j < n1; j++) {
++                    int64_t prev = (j == 0) ? 0 : pos_vals[j - 1u];
++                    out_rps->delta_poc_s1_minus1[j] = (uint16_t)(pos_vals[j] - prev - 1);
++                    out_rps->used_by_curr_pic_s1_flag[j] = 1u;
++                }
++                return true;
++            }
++        }
++
++        if (n0 < num_delta_pocs && pred->use_delta_flag[n0])
++            prefix_kept++;
++    }
++
++    return false;
++}
++
 +static void write_hevc_profile_tier_level(struct vt_rbsp_writer *w,
 +                                          bool is_main10,
 +                                          uint8_t level_idc)
@@ -3217,6 +3553,7 @@ index 0000000..cb2f0be
 +    uint32_t st_rps_idx = 0;
 +    bool explicit_rps_pred = false;
 +    uint32_t explicit_ref_rps_idx = 0;
++    struct vt_hevc_inter_rps_pred explicit_pred;
 +    bool is_main10;
 +    uint8_t level_idc;
 +    uint32_t num_st_rps;
@@ -3242,12 +3579,14 @@ index 0000000..cb2f0be
 +        rps_state = &local_rps;
 +    }
 +
++    memset(&explicit_pred, 0, sizeof(explicit_pred));
 +    if (hvcc_data && hvcc_len >= 7u) {
 +        (void)parse_hevc_first_vcl_slice_ex(hvcc_data, hvcc_len, desc,
 +                                            &slice_pps_id, &is_irap,
 +                                            &st_rps_in_sps, &st_rps_idx,
 +                                            &explicit_rps_pred,
-+                                            &explicit_ref_rps_idx);
++                                            &explicit_ref_rps_idx,
++                                            &explicit_pred);
 +    } else {
 +        is_irap = (desc->IDRPicFlag || desc->RAPPicFlag);
 +        if (!desc->IDRPicFlag && sps->num_short_term_ref_pic_sets > 0 &&
@@ -3259,11 +3598,20 @@ index 0000000..cb2f0be
 +    }
 +
 +    num_st_rps = clamp_u32(sps->num_short_term_ref_pic_sets, 0u, 64u);
-+    if (explicit_rps_pred &&
-+        (explicit_ref_rps_idx >= num_st_rps ||
-+         explicit_ref_rps_idx >= 64u ||
-+         !rps_state->sets[explicit_ref_rps_idx].valid))
-+        return -1;
++    if (explicit_rps_pred) {
++        if (explicit_ref_rps_idx >= num_st_rps || explicit_ref_rps_idx >= 64u)
++            return -1;
++        if (!rps_state->sets[explicit_ref_rps_idx].valid) {
++            struct vt_hevc_st_rps ref_rps;
++
++            if (!explicit_pred.parsed ||
++                !reconstruct_hevc_ref_st_rps_from_pred(desc, &explicit_pred, &ref_rps))
++                return -1;
++            rps_state->sets[explicit_ref_rps_idx] = ref_rps;
++            out->st_rps_updated = true;
++            out->updated_st_rps_idx = explicit_ref_rps_idx;
++        }
++    }
 +    if (st_rps_in_sps && st_rps_idx < num_st_rps && st_rps_idx < 64u) {
 +        struct vt_hevc_st_rps new_rps;
 +
@@ -3731,10 +4079,10 @@ index 02dfdfd..779fa0c 100644
  
     vrend_destroy_context(vrend_state.ctx0);
 diff --git a/src/vrend/vrend_video.c b/src/vrend/vrend_video.c
-index 57341d8..64a821d 100644
+index 57341d8..c3649c9 100644
 --- a/src/vrend/vrend_video.c
 +++ b/src/vrend/vrend_video.c
-@@ -66,6 +66,15 @@
+@@ -66,6 +66,16 @@
   */
  
  
@@ -3745,12 +4093,13 @@ index 57341d8..64a821d 100644
 +#include <IOSurface/IOSurface.h>
 +#include <OpenGL/OpenGL.h>
 +#include <OpenGL/CGLIOSurface.h>
++#include "util/u_format.h"
 +#endif
 +
  #include "virgl_video.h"
  #include "virgl_video_hw.h"
  
-@@ -85,8 +94,9 @@ struct vrend_video_context {
+@@ -85,8 +95,9 @@ struct vrend_video_context {
  struct vrend_video_codec {
      struct virgl_video_codec *codec;
      uint32_t handle;
@@ -3762,7 +4111,7 @@ index 57341d8..64a821d 100644
      struct vrend_video_context *ctx;
      struct list_head head;
  };
-@@ -95,7 +105,9 @@ struct vrend_video_plane {
+@@ -95,7 +106,9 @@ struct vrend_video_plane {
      uint32_t res_handle;
      GLuint texture;         /* texture for temporary use */
      GLuint framebuffer;     /* framebuffer for temporary use */
@@ -3772,7 +4121,7 @@ index 57341d8..64a821d 100644
  };
  
  struct vrend_video_buffer {
-@@ -104,6 +116,9 @@ struct vrend_video_buffer {
+@@ -104,6 +117,9 @@ struct vrend_video_buffer {
      uint32_t handle;
      struct vrend_video_context *ctx;
      struct list_head head;
@@ -3782,7 +4131,7 @@ index 57341d8..64a821d 100644
  
      uint32_t num_planes;
      struct vrend_video_plane planes[3];
-@@ -146,6 +161,617 @@ static struct vrend_video_buffer *get_video_buffer(
+@@ -146,6 +162,666 @@ static struct vrend_video_buffer *get_video_buffer(
  }
  
  
@@ -3816,6 +4165,20 @@ index 57341d8..64a821d 100644
 +           res->base.width0 > 0 && res->base.height0 > 0 &&
 +           res->base.width0 <= VREND_APPLE_VIDEO_MAX_DIM &&
 +           res->base.height0 <= VREND_APPLE_VIDEO_MAX_DIM;
++}
++
++static bool apple_tex_readable_2d(const struct vrend_resource *res)
++{
++    return apple_tex_dims_valid(res) &&
++           res->target == GL_TEXTURE_2D &&
++           !util_format_is_pure_integer(res->base.format) &&
++           !util_format_is_depth_or_stencil(res->base.format) &&
++           !util_format_is_compressed(res->base.format);
++}
++
++static void apple_drain_gl_errors(void)
++{
++    for (unsigned err_i = 0; err_i < 64u && glGetError() != GL_NO_ERROR; err_i++) {}
 +}
 +
 +static void save_apple_unpack_state(struct vrend_apple_pixel_store_state *ps)
@@ -3991,7 +4354,7 @@ index 57341d8..64a821d 100644
 +    restore_apple_unpack_state(&ps);
 +}
 +
-+static void read_planar_uv_to_iosurface(struct vrend_video_buffer *buf,
++static bool read_planar_uv_to_iosurface(struct vrend_video_buffer *buf,
 +                                        IOSurfaceRef ios,
 +                                        unsigned u_plane_idx,
 +                                        unsigned v_plane_idx)
@@ -4005,37 +4368,46 @@ index 57341d8..64a821d 100644
 +    size_t copy_w, copy_h, alloc_u, alloc_v;
 +    uint8_t *tmp_u, *tmp_v;
 +    struct vrend_apple_pixel_store_state ps;
++    bool read_ok = false;
++    bool ok = false;
 +
 +    if (!io_w || !io_h ||
 +        io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM ||
-+        !apple_tex_dims_valid(res_u) || !apple_tex_dims_valid(res_v))
-+        return;
++        !apple_tex_readable_2d(res_u) || !apple_tex_readable_2d(res_v))
++        return false;
 +
 +    copy_w = MIN2(io_w, MIN2((size_t)res_u->base.width0, (size_t)res_v->base.width0));
 +    copy_h = MIN2(io_h, MIN2((size_t)res_u->base.height0, (size_t)res_v->base.height0));
 +    if (!copy_w || !copy_h ||
 +        __builtin_mul_overflow((size_t)res_u->base.width0, (size_t)res_u->base.height0, &alloc_u) ||
 +        __builtin_mul_overflow((size_t)res_v->base.width0, (size_t)res_v->base.height0, &alloc_v))
-+        return;
++        return false;
 +
-+    tmp_u = malloc(alloc_u);
-+    tmp_v = malloc(alloc_v);
++    tmp_u = calloc(1, alloc_u);
++    tmp_v = calloc(1, alloc_v);
 +    if (!tmp_u || !tmp_v) {
 +        free(tmp_u);
 +        free(tmp_v);
-+        return;
++        return false;
 +    }
 +
 +    save_apple_pack_state(&ps);
 +
++    apple_drain_gl_errors();
 +    glBindTexture(GL_TEXTURE_2D, res_u->gl_id);
 +    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, tmp_u);
-+    glBindTexture(GL_TEXTURE_2D, res_v->gl_id);
-+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, tmp_v);
++    read_ok = (glGetError() == GL_NO_ERROR);
++
++    if (read_ok) {
++        apple_drain_gl_errors();
++        glBindTexture(GL_TEXTURE_2D, res_v->gl_id);
++        glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, tmp_v);
++        read_ok = (glGetError() == GL_NO_ERROR);
++    }
 +
 +    restore_apple_pack_state(&ps);
 +
-+    if (IOSurfaceLock(ios, 0, NULL) == kIOReturnSuccess) {
++    if (read_ok && IOSurfaceLock(ios, 0, NULL) == kIOReturnSuccess) {
 +        uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 1);
 +        size_t dst_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 1);
 +
@@ -4056,12 +4428,14 @@ index 57341d8..64a821d 100644
 +                    dst_line[col * 2u + 1u] = v_line[col];
 +                }
 +            }
++            ok = true;
 +        }
 +        IOSurfaceUnlock(ios, 0, NULL);
 +    }
 +
 +    free(tmp_u);
 +    free(tmp_v);
++    return ok;
 +}
 +
 +static void fallback_upload_iosurface_to_tex(struct vrend_resource *res,
@@ -4231,7 +4605,7 @@ index 57341d8..64a821d 100644
 +    return 0;
 +}
 +
-+static void fallback_read_tex_to_iosurface(struct vrend_resource *res,
++static bool fallback_read_tex_to_iosurface(struct vrend_resource *res,
 +                                           IOSurfaceRef ios,
 +                                           unsigned plane_idx,
 +                                           GLint copy_w,
@@ -4243,13 +4617,14 @@ index 57341d8..64a821d 100644
 +{
 +    struct vrend_apple_pixel_store_state ps;
 +    size_t src_bpr, alloc_bytes;
++    bool ok = false;
 +
-+    if (!apple_tex_dims_valid(res) || copy_w <= 0 || copy_h <= 0 ||
++    if (!apple_tex_readable_2d(res) || copy_w <= 0 || copy_h <= 0 ||
 +        (size_t)copy_w > (size_t)res->base.width0 ||
 +        (size_t)copy_h > (size_t)res->base.height0 ||
 +        __builtin_mul_overflow((size_t)res->base.width0, bytes_per_texel, &src_bpr) ||
 +        __builtin_mul_overflow(src_bpr, (size_t)res->base.height0, &alloc_bytes))
-+        return;
++        return false;
 +
 +    save_apple_pack_state(&ps);
 +
@@ -4264,21 +4639,27 @@ index 57341d8..64a821d 100644
 +                (dst_bpr % bytes_per_texel) == 0) {
 +                glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(dst_bpr / bytes_per_texel));
 +                glBindTexture(GL_TEXTURE_2D, res->gl_id);
++                apple_drain_gl_errors();
 +                glGetTexImage(GL_TEXTURE_2D, 0, gl_fmt, gl_type, dst);
++                ok = (glGetError() == GL_NO_ERROR);
 +            } else {
-+                uint8_t *tmp = malloc(alloc_bytes);
++                uint8_t *tmp = calloc(1, alloc_bytes);
 +
 +                if (tmp) {
 +                    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 +                    glBindTexture(GL_TEXTURE_2D, res->gl_id);
++                    apple_drain_gl_errors();
 +                    glGetTexImage(GL_TEXTURE_2D, 0, gl_fmt, gl_type, tmp);
-+                    for (GLint row = 0; row < copy_h; row++) {
-+                        size_t src_row = res->y_0_top
-+                            ? ((size_t)res->base.height0 - 1u - (size_t)row)
-+                            : (size_t)row;
-+                        memcpy(dst + (size_t)row * dst_bpr,
-+                               tmp + src_row * src_bpr,
-+                               (size_t)copy_w * bytes_per_texel);
++                    if (glGetError() == GL_NO_ERROR) {
++                        for (GLint row = 0; row < copy_h; row++) {
++                            size_t src_row = res->y_0_top
++                                ? ((size_t)res->base.height0 - 1u - (size_t)row)
++                                : (size_t)row;
++                            memcpy(dst + (size_t)row * dst_bpr,
++                                   tmp + src_row * src_bpr,
++                                   (size_t)copy_w * bytes_per_texel);
++                        }
++                        ok = true;
 +                    }
 +                    free(tmp);
 +                }
@@ -4288,6 +4669,7 @@ index 57341d8..64a821d 100644
 +    }
 +
 +    restore_apple_pack_state(&ps);
++    return ok;
 +}
 +
 +static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
@@ -4299,6 +4681,7 @@ index 57341d8..64a821d 100644
 +    size_t io_planes;
 +    bool is_3plane_420;
 +    unsigned direct_planes;
++    bool ok = true;
 +
 +    if (!buf || !dmabuf || !(dmabuf->flags & VIRGL_VIDEO_DMABUF_WRITE_ONLY) ||
 +        !dmabuf->iosurface) {
@@ -4316,10 +4699,15 @@ index 57341d8..64a821d 100644
 +                     (dmabuf->format == PIPE_FORMAT_IYUV ||
 +                      dmabuf->format == PIPE_FORMAT_YV12));
 +    direct_planes = is_3plane_420 ? 1u : 2u;
++    if (direct_planes == 0u ||
++        direct_planes > io_planes ||
++        direct_planes > dmabuf->num_planes ||
++        direct_planes > buf->num_planes)
++        return -1;
++
 +    save_apple_gl_state(&st);
 +
-+    for (unsigned i = 0; i < direct_planes && i < io_planes &&
-+         i < dmabuf->num_planes && i < buf->num_planes; i++) {
++    for (unsigned i = 0; i < direct_planes; i++) {
 +        struct vrend_video_plane *plane = &buf->planes[i];
 +        struct vrend_resource *res =
 +            vrend_renderer_ctx_res_lookup(buf->ctx->ctx, plane->res_handle);
@@ -4328,14 +4716,18 @@ index 57341d8..64a821d 100644
 +        GLint copy_w, copy_h;
 +        bool blitted = false;
 +
-+        if (!apple_tex_dims_valid(res))
-+            continue;
++        if (!apple_tex_readable_2d(res)) {
++            ok = false;
++            break;
++        }
 +
 +        io_w = IOSurfaceGetWidthOfPlane(ios, i);
 +        io_h = IOSurfaceGetHeightOfPlane(ios, i);
 +        if (!io_w || !io_h ||
-+            io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
-+            continue;
++            io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM) {
++            ok = false;
++            break;
++        }
 +
 +        copy_w = (GLint)MIN2(io_w, (size_t)res->base.width0);
 +        copy_h = (GLint)MIN2(io_h, (size_t)res->base.height0);
@@ -4360,7 +4752,7 @@ index 57341d8..64a821d 100644
 +                GLint sy0 = res->y_0_top ? (GLint)res->base.height0 : 0;
 +                GLint sy1 = res->y_0_top ? ((GLint)res->base.height0 - copy_h) : copy_h;
 +
-+                for (unsigned err_i = 0; err_i < 64 && glGetError() != GL_NO_ERROR; err_i++) {}
++                apple_drain_gl_errors();
 +                glBlitFramebuffer(0, sy0, copy_w, sy1,
 +                                  0, 0, copy_w, copy_h,
 +                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -4379,20 +4771,26 @@ index 57341d8..64a821d 100644
 +            plane->texture = 0;
 +        }
 +
-+        if (!blitted) {
-+            fallback_read_tex_to_iosurface(res, ios, i, copy_w, copy_h, io_h,
-+                                           gl_fmt, gl_type, bytes_per_texel);
++        if (!blitted &&
++            !fallback_read_tex_to_iosurface(res, ios, i, copy_w, copy_h, io_h,
++                                            gl_fmt, gl_type, bytes_per_texel)) {
++            ok = false;
++            break;
 +        }
 +    }
 +
-+    if (is_3plane_420) {
++    if (ok && is_3plane_420) {
 +        unsigned u_idx = (dmabuf->format == PIPE_FORMAT_YV12) ? 2u : 1u;
 +        unsigned v_idx = (dmabuf->format == PIPE_FORMAT_YV12) ? 1u : 2u;
 +
-+        read_planar_uv_to_iosurface(buf, ios, u_idx, v_idx);
++        if (!read_planar_uv_to_iosurface(buf, ios, u_idx, v_idx))
++            ok = false;
 +    }
 +
 +    restore_apple_gl_state(&st);
++    if (!ok)
++        return -1;
++
 +    glFinish();
 +    return 0;
 +}
@@ -4400,7 +4798,7 @@ index 57341d8..64a821d 100644
  static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
                                         const struct virgl_video_dma_buf *dmabuf)
  {
-@@ -268,6 +894,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
+@@ -268,6 +944,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
  
      return 0;
  }
@@ -4408,10 +4806,25 @@ index 57341d8..64a821d 100644
  
  
  static void vrend_video_decode_completed(
-@@ -293,6 +920,107 @@ static void vrend_video_enocde_upload_picture(
-     sync_video_buffer_to_dmabuf(buf, dmabuf);
- }
+@@ -286,11 +963,119 @@ static void vrend_video_enocde_upload_picture(
+                                 struct virgl_video_codec *codec,
+                                 const struct virgl_video_dma_buf *dmabuf)
+ {
++    int ret;
+     struct vrend_video_buffer *buf = vrend_video_buffer(dmabuf->buf);
  
+     (void)codec;
+ 
+-    sync_video_buffer_to_dmabuf(buf, dmabuf);
++    ret = sync_video_buffer_to_dmabuf(buf, dmabuf);
++#ifdef __APPLE__
++    if (dmabuf && dmabuf->upload_status)
++        *dmabuf->upload_status = ret;
++#else
++    (void)ret;
++#endif
++}
++
 +static GLenum gl_buffer_binding_query(GLenum target)
 +{
 +    switch (target) {
@@ -4511,12 +4924,10 @@ index 57341d8..64a821d 100644
 +
 +    glBindBufferARB(res->target, (GLuint)prev_buf);
 +    return ok;
-+}
-+
+ }
+ 
  static void vrend_video_encode_completed(
-                                 struct virgl_video_codec *codec,
-                                 const struct virgl_video_dma_buf *src_buf,
-@@ -301,49 +1029,117 @@ static void vrend_video_encode_completed(
+@@ -301,49 +1086,117 @@ static void vrend_video_encode_completed(
                                  const void * const *coded_bufs,
                                  const unsigned *coded_sizes)
  {
@@ -4663,7 +5074,7 @@ index 57341d8..64a821d 100644
  }
  
  static struct virgl_video_callbacks video_callbacks = {
-@@ -354,8 +1150,10 @@ static struct virgl_video_callbacks video_callbacks = {
+@@ -354,8 +1207,10 @@ static struct virgl_video_callbacks video_callbacks = {
  
  int vrend_video_init(int drm_fd)
  {
@@ -4674,7 +5085,7 @@ index 57341d8..64a821d 100644
  
      return virgl_video_init(drm_fd, &video_callbacks, 0);
  }
-@@ -367,6 +1165,10 @@ void vrend_video_fini(void)
+@@ -367,6 +1222,10 @@ void vrend_video_fini(void)
  
  int vrend_video_fill_caps(union virgl_caps *caps)
  {
@@ -4685,7 +5096,7 @@ index 57341d8..64a821d 100644
      return virgl_video_fill_caps(caps);
  }
  
-@@ -395,7 +1197,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
+@@ -395,7 +1254,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
          entrypoint > PIPE_VIDEO_ENTRYPOINT_ENCODE)
          return -1;
  
@@ -4694,7 +5105,7 @@ index 57341d8..64a821d 100644
          return -1;
  
      if (!width || !height)
-@@ -483,8 +1285,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -483,8 +1342,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          return -1;
      }
  
@@ -4707,7 +5118,7 @@ index 57341d8..64a821d 100644
  
      for (i = 0, buf->num_planes = 0;
           i < num_res && buf->num_planes < ARRAY_SIZE(buf->planes); i++) {
-@@ -495,6 +1301,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -495,6 +1358,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          plane = &buf->planes[buf->num_planes++];
          plane->res_handle = res_handles[i];
          glGenFramebuffers(1, &plane->framebuffer);
@@ -4715,7 +5126,7 @@ index 57341d8..64a821d 100644
          glGenTextures(1, &plane->texture);
          glBindTexture(GL_TEXTURE_2D, plane->texture);
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-@@ -502,6 +1309,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -502,6 +1366,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
          glBindTexture(GL_TEXTURE_2D, 0);
@@ -4723,7 +5134,7 @@ index 57341d8..64a821d 100644
      }
  
      buf->handle = handle;
-@@ -524,11 +1332,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
+@@ -524,11 +1389,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
      for (i = 0; i < buf->num_planes; i++) {
          plane = &buf->planes[i];
  
@@ -4743,7 +5154,7 @@ index 57341d8..64a821d 100644
  
      virgl_video_destroy_buffer(buf->buffer);
  
-@@ -703,6 +1518,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -703,6 +1575,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
@@ -4753,7 +5164,7 @@ index 57341d8..64a821d 100644
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
          modify_h265_picture_desc(cdc, tgt, &desc->h265);
          break;
-@@ -723,6 +1541,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -723,6 +1598,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
          modify_vp9_picture_desc(cdc, tgt, &desc->vp9);
          break;
      case PIPE_VIDEO_PROFILE_AV1_MAIN:
@@ -4761,7 +5172,7 @@ index 57341d8..64a821d 100644
          modify_av1_picture_desc(cdc, tgt, &desc->av1);
          break;
      default:
-@@ -730,6 +1549,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -730,6 +1606,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      }
  }
  
@@ -4770,7 +5181,7 @@ index 57341d8..64a821d 100644
  int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   uint32_t cdc_handle,
                                   uint32_t tgt_handle,
-@@ -739,42 +1560,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -739,42 +1617,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   const uint32_t *buffer_sizes)
  {
      int err = -1;
@@ -4851,7 +5262,7 @@ index 57341d8..64a821d 100644
          num_bs++;
      }
  
-@@ -792,6 +1636,11 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -792,6 +1693,11 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                             num_bs, (const void * const *)bs_buffers, bs_sizes);
  
  err:
@@ -4863,7 +5274,7 @@ index 57341d8..64a821d 100644
      free(bs_buffers);
      free(bs_sizes);
  
-@@ -837,10 +1686,17 @@ int vrend_video_encode_bitstream(struct vrend_video_context *ctx,
+@@ -837,10 +1743,17 @@ int vrend_video_encode_bitstream(struct vrend_video_context *ctx,
          return -1;
      }
  
