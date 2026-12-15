@@ -19,11 +19,13 @@ PATCHES = ROOT / "macos/patches"
 QEMU_VIDEO_PATCH = PATCHES / "qemu-virgl-video.patch"
 VIRGL_VT_PATCH = PATCHES / "virgl-videotoolbox.patch"
 VIRGL_TEX_SWIZZLE_PATCH = PATCHES / "virgl-tex-swizzle-writemask.patch"
+VIRGL_2D_VIEW_PATCH = PATCHES / "virgl-2d-view-array-sampler.patch"
 BUILDER = ROOT / "macos/build-qemu-gpu-runtime.sh"
 PREPARER = ROOT / "macos/prepare-qemu-gpu-runtime.sh"
 REGRESSIONS = ROOT / "macos/Tests/virgl/run-regressions.py"
 VT_C_TEST = ROOT / "macos/Tests/virgl/test-videotoolbox-video.c"
 TEX_SWIZZLE_C_TEST = ROOT / "macos/Tests/virgl/test-tex-swizzle-writemask.c"
+TWO_D_VIEW_C_TEST = ROOT / "macos/Tests/virgl/test-2d-view-array-sampler.c"
 
 FRAMEWORKS = ("VideoToolbox", "CoreMedia", "CoreVideo", "IOSurface", "OpenGL")
 
@@ -350,6 +352,31 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertTrue(VT_C_TEST.is_file())
         regressions = REGRESSIONS.read_text(encoding="utf-8")
         self.assertIn('run_test("test-videotoolbox-video", "vrend_renderer.c")', regressions)
+
+    def test_builder_pins_applies_and_tests_2d_view_array_sampler_patch(self) -> None:
+        self.assertTrue(VIRGL_2D_VIEW_PATCH.is_file())
+        self.assertTrue(TWO_D_VIEW_C_TEST.is_file())
+        builder = BUILDER.read_text(encoding="utf-8")
+
+        variable = "virgl_2d_view_array_sampler_patch"
+        self.assertIn(f'{variable}="$native_dir/patches/{VIRGL_2D_VIEW_PATCH.name}"', builder)
+        pinned = re.search(rf"^{variable}_sha256=([a-f0-9]{{64}})$", builder, re.M)
+        self.assertIsNotNone(pinned, variable)
+        self.assertEqual(
+            hashlib.sha256(VIRGL_2D_VIEW_PATCH.read_bytes()).hexdigest(),
+            pinned.group(1),
+            VIRGL_2D_VIEW_PATCH.name,
+        )
+        self.assertIn(f'"${variable}" "${variable}_sha256"', builder)
+
+        virgl_applied = re.findall(r'^patch -d "\$virgl_source" -p1 -f -i "\$(\w+)"$', builder, re.M)
+        self.assertLess(
+            virgl_applied.index("virgl_tex_swizzle_writemask_patch"),
+            virgl_applied.index(variable),
+        )
+
+        regressions = REGRESSIONS.read_text(encoding="utf-8")
+        self.assertIn('run_test("test-2d-view-array-sampler", "vrend_shader.c")', regressions)
 
     def test_builder_pins_applies_and_tests_tex_swizzle_writemask_patch(self) -> None:
         self.assertTrue(VIRGL_TEX_SWIZZLE_PATCH.is_file())

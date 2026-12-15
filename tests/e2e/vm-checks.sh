@@ -88,6 +88,18 @@ if [[ $video_accel == 1 ]]; then
       bad "VA-API H.264 decode failed or produced blank frames"
       tail -5 <<<"$decode_out" | sed 's/^/     /'
     fi
+    convert_out=$(as_user ffmpeg -hide_banner -loglevel info \
+      -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
+      -hwaccel_output_format vaapi \
+      -i "$vaapi_clip" -vf 'hwdownload,format=nv12,showinfo' -f null - 2>&1)
+    convert_status=$?
+    means=$(grep -oE 'mean:\[[0-9 ]+\]' <<<"$convert_out" || true)
+    if ((convert_status == 0)) && [[ -n $means ]] && grep -qvE '^mean:\[0( [0-9]+)*\]$' <<<"$means"; then
+      ok "VA-API converts decoded frames to NV12 with non-zero pixels"
+    else
+      bad "VA-API NV12 conversion failed or produced blank frames"
+      tail -5 <<<"$convert_out" | sed 's/^/     /'
+    fi
   else
     bad "VA-API H.264 encode failed on /dev/dri/renderD128"
   fi
