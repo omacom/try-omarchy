@@ -1767,7 +1767,7 @@ new file mode 100644
 index 0000000..c017fe7
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.c
-@@ -0,0 +1,2093 @@
+@@ -0,0 +1,2097 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -3424,6 +3424,7 @@ index 0000000..c017fe7
 +                                      pos, pos_cnt, pos_vals)) {
 +                memset(out_rps, 0, sizeof(*out_rps));
 +                out_rps->valid = true;
++                out_rps->inferred = true;
 +                out_rps->num_negative_pics = (uint8_t)n0;
 +                out_rps->num_positive_pics = (uint8_t)n1;
 +
@@ -3601,15 +3602,18 @@ index 0000000..c017fe7
 +    if (explicit_rps_pred) {
 +        if (explicit_ref_rps_idx >= num_st_rps || explicit_ref_rps_idx >= 64u)
 +            return -1;
-+        if (!rps_state->sets[explicit_ref_rps_idx].valid) {
++        if (!rps_state->sets[explicit_ref_rps_idx].valid ||
++            rps_state->sets[explicit_ref_rps_idx].inferred) {
 +            struct vt_hevc_st_rps ref_rps;
 +
 +            if (!explicit_pred.parsed ||
 +                !reconstruct_hevc_ref_st_rps_from_pred(desc, &explicit_pred, &ref_rps))
 +                return -1;
-+            rps_state->sets[explicit_ref_rps_idx] = ref_rps;
-+            out->st_rps_updated = true;
-+            out->updated_st_rps_idx = explicit_ref_rps_idx;
++            if (memcmp(&rps_state->sets[explicit_ref_rps_idx], &ref_rps, sizeof(ref_rps)) != 0) {
++                rps_state->sets[explicit_ref_rps_idx] = ref_rps;
++                out->st_rps_updated = true;
++                out->updated_st_rps_idx = explicit_ref_rps_idx;
++            }
 +        }
 +    }
 +    if (st_rps_in_sps && st_rps_idx < num_st_rps && st_rps_idx < 64u) {
@@ -3866,7 +3870,7 @@ new file mode 100644
 index 0000000..4149506
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.h
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,179 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -3925,6 +3929,7 @@ index 0000000..4149506
 +
 +struct vt_hevc_st_rps {
 +    bool valid;
++    bool inferred;
 +    uint8_t num_negative_pics;
 +    uint8_t num_positive_pics;
 +    uint16_t delta_poc_s0_minus1[16];
@@ -4131,7 +4136,7 @@ index 57341d8..c3649c9 100644
  
      uint32_t num_planes;
      struct vrend_video_plane planes[3];
-@@ -146,6 +162,666 @@ static struct vrend_video_buffer *get_video_buffer(
+@@ -146,6 +162,665 @@ static struct vrend_video_buffer *get_video_buffer(
  }
  
  
@@ -4170,7 +4175,6 @@ index 57341d8..c3649c9 100644
 +static bool apple_tex_readable_2d(const struct vrend_resource *res)
 +{
 +    return apple_tex_dims_valid(res) &&
-+           res->target == GL_TEXTURE_2D &&
 +           !util_format_is_pure_integer(res->base.format) &&
 +           !util_format_is_depth_or_stencil(res->base.format) &&
 +           !util_format_is_compressed(res->base.format);
@@ -4798,7 +4802,7 @@ index 57341d8..c3649c9 100644
  static int sync_dmabuf_to_video_buffer(struct vrend_video_buffer *buf,
                                         const struct virgl_video_dma_buf *dmabuf)
  {
-@@ -268,6 +944,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
+@@ -268,6 +943,7 @@ static int sync_video_buffer_to_dmabuf(struct vrend_video_buffer *buf,
  
      return 0;
  }
@@ -4806,7 +4810,7 @@ index 57341d8..c3649c9 100644
  
  
  static void vrend_video_decode_completed(
-@@ -286,11 +963,119 @@ static void vrend_video_enocde_upload_picture(
+@@ -286,11 +962,119 @@ static void vrend_video_enocde_upload_picture(
                                  struct virgl_video_codec *codec,
                                  const struct virgl_video_dma_buf *dmabuf)
  {
@@ -4927,7 +4931,7 @@ index 57341d8..c3649c9 100644
  }
  
  static void vrend_video_encode_completed(
-@@ -301,49 +1086,117 @@ static void vrend_video_encode_completed(
+@@ -301,49 +1085,117 @@ static void vrend_video_encode_completed(
                                  const void * const *coded_bufs,
                                  const unsigned *coded_sizes)
  {
@@ -5074,7 +5078,7 @@ index 57341d8..c3649c9 100644
  }
  
  static struct virgl_video_callbacks video_callbacks = {
-@@ -354,8 +1207,10 @@ static struct virgl_video_callbacks video_callbacks = {
+@@ -354,8 +1206,10 @@ static struct virgl_video_callbacks video_callbacks = {
  
  int vrend_video_init(int drm_fd)
  {
@@ -5085,7 +5089,7 @@ index 57341d8..c3649c9 100644
  
      return virgl_video_init(drm_fd, &video_callbacks, 0);
  }
-@@ -367,6 +1222,10 @@ void vrend_video_fini(void)
+@@ -367,6 +1221,10 @@ void vrend_video_fini(void)
  
  int vrend_video_fill_caps(union virgl_caps *caps)
  {
@@ -5096,7 +5100,7 @@ index 57341d8..c3649c9 100644
      return virgl_video_fill_caps(caps);
  }
  
-@@ -395,7 +1254,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
+@@ -395,7 +1253,7 @@ int vrend_video_create_codec(struct vrend_video_context *ctx,
          entrypoint > PIPE_VIDEO_ENTRYPOINT_ENCODE)
          return -1;
  
@@ -5105,7 +5109,7 @@ index 57341d8..c3649c9 100644
          return -1;
  
      if (!width || !height)
-@@ -483,8 +1342,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -483,8 +1341,12 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          return -1;
      }
  
@@ -5118,7 +5122,7 @@ index 57341d8..c3649c9 100644
  
      for (i = 0, buf->num_planes = 0;
           i < num_res && buf->num_planes < ARRAY_SIZE(buf->planes); i++) {
-@@ -495,6 +1358,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -495,6 +1357,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          plane = &buf->planes[buf->num_planes++];
          plane->res_handle = res_handles[i];
          glGenFramebuffers(1, &plane->framebuffer);
@@ -5126,7 +5130,7 @@ index 57341d8..c3649c9 100644
          glGenTextures(1, &plane->texture);
          glBindTexture(GL_TEXTURE_2D, plane->texture);
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-@@ -502,6 +1366,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
+@@ -502,6 +1365,7 @@ int vrend_video_create_buffer(struct vrend_video_context *ctx,
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
          glBindTexture(GL_TEXTURE_2D, 0);
@@ -5134,7 +5138,7 @@ index 57341d8..c3649c9 100644
      }
  
      buf->handle = handle;
-@@ -524,11 +1389,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
+@@ -524,11 +1388,18 @@ static void destroy_video_buffer(struct vrend_video_buffer *buf)
      for (i = 0; i < buf->num_planes; i++) {
          plane = &buf->planes[i];
  
@@ -5154,7 +5158,7 @@ index 57341d8..c3649c9 100644
  
      virgl_video_destroy_buffer(buf->buffer);
  
-@@ -703,6 +1575,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -703,6 +1574,9 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
@@ -5164,7 +5168,7 @@ index 57341d8..c3649c9 100644
      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
          modify_h265_picture_desc(cdc, tgt, &desc->h265);
          break;
-@@ -723,6 +1598,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -723,6 +1597,7 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
          modify_vp9_picture_desc(cdc, tgt, &desc->vp9);
          break;
      case PIPE_VIDEO_PROFILE_AV1_MAIN:
@@ -5172,7 +5176,7 @@ index 57341d8..c3649c9 100644
          modify_av1_picture_desc(cdc, tgt, &desc->av1);
          break;
      default:
-@@ -730,6 +1606,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
+@@ -730,6 +1605,8 @@ static void modify_picture_desc(struct vrend_video_codec *cdc,
      }
  }
  
@@ -5181,7 +5185,7 @@ index 57341d8..c3649c9 100644
  int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   uint32_t cdc_handle,
                                   uint32_t tgt_handle,
-@@ -739,42 +1617,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -739,42 +1616,65 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                                   const uint32_t *buffer_sizes)
  {
      int err = -1;
@@ -5262,7 +5266,7 @@ index 57341d8..c3649c9 100644
          num_bs++;
      }
  
-@@ -792,6 +1693,11 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
+@@ -792,6 +1692,11 @@ int vrend_video_decode_bitstream(struct vrend_video_context *ctx,
                             num_bs, (const void * const *)bs_buffers, bs_sizes);
  
  err:
@@ -5274,7 +5278,7 @@ index 57341d8..c3649c9 100644
      free(bs_buffers);
      free(bs_sizes);
  
-@@ -837,10 +1743,17 @@ int vrend_video_encode_bitstream(struct vrend_video_context *ctx,
+@@ -837,10 +1742,17 @@ int vrend_video_encode_bitstream(struct vrend_video_context *ctx,
          return -1;
      }
  

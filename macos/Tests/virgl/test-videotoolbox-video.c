@@ -815,6 +815,122 @@ static bool test_hevc_inter_rps_reconstruction(void)
         }
     }
 
+    /*
+     * Frame 2b: Second inter-RPS frame predicting from the same inferred SPS slot 0
+     * that keeps the previously-dropped index j=1, refining slot 0.
+     */
+    {
+        static const uint8_t used_flags[5] = { 1u, 1u, 1u, 0u, 1u };
+        static const uint8_t use_delta[5] = { 1u, 1u, 1u, 1u, 1u };
+        const int64_t delta_rps = -3;
+        unsigned ref_n0 = 0, ref_n1 = 0;
+        int64_t ref_s0[15] = { 0 };
+        int64_t ref_s1[15] = { 0 };
+        int64_t fwd_dpoc[16] = { 0 };
+        uint8_t fwd_used[16] = { 0 };
+        unsigned fwd_cnt = 0;
+
+        memset(desc.ref, 0, sizeof(desc.ref));
+        memset(desc.PicOrderCntVal, 0, sizeof(desc.PicOrderCntVal));
+        desc.IDRPicFlag = 0;
+        desc.RAPPicFlag = 0;
+        desc.CurrPicOrderCntVal = 10;
+        desc.NumDeltaPocsOfRefRpsIdx = 4;
+        desc.ref[0] = 14u;
+        desc.PicOrderCntVal[0] = 5;
+        desc.ref[1] = 15u;
+        desc.PicOrderCntVal[1] = 3;
+        desc.ref[2] = 16u;
+        desc.PicOrderCntVal[2] = 9;
+        desc.ref[3] = 17u;
+        desc.PicOrderCntVal[3] = 7;
+        desc.ref[4] = 18u;
+        desc.PicOrderCntVal[4] = 13;
+        desc.NumPocStCurrBefore = 4;
+        desc.RefPicSetStCurrBefore[0] = 0;
+        desc.RefPicSetStCurrBefore[1] = 1;
+        desc.RefPicSetStCurrBefore[2] = 2;
+        desc.RefPicSetStCurrBefore[3] = 3;
+        desc.NumPocStCurrAfter = 0;
+
+        hvcc_len = 0;
+        vt_rbsp_init(&w, slice_rbsp, sizeof(slice_rbsp));
+        vt_rbsp_put_bit(&w, 1u);
+        vt_rbsp_put_ue(&w, 0u);
+        vt_rbsp_put_ue(&w, 1u);
+        vt_rbsp_put_u(&w, 10u, 8u);
+        vt_rbsp_put_bit(&w, 0u);
+        vt_rbsp_put_bit(&w, 1u);
+        vt_rbsp_put_ue(&w, 1u);
+        vt_rbsp_put_bit(&w, 1u);
+        vt_rbsp_put_ue(&w, 2u);
+        for (unsigned j = 0; j <= 4u; j++) {
+            vt_rbsp_put_bit(&w, used_flags[j]);
+            if (!used_flags[j])
+                vt_rbsp_put_bit(&w, use_delta[j]);
+        }
+        vt_rbsp_trailing_bits(&w);
+        CHECK_GOTO(vt_rbsp_to_ebsp_nalu(trail_hdr, 2u, slice_rbsp, vt_rbsp_byte_len(&w),
+                                        slice_ebsp, sizeof(slice_ebsp), &slice_ebsp_len) == 0,
+                   "build synthetic HEVC second inter-RPS-pred slice", out);
+        CHECK_GOTO(vt_annexb_to_length_prefixed(slice_ebsp, slice_ebsp_len,
+                                                &hvcc_buf, &hvcc_len, &hvcc_cap,
+                                                VT_MAX_BITSTREAM_BYTES) == 0,
+                   "frame synthetic HEVC second inter-RPS-pred slice", out);
+
+        CHECK_GOTO(vt_synthesize_hevc_param_sets(&desc,
+                                                 PIPE_VIDEO_PROFILE_HEVC_MAIN,
+                                                 153u, 1280u, 720u, 5u,
+                                                 hvcc_buf, hvcc_len,
+                                                 &rps_state, &ps) == 0,
+                   "refine inferred SPS slot 0 for second HEVC inter-RPS frame", out);
+        CHECK_GOTO(ps.st_rps_updated && ps.updated_st_rps_idx == 0u &&
+                   rps_state.sets[0].valid && rps_state.sets[0].inferred,
+                   "second inter-RPS frame refined inferred SPS slot 0", out);
+        CHECK_GOTO(parse_synthesized_hevc_sps_st_rps(ps.sps, ps.sps_len, 0u,
+                                                     &ref_n0, &ref_n1, ref_s0, ref_s1),
+                   "parse refined SPS slot 0 from emitted SPS NALU", out);
+        CHECK_GOTO(ref_n0 + ref_n1 == desc.NumDeltaPocsOfRefRpsIdx,
+                   "refined SPS slot 0 NumDeltaPocs matches NumDeltaPocsOfRefRpsIdx", out);
+
+        for (unsigned j = 0; j < ref_n0; j++) {
+            if (use_delta[j]) {
+                fwd_dpoc[fwd_cnt] = ref_s0[j] + delta_rps;
+                fwd_used[fwd_cnt] = used_flags[j];
+                fwd_cnt++;
+            }
+        }
+        for (unsigned j = 0; j < ref_n1; j++) {
+            if (use_delta[ref_n0 + j]) {
+                fwd_dpoc[fwd_cnt] = ref_s1[j] + delta_rps;
+                fwd_used[fwd_cnt] = used_flags[ref_n0 + j];
+                fwd_cnt++;
+            }
+        }
+        if (use_delta[ref_n0 + ref_n1]) {
+            fwd_dpoc[fwd_cnt] = delta_rps;
+            fwd_used[fwd_cnt] = used_flags[ref_n0 + ref_n1];
+            fwd_cnt++;
+        }
+
+        CHECK_GOTO(fwd_cnt == 5u, "second forward inter-RPS prediction produced 5 refs", out);
+        {
+            static const int64_t expect_dpoc[5] = { -7, -5, -3, -1, 3 };
+            static const uint8_t expect_used[5] = { 1u, 1u, 1u, 1u, 0u };
+
+            for (unsigned e = 0; e < 5u; e++) {
+                bool found = false;
+                for (unsigned f = 0; f < fwd_cnt; f++) {
+                    if (fwd_dpoc[f] == expect_dpoc[e] && fwd_used[f] == expect_used[e]) {
+                        found = true;
+                        break;
+                    }
+                }
+                CHECK_GOTO(found, "second forward inter-RPS prediction reproduces exact curr_dPoc and used flag", out);
+            }
+        }
+    }
+
     /* Frame 3: Directly select SPS slot 0 (short_term_ref_pic_set_sps_flag=1) and update it. */
     memset(desc.ref, 0, sizeof(desc.ref));
     memset(desc.PicOrderCntVal, 0, sizeof(desc.PicOrderCntVal));
@@ -1290,28 +1406,32 @@ static void rt_encode_upload_cb(UNUSED struct virgl_video_codec *codec,
         size_t uv_w = IOSurfaceGetWidthOfPlane(ios, 1);
         size_t uv_h = IOSurfaceGetHeightOfPlane(ios, 1);
 
-        if (dmabuf->is_16bit) {
-            for (size_t row = 0; row < y_h; row++) {
-                uint16_t *y_row = (uint16_t *)(y_base + row * y_bpr);
-                for (size_t col = 0; col < y_w; col++)
-                    y_row[col] = (uint16_t)((col < y_w / 2u) ? (210u << 8) : (45u << 8));
+        if (y_base && uv_base) {
+            if (dmabuf->is_16bit) {
+                for (size_t row = 0; row < y_h; row++) {
+                    uint16_t *y_row = (uint16_t *)(y_base + row * y_bpr);
+                    for (size_t col = 0; col < y_w; col++)
+                        y_row[col] = (uint16_t)((col < y_w / 2u) ? (210u << 8) : (45u << 8));
+                }
+                for (size_t row = 0; row < uv_h; row++) {
+                    uint16_t *uv_row = (uint16_t *)(uv_base + row * uv_bpr);
+                    for (size_t col = 0; col < uv_w * 2u; col++)
+                        uv_row[col] = (uint16_t)(128u << 8);
+                }
+            } else {
+                for (size_t row = 0; row < y_h; row++) {
+                    for (size_t col = 0; col < y_w; col++)
+                        y_base[row * y_bpr + col] = (col < y_w / 2u) ? 210u : 45u;
+                }
+                for (size_t row = 0; row < uv_h; row++) {
+                    for (size_t col = 0; col < uv_w * 2u; col++)
+                        uv_base[row * uv_bpr + col] = 128u;
+                }
             }
-            for (size_t row = 0; row < uv_h; row++) {
-                uint16_t *uv_row = (uint16_t *)(uv_base + row * uv_bpr);
-                for (size_t col = 0; col < uv_w * 2u; col++)
-                    uv_row[col] = (uint16_t)(128u << 8);
-            }
-        } else {
-            for (size_t row = 0; row < y_h; row++) {
-                for (size_t col = 0; col < y_w; col++)
-                    y_base[row * y_bpr + col] = (col < y_w / 2u) ? 210u : 45u;
-            }
-            for (size_t row = 0; row < uv_h; row++) {
-                for (size_t col = 0; col < uv_w * 2u; col++)
-                    uv_base[row * uv_bpr + col] = 128u;
-            }
+            rt_state.upload_called = true;
+            if (dmabuf->upload_status)
+                *dmabuf->upload_status = 0;
         }
-        rt_state.upload_called = true;
         IOSurfaceUnlock(ios, 0, NULL);
     }
 }
