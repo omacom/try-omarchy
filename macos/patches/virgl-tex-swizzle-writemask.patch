@@ -2,7 +2,7 @@ diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
 index 77f5bbb..10eff2f 100644
 --- a/src/vrend/vrend_shader.c
 +++ b/src/vrend/vrend_shader.c
-@@ -3573,47 +3573,50 @@ static void translate_tex(struct dump_ctx *ctx,
+@@ -3573,46 +3573,49 @@ static void translate_tex(struct dump_ctx *ctx,
                           srcs[0], src_swizzle, offset, bias,
                           dinfo->dst_override_no_wm[0] ? "" : writemask);
           }
@@ -83,4 +83,3 @@ index 77f5bbb..10eff2f 100644
 +                   offset, bias, dinfo->dst_override_no_wm[0] ? "" : writemask);
        }
     }
- 
