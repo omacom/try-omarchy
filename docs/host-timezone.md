@@ -42,6 +42,8 @@ for recovering lost elapsed time. The time-zone channel never sets system time;
 its only other message, sent after the Mac wakes, makes the guest check its
 clock against the virtual RTC right away.
 
+Turning off **Mac Language & Time Zone** in the launcher's **Sharing** pane omits `tryomarchy.timezone` from the host credential and runs `dev.tryomarchy.timezone` in `--wake-only` mode. In that mode the bridge sends only wake messages for post-sleep clock recovery and never sends Mac time zones. Without a Mac time zone, **Same as macOS** is omitted from first-boot setup and the time zone picker, and Omarchy uses its own time zone selection.
+
 Check the guest with:
 
 ```sh

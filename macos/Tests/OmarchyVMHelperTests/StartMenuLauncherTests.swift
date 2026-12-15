@@ -321,6 +321,25 @@ struct StartMenuLauncherTests {
         #expect(!menu.state.displaysHaveSeparateSpaces)
     }
 
+    @Test("the Mac language and time zone setting is on by default and saves its choice")
+    func macLanguageAndTimeZoneSetting() {
+        _ = NSApplication.shared
+        var shareMacLanguageAndTimeZone = true
+        let menu = makeMenu(
+            shareMacLanguageAndTimeZone: { shareMacLanguageAndTimeZone },
+            setShareMacLanguageAndTimeZone: { shareMacLanguageAndTimeZone = $0 }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.shareMacLanguageAndTimeZone)
+        menu.actions.setShareMacLanguageAndTimeZone(false)
+        #expect(!shareMacLanguageAndTimeZone)
+        #expect(!menu.state.shareMacLanguageAndTimeZone)
+        menu.actions.setShareMacLanguageAndTimeZone(true)
+        #expect(shareMacLanguageAndTimeZone)
+        #expect(menu.state.shareMacLanguageAndTimeZone)
+    }
+
     @Test("returning to the launcher keeps its view and skips storage probes")
     func activationPreservesLauncher() throws {
         _ = NSApplication.shared
@@ -632,6 +651,7 @@ struct StartMenuLauncherTests {
             presentSettingsResetConfirmation: { alert, _, decide in
                 shown.append(alert.messageText)
                 #expect(alert.informativeText.contains("Video Acceleration"))
+                #expect(alert.informativeText.contains("Mac Language & Time Zone"))
                 decide(confirmed)
             }
         )
@@ -663,6 +683,8 @@ struct StartMenuLauncherTests {
         cameraStatus: @escaping () -> CameraAuthorizationState = { .authorized },
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
         usbState: @escaping () -> USBDeviceMenuState = { .disabled },
+        shareMacLanguageAndTimeZone: @escaping () -> Bool = { true },
+        setShareMacLanguageAndTimeZone: @escaping (Bool) -> Void = { _ in },
         resetSettings: @escaping () -> Void = {},
         videoAcceleration: @escaping () -> Bool = { false },
         setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
@@ -714,6 +736,8 @@ struct StartMenuLauncherTests {
             usbDeviceStatus: usbState,
             connectedUSBDevices: { [] },
             saveUSBDevice: { _ in },
+            shareMacLanguageAndTimeZone: shareMacLanguageAndTimeZone,
+            setShareMacLanguageAndTimeZone: setShareMacLanguageAndTimeZone,
             portForwardingStatus: { [] },
             videoAcceleration: videoAcceleration,
             setVideoAcceleration: setVideoAcceleration,

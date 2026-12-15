@@ -10,7 +10,7 @@ Omarchy runs as it does on any computer. Try Omarchy connects it to your Mac in 
 - **Switch Mac apps directly:** under **Shortcuts**, use **Record Shortcut…** to keep Command–Tab and Command–Shift–Tab with macOS while Omarchy has the keyboard.
 - **Keep macOS shortcuts,** such as Control–arrow to switch Spaces. In the same sheet, under **Shortcuts**, pick one of macOS's Spaces shortcuts or record your own. Omarchy no longer receives a shortcut you keep.
 - **Mac layouts work as printed.** That covers ANSI, ISO and JIS keyboards. On JIS, **かな** and **英数** turn the input method on and off. On a Mac with a Korean, Chinese or Japanese input source, Omarchy's input method follows the Mac's: switching with **Caps Lock** (한/영 on Korean Macs) or 🌐 switches Omarchy too. Hold Caps Lock for capitals. Control–Space stays with Omarchy. This needs the same permission.
-- **The language comes from the Mac on first boot:** English, Chinese, Korean or Japanese. Other languages fall back to English. Later, change it inside Omarchy. Omarchy's own menus are in English only.
+- **The language comes from the Mac on first boot:** English, Chinese, Korean or Japanese. Other languages fall back to English. Turn off **Mac Language & Time Zone** in the launcher's **Sharing** pane before first boot to keep English (`en_US.UTF-8`). Later, change it inside Omarchy. Omarchy's own menus are in English only.
 
 ## Clipboard, audio and camera
 
@@ -27,7 +27,7 @@ Omarchy runs as it does on any computer. Try Omarchy connects it to your Mac in 
 - **Pointer:** with VirGL graphics, the Mac draws the pointer, including after Omarchy locks or leaves the screensaver.
 - **Battery:** the Mac's battery and charging state show in Omarchy's bar. Power profiles change nothing, because macOS manages power.
 - **Stay Awake:** turning on Omarchy's Stay Awake keeps the Mac's display awake too, until you turn it off, log out or shut Omarchy down.
-- **Time:** Omarchy follows the Mac's time zone unless you choose another one. Its clock catches up after the Mac sleeps.
+- **Time:** Omarchy follows the Mac's time zone unless you choose another one. Turn off **Mac Language & Time Zone** in the launcher's **Sharing** pane to keep Omarchy's time zone separate from the Mac. Its clock still catches up after the Mac sleeps.
 - **Memory:** memory Omarchy isn't using goes back to macOS.
 
 ## Different from real hardware

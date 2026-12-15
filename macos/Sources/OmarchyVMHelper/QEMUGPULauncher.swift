@@ -42,6 +42,9 @@ enum QEMUGPURuntimeEnvironment {
             VMResourceLaunchConfiguration.memoryEnvironmentKey,
             VMResourceLaunchConfiguration.diskEnvironmentKey,
             VideoAccelerationLaunchConfiguration.environmentKey,
+            LanguageLaunchConfiguration.environmentKey,
+            LanguageLaunchConfiguration.macLanguageKey,
+            LanguageLaunchConfiguration.hostTimeZoneKey,
         ] {
             environment.removeValue(forKey: key)
         }

@@ -337,11 +337,17 @@ case ${OMARCHY_QEMU_GPU_LOCALE:-} in
   en_US.UTF-8 | zh_TW.UTF-8 | zh_CN.UTF-8 | ko_KR.UTF-8 | ja_JP.UTF-8) host_options+=" tryomarchy.locale=$OMARCHY_QEMU_GPU_LOCALE" ;;
   *) fail "unsupported guest locale: $OMARCHY_QEMU_GPU_LOCALE" ;;
 esac
-host_timezone=$("$native_bridge" --host-timezone) || fail "cannot read the Mac time zone"
-case $host_timezone in
-  '' | *[!A-Za-z0-9_+/-]* | /* | */ | *//* | . | .. | ./* | ../* | */./* | */../*) fail "invalid Mac time zone" ;;
+case ${OMARCHY_QEMU_GPU_HOST_TIMEZONE:-1} in
+  0 | 1) host_timezone_enabled=${OMARCHY_QEMU_GPU_HOST_TIMEZONE:-1} ;;
+  *) fail "OMARCHY_QEMU_GPU_HOST_TIMEZONE must be 0 or 1" ;;
 esac
-host_options+=" tryomarchy.timezone=$host_timezone"
+if ((host_timezone_enabled)); then
+  host_timezone=$("$native_bridge" --host-timezone) || fail "cannot read the Mac time zone"
+  case $host_timezone in
+    '' | *[!A-Za-z0-9_+/-]* | /* | */ | *//* | . | .. | ./* | ../* | */./* | */../*) fail "invalid Mac time zone" ;;
+  esac
+  host_options+=" tryomarchy.timezone=$host_timezone"
+fi
 
 # One optional Mac folder for the guest. The app validates the selection
 # first; re-check so a stray environment value can never export an unsafe tree.
@@ -996,7 +1002,13 @@ start_bridge() { # index
     camera) "$native_bridge" --bridge-native-camera "$qemu_pid" "$camera_socket" 9>&- & ;;
     fido) "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- & ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;
-    timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
+    timezone)
+      if ((host_timezone_enabled)); then
+        "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- &
+      else
+        "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" --wake-only 9>&- &
+      fi
+      ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;
     stay-awake) "$native_bridge" --bridge-stay-awake "$qemu_pid" "$stay_awake_socket" 9>&- & ;;
   esac

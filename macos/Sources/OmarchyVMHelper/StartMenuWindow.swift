@@ -40,6 +40,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let usbDeviceStatus: () -> USBDeviceMenuState
     private let connectedUSBDevices: () -> [USBDeviceIdentity]
     private let saveUSBDevice: (USBDevicePreference) -> Void
+    private let shareMacLanguageAndTimeZone: () -> Bool
+    private let setShareMacLanguageAndTimeZone: (Bool) -> Void
     private let portForwardingStatus: () -> [PortForwardMapping]
     private let savePortForwarding: ([PortForwardMapping]) -> String?
     private let resources: () -> VMResources
@@ -151,6 +153,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         usbDeviceStatus: @escaping () -> USBDeviceMenuState = { .disabled },
         connectedUSBDevices: @escaping () -> [USBDeviceIdentity] = { [] },
         saveUSBDevice: @escaping (USBDevicePreference) -> Void = { _ in },
+        shareMacLanguageAndTimeZone: @escaping () -> Bool = { true },
+        setShareMacLanguageAndTimeZone: @escaping (Bool) -> Void = { _ in },
         portForwardingStatus: @escaping () -> [PortForwardMapping] = { [] },
         savePortForwarding: @escaping ([PortForwardMapping]) -> String? = { _ in nil },
         resources: @escaping () -> VMResources = { VMResourceLimits.current.defaults },
@@ -225,6 +229,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.usbDeviceStatus = usbDeviceStatus
         self.connectedUSBDevices = connectedUSBDevices
         self.saveUSBDevice = saveUSBDevice
+        self.shareMacLanguageAndTimeZone = shareMacLanguageAndTimeZone
+        self.setShareMacLanguageAndTimeZone = setShareMacLanguageAndTimeZone
         self.portForwardingStatus = portForwardingStatus
         self.savePortForwarding = savePortForwarding
         self.resources = resources
@@ -324,6 +330,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             setSharedFolderEnabled: { [weak self] in self?.changeSharedFolderEnabled($0) },
             chooseUSBDevice: { [weak self] in self?.beginUSBDeviceSelection() },
             setUSBDeviceEnabled: { [weak self] in self?.changeUSBDeviceEnabled($0) },
+            setShareMacLanguageAndTimeZone: { [weak self] in self?.changeShareMacLanguageAndTimeZone($0) },
             configureNetwork: { [weak self] in self?.beginNetworkConfiguration() },
             configurePortForwarding: { [weak self] in self?.beginPortForwardingConfiguration() },
             configureResources: { [weak self] in self?.beginResourceConfiguration() },
@@ -591,6 +598,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         let usbDevice = usbDeviceStatus()
         state.usbDeviceState = usbDevice
         state.usbDevice = StartMenuPresentation.usbDevice(state: usbDevice)
+        state.shareMacLanguageAndTimeZone = shareMacLanguageAndTimeZone()
 
         refreshNetwork()
         let portMappings = portForwardingStatus()
@@ -980,6 +988,20 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         )
     }
 
+    func changeShareMacLanguageAndTimeZone(_ isEnabled: Bool) {
+        guard !controlsBusy else { return }
+        setShareMacLanguageAndTimeZone(isEnabled)
+        state.shareMacLanguageAndTimeZone = isEnabled
+        NSAccessibility.post(
+            element: NSApplication.shared,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: StartMenuPresentation.macLanguageAndTimeZoneDetail(isEnabled: isEnabled),
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
     /// Settings return to their defaults; the VM and which VM is selected
     /// stay as they are.
     private func confirmSettingsReset() {
@@ -990,8 +1012,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Reset all settings?"
         alert.informativeText = state.runsInAnotherApp
-            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
-            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
+            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Mac Language & Time Zone, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
+            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Mac Language & Time Zone, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
         let reset = alert.addButton(withTitle: "Reset Settings")
         reset.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")

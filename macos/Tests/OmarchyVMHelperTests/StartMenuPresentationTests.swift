@@ -260,4 +260,12 @@ struct StartMenuPresentationTests {
             == "Video decoding and encoding use the CPU.")
     }
 
+    @Test("Mac language and time zone guidance distinguishes sharing and privacy")
+    func macLanguageAndTimeZoneGuidance() {
+        #expect(StartMenuPresentation.macLanguageAndTimeZoneDetail(isEnabled: true)
+            == "Shares your Mac’s language and time zone with Omarchy.")
+        #expect(StartMenuPresentation.macLanguageAndTimeZoneDetail(isEnabled: false)
+            == "Keeps your Mac’s language and time zone private from Omarchy.")
+    }
+
 }

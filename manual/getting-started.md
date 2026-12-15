@@ -10,7 +10,7 @@ You need an Apple Silicon Mac with macOS 15 or newer and about 15 GB free.
 
 The first launch downloads the Omarchy image (about 3 GB). An interrupted download resumes where it stopped. The launcher then verifies and unpacks the image, and shows each step and its progress.
 
-On first boot, Omarchy's setup asks for your account, keyboard and time zone. **Same as macOS** is preselected for the time zone, and the language follows the Mac's.
+On first boot, Omarchy's setup asks for your account, keyboard and time zone. **Same as macOS** is preselected for the time zone, and the language follows the Mac's. You can turn both off in the launcher's **Sharing** pane with **Mac Language & Time Zone**.
 
 ## The launcher
 

@@ -49,7 +49,7 @@ case $1 in
   --host-display-layout) printf '%s\n' "${FAKE_DISPLAY_LAYOUT-Virtual-1:0x0}" ;;
   --host-display-panel) printf '%s\n' "${FAKE_DISPLAY_PANEL-Virtual-1}" ;;
   --host-display-pixels) printf '%s\n' "${FAKE_DISPLAY_PIXELS-3024x1964}" ;;
-  --host-timezone) echo America/Sao_Paulo ;;
+  --host-timezone) [[ -z ${FAKE_HOST_TIMEZONE_FORBIDDEN:-} ]] || exit 1; echo America/Sao_Paulo ;;
   --sparsify) exit 0 ;;
   *) exit 1 ;;
 esac
@@ -632,6 +632,19 @@ assert_contains "$output" "mac=$mac,"
 output=$(launch)
 assert_contains "$output" "mac=$mac,"
 
+# --- host language and time zone can be kept private ----------------------------------
+launch_env=(OMARCHY_QEMU_GPU_HOST_TIMEZONE=0 FAKE_HOST_TIMEZONE_FORBIDDEN=1)
+output=$(launch)
+assert_not_contains "$output" "tryomarchy.timezone="
+assert_not_contains "$output" "tryomarchy.locale="
+assert_not_contains "$output" "tryomarchy.mac_language="
+assert_contains "$output" "nr=8,chardev=omarchy-timezone-bridge,name=dev.tryomarchy.timezone"
+grep -q -- '--bridge-native-timezone "\$qemu_pid" "\$timezone_socket" --wake-only' "$resources/scripts/run-qemu-gpu.sh" ||
+  fail "disabling host time zone must start the time zone bridge with --wake-only"
+launch_env=(OMARCHY_QEMU_GPU_HOST_TIMEZONE=2 OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+output=$(launch) && fail "OMARCHY_QEMU_GPU_HOST_TIMEZONE=2 was accepted"
+assert_contains "$output" "OMARCHY_QEMU_GPU_HOST_TIMEZONE must be 0 or 1"
+[[ ! -e $test_root/untouched ]] || fail "invalid OMARCHY_QEMU_GPU_HOST_TIMEZONE touched storage"
 # --- invalid inputs are refused before storage is touched ----------------------------------
 untouched="$test_root/untouched"
 for setting in OMARCHY_QEMU_GPU_CPUS=2 OMARCHY_QEMU_GPU_MEMORY_MIB=1024 OMARCHY_QEMU_GPU_MEMORY_MIB=lots \

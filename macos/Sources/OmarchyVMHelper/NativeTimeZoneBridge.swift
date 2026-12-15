@@ -71,21 +71,48 @@ final class HostWakeObservation {
 /// cannot change the Mac.
 final class NativeTimeZoneBridge {
     private let descriptor: Int32
+    private let publishTimeZone: Bool
 
-    init(targetPID: pid_t, socketPath: String) throws {
+    convenience init(targetPID: pid_t, socketPath: String, publishTimeZone: Bool = true) throws {
         guard let identity = KernelProcessIdentity.capture(processIdentifier: targetPID),
               identity.isQEMUSystemProcess else {
             throw HelperError.io("time zone bridge target is not a QEMU system process")
         }
-        descriptor = try NativeBridgeSocket.connectSecure(path: socketPath, label: "time zone")
+        let descriptor = try NativeBridgeSocket.connectSecure(path: socketPath, label: "time zone")
+        self.init(descriptor: descriptor, publishTimeZone: publishTimeZone)
+    }
+
+    init(descriptor: Int32, publishTimeZone: Bool = true) {
+        self.descriptor = descriptor
+        self.publishTimeZone = publishTimeZone
     }
 
     deinit { Darwin.close(descriptor) }
 
-    func run() throws {
-        // Without it the guest still finds a lost clock within its timer interval.
-        let wake = HostWakeObservation()
+    func run(wake: HostWakeObservation? = HostWakeObservation()) throws {
         var input = [UInt8](repeating: 0, count: 512)
+        var wakeDescriptor = wake?.descriptor ?? -1
+        if !publishTimeZone {
+            while true {
+                var events = [pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0),
+                              pollfd(fd: wakeDescriptor, events: Int16(POLLIN), revents: 0)]
+                let result = Darwin.poll(&events, 2, -1)
+                if result < 0 && errno == EINTR { continue }
+                if result < 0 { throw HelperError.io("cannot poll time zone channel") }
+                if events[1].revents != 0 {
+                    if wake?.drain() == true {
+                        try NativeBridgeSocket.writeAll(HostWake.message, to: descriptor, label: "time zone")
+                    }
+                    if events[1].revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
+                        wakeDescriptor = -1
+                    }
+                }
+                guard events[0].revents != 0 else { continue }
+                let count = Darwin.read(descriptor, &input, input.count)
+                if count == 0 { return }
+                if count < 0 && errno != EINTR { throw HelperError.io("cannot read time zone channel") }
+            }
+        }
         while true {
             try NativeBridgeSocket.writeAll(HostTimeZone.message(HostTimeZone.current()),
                                            to: descriptor, label: "time zone")
@@ -94,18 +121,23 @@ final class NativeTimeZoneBridge {
             let deadline = ProcessInfo.processInfo.systemUptime + 5
             waiting: while ProcessInfo.processInfo.systemUptime < deadline {
                 var events = [pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0),
-                              pollfd(fd: wake?.descriptor ?? -1, events: Int16(POLLIN), revents: 0)]
+                              pollfd(fd: wakeDescriptor, events: Int16(POLLIN), revents: 0)]
                 let remaining = Int32(max(1, (deadline - ProcessInfo.processInfo.systemUptime) * 1000))
                 let result = Darwin.poll(&events, 2, remaining)
                 if result < 0 && errno == EINTR { continue }
                 if result < 0 { throw HelperError.io("cannot poll time zone channel") }
                 if result == 0 { break }
-                if events[1].revents != 0, wake?.drain() == true {
-                    // Written while QEMU may still be stopped; the guest reads
-                    // it as soon as the VM continues. The zone follows, in
-                    // case the Mac changed it while asleep.
-                    try NativeBridgeSocket.writeAll(HostWake.message, to: descriptor, label: "time zone")
-                    break waiting
+                if events[1].revents != 0 {
+                    if events[1].revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
+                        wakeDescriptor = -1
+                    }
+                    if wake?.drain() == true {
+                        // Written while QEMU may still be stopped; the guest reads
+                        // it as soon as the VM continues. The zone follows, in
+                        // case the Mac changed it while asleep.
+                        try NativeBridgeSocket.writeAll(HostWake.message, to: descriptor, label: "time zone")
+                        break waiting
+                    }
                 }
                 guard events[0].revents != 0 else { continue }
                 let count = Darwin.read(descriptor, &input, input.count)
