@@ -2615,6 +2615,7 @@ class SetupFormDefaults(unittest.TestCase):
 
     def test_exits_cleanly_without_writing_when_cmdline_has_no_timezone(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         environment = tmp / "run/setup-form.env"
         cmdline = tmp / "cmdline"
         cmdline.write_text("omarchy.qemu_virgl=1 tryomarchy.keyboard=ansi\n")

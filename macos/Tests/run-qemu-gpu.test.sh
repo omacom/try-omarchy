@@ -635,9 +635,12 @@ assert_contains "$output" "mac=$mac,"
 # --- host language and time zone can be kept private ----------------------------------
 launch_env=(OMARCHY_QEMU_GPU_HOST_TIMEZONE=0 FAKE_HOST_TIMEZONE_FORBIDDEN=1)
 output=$(launch)
-assert_not_contains "$output" "tryomarchy.timezone="
-assert_not_contains "$output" "tryomarchy.locale="
-assert_not_contains "$output" "tryomarchy.mac_language="
+encoded_host=$(printf '%s\n' "$output" | sed -n 's/.*io\.systemd\.credential\.binary:tryomarchy\.host=\([^ ]*\).*/\1/p')
+[[ -n $encoded_host ]] || fail "private host launch did not pass tryomarchy.host"
+decoded_host=$(python3 -c 'import base64, sys; print(base64.b64decode(sys.argv[1]).decode())' "$encoded_host")
+assert_not_contains "$decoded_host" "tryomarchy.timezone="
+assert_not_contains "$decoded_host" "tryomarchy.locale="
+assert_not_contains "$decoded_host" "tryomarchy.mac_language="
 assert_contains "$output" "nr=8,chardev=omarchy-timezone-bridge,name=dev.tryomarchy.timezone"
 grep -q -- '--bridge-native-timezone "\$qemu_pid" "\$timezone_socket" --wake-only' "$resources/scripts/run-qemu-gpu.sh" ||
   fail "disabling host time zone must start the time zone bridge with --wake-only"

@@ -81,7 +81,7 @@ struct TimeZoneBridgeTests {
 
         notify_post(name)
         event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
-        #expect(Darwin.poll(&event, 1, 2_000) == 1)
+        try #require(Darwin.poll(&event, 1, 2_000) == 1)
         var buffer = [UInt8](repeating: 0, count: 128)
         let count = Darwin.read(peer, &buffer, buffer.count)
         #expect(count == HostWake.message.count)
@@ -89,7 +89,7 @@ struct TimeZoneBridgeTests {
 
         Darwin.close(peer)
         peerClosed = true
-        #expect(finished.wait(timeout: .now() + 2) == .success)
+        try #require(finished.wait(timeout: .now() + 2) == .success)
         #expect(runError == nil)
     }
 }

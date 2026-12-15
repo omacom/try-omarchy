@@ -128,10 +128,11 @@ final class NativeTimeZoneBridge {
                 if result < 0 { throw HelperError.io("cannot poll time zone channel") }
                 if result == 0 { break }
                 if events[1].revents != 0 {
+                    let drained = wake?.drain() == true
                     if events[1].revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
                         wakeDescriptor = -1
                     }
-                    if wake?.drain() == true {
+                    if drained {
                         // Written while QEMU may still be stopped; the guest reads
                         // it as soon as the VM continues. The zone follows, in
                         // case the Mac changed it while asleep.
