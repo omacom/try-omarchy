@@ -1,0 +1,67 @@
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 2b7a41c..52810f4 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -170,6 +170,8 @@ static const Property virtio_gpu_gl_properties[] = {
+                     VIRTIO_GPU_FLAG_VENUS_ENABLED, false),
+     DEFINE_PROP_BIT("drm_native_context", VirtIOGPU, parent_obj.conf.flags,
+                     VIRTIO_GPU_FLAG_DRM_ENABLED, false),
++    DEFINE_PROP_BIT("video", VirtIOGPU, parent_obj.conf.flags,
++                    VIRTIO_GPU_FLAG_VIDEO_ENABLED, false),
+ };
+ 
+ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index bd453f3..a292a03 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -22,6 +22,7 @@
+ 
+ #include "ui/egl-helpers.h"
+ 
++#define VIRGL_RENDERER_UNSTABLE_APIS
+ #include <virglrenderer.h>
+ 
+ /*
+@@ -1539,11 +1540,19 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+             return -EINVAL;
+         }
+     }
++    if (virtio_gpu_video_enabled(g->parent_obj.conf)) {
++        flags |= VIRGL_RENDERER_USE_VIDEO;
++    }
+ #endif
+ 
+     ret = virgl_renderer_init(g, flags, &virtio_gpu_3d_cbs);
+     if (ret != 0) {
+-        error_report("virgl could not be initialized: %d", ret);
++        if (virtio_gpu_video_enabled(g->parent_obj.conf)) {
++            error_report("virgl video acceleration failed to initialize: %d",
++                         ret);
++        } else {
++            error_report("virgl could not be initialized: %d", ret);
++        }
+         return ret;
+     }
+ 
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 220231e..0025049 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -101,6 +101,7 @@ enum virtio_gpu_base_conf_flags {
+     VIRTIO_GPU_FLAG_VENUS_ENABLED,
+     VIRTIO_GPU_FLAG_RESOURCE_UUID_ENABLED,
+     VIRTIO_GPU_FLAG_DRM_ENABLED,
++    VIRTIO_GPU_FLAG_VIDEO_ENABLED,
+ };
+ 
+ #define virtio_gpu_virgl_enabled(_cfg) \
+@@ -125,6 +126,8 @@ enum virtio_gpu_base_conf_flags {
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_VENUS_ENABLED))
+ #define virtio_gpu_drm_enabled(_cfg) \
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_DRM_ENABLED))
++#define virtio_gpu_video_enabled(_cfg) \
++    (_cfg.flags & (1 << VIRTIO_GPU_FLAG_VIDEO_ENABLED))
+ 
+ struct virtio_gpu_base_conf {
+     uint32_t max_outputs;

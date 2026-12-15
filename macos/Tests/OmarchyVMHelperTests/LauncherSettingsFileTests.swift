@@ -62,12 +62,15 @@ struct LauncherSettingsFileTests {
         try PortForwardingPreferenceStore(storage: fixture.vmSettings(legacy: false)).save([PortForwardPreset.ssh])
         VMResourcePreferenceStore(storage: fixture.vmSettings(legacy: false))
             .save(VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
+        VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false))
+            .save(VideoAccelerationPreferences(isEnabled: true))
 
         let reopened = fixture.vmSettings(legacy: false)
         #expect(VMNetworkPreferenceStore(storage: reopened).load() == network)
         #expect(FullscreenPreferenceStore(storage: reopened).load() == FullscreenPreferences(isImmersive: false, usesNotch: false))
         #expect(PortForwardingPreferenceStore(storage: reopened).load() == [PortForwardPreset.ssh])
         #expect(VMResourcePreferenceStore(storage: reopened).load() == VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
+        #expect(VideoAccelerationPreferenceStore(storage: reopened).load() == VideoAccelerationPreferences(isEnabled: true))
 
         let attributes = try FileManager.default.attributesOfItem(atPath: fixture.settingsURL.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
@@ -75,7 +78,8 @@ struct LauncherSettingsFileTests {
         #expect(file["schemaVersion"] as? Int == 1)
         let settings = try #require(file["settings"] as? [String: Any])
         #expect(Set(settings.keys) == [VMNetworkPreferenceStore.key, FullscreenPreferenceStore.key,
-                                       PortForwardingPreferenceStore.key, VMResourcePreferenceStore.key])
+                                       PortForwardingPreferenceStore.key, VMResourcePreferenceStore.key,
+                                       VideoAccelerationPreferenceStore.key])
 
         VMResourcePreferenceStore(storage: reopened).clear()
         #expect(VMResourcePreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == nil)
@@ -116,19 +120,29 @@ struct LauncherSettingsFileTests {
         let fixture = try LauncherSettingsFixture()
         let pending = SharedFolderPreference(path: "/Users/someone/Shared", isEnabled: true)
         SharedFolderPreferenceStore(storage: fixture.vmSettings()).save(pending)
+        VideoAccelerationPreferenceStore(storage: fixture.vmSettings())
+            .save(VideoAccelerationPreferences(isEnabled: true))
         #expect(!FileManager.default.fileExists(atPath: fixture.settingsURL.path))
         #expect(fixture.legacy.data(forKey: SharedFolderPreferenceStore.key) != nil)
+        #expect(fixture.legacy.data(forKey: VideoAccelerationPreferenceStore.key) != nil)
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings()).load() == pending)
+        #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings()).load()
+            == VideoAccelerationPreferences(isEnabled: true))
 
         SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).save(.disabled)
         #expect(!FileManager.default.fileExists(atPath: fixture.settingsURL.path))
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .disabled)
+        #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .defaults)
 
         try fixture.markWorkspace()
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .disabled)
+        #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .defaults)
         fixture.vmSettings().adoptLegacySettings()
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == pending)
+        #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false)).load()
+            == VideoAccelerationPreferences(isEnabled: true))
         #expect(fixture.legacy.data(forKey: SharedFolderPreferenceStore.key) == nil)
+        #expect(fixture.legacy.data(forKey: VideoAccelerationPreferenceStore.key) == nil)
     }
 
     @Test("the full app's UserDefaults move into the file once")

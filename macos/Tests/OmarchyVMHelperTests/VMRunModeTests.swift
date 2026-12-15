@@ -517,6 +517,7 @@ struct VMRunLaunchSettingsTests {
         var keyboard = KeyboardRoutingPreferences.defaults
         keyboard.media = .omarchy
         KeyboardRoutingPreferenceStore(storage: settings).save(keyboard)
+        VideoAccelerationPreferenceStore(storage: settings).save(VideoAccelerationPreferences(isEnabled: true))
         try VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
 
         let configuration = VMRunConfiguration(productName: "Omarchy Installer", storageRoot: fixture.root.path,
@@ -533,6 +534,7 @@ struct VMRunLaunchSettingsTests {
         #expect(environment[FullscreenLaunchConfiguration.immersiveEnvironmentKey] == "0")
         #expect(environment[KeyboardRoutingLaunchConfiguration.mediaKeysEnvironmentKey] == "1")
         #expect(environment[FullscreenLaunchConfiguration.displaysEnvironmentKey] == "0")
+        #expect(environment[VideoAccelerationLaunchConfiguration.environmentKey] == "1")
         #expect(environment[VMNetworkPolicy.modeKey] == VMNetworkMode.nat.rawValue)
     }
 
@@ -549,6 +551,7 @@ struct VMRunLaunchSettingsTests {
         #expect(environment[KeyboardRoutingLaunchConfiguration.hostKeysEnvironmentKey]
             == KeyboardRoutingPreferences.defaults.hostKeycodes.map(String.init).joined(separator: ","))
         #expect(environment[KeyboardRoutingLaunchConfiguration.mediaKeysEnvironmentKey] == "0")
+        #expect(environment[VideoAccelerationLaunchConfiguration.environmentKey] == "0")
 
         let automatic = try resolve(VMRunConfiguration(productName: "Omarchy Installer",
                                                        storageRoot: fixture.root.path)).get().environment
@@ -687,9 +690,11 @@ struct VMRunLaunchSettingsTests {
         let resolved = try resolve(configuration, environment: [
             PortForwardPolicy.environmentKey: "tcp:2299:22",
             FullscreenLaunchConfiguration.immersiveEnvironmentKey: "0",
+            VideoAccelerationLaunchConfiguration.environmentKey: "1",
         ]).get()
         #expect(resolved.environment[PortForwardPolicy.environmentKey] == "tcp:2299:22")
         #expect(resolved.environment[FullscreenLaunchConfiguration.immersiveEnvironmentKey] == "0")
+        #expect(resolved.environment[VideoAccelerationLaunchConfiguration.environmentKey] == "1")
         #expect(resolved.portForwardMappings.isEmpty)
     }
 

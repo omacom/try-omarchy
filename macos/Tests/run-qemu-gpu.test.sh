@@ -301,7 +301,8 @@ mv "$test_root/vm.json" "$state/shell/vm.json"
 
 # --- immersive mode gets one virtio-gpu head per Mac display ------------------------
 output=$(launch)
-assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,"
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,romfile="
+assert_not_contains "$output" "video=on"
 # A window keeps the first mode of old; a bad answer or none does too.
 output=$(OMARCHY_QEMU_GPU_IMMERSIVE=0 launch)
 assert_contains "$output" "max_outputs=1,xres=1920,yres=1080,"
@@ -539,6 +540,42 @@ assert_contains "$output" "cannot release the keyboard from a shortcut"
 launch_env=(OMARCHY_QEMU_GPU_RELEASE_KEY=)
 output=$(launch)
 assert_not_contains "$output" "release-key="
+
+mkdir -p "$resources/runtime/lib"
+printf '/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox\n' \
+  >"$resources/runtime/lib/libvirglrenderer.1.dylib"
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' 'virgl video acceleration'
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
+output=$(launch)
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,video=on,romfile="
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=0)
+output=$(launch)
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,romfile="
+assert_not_contains "$output" "video=on"
+printf 'no video backend\n' >"$resources/runtime/lib/libvirglrenderer.1.dylib"
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
+output=$(launch) && fail "a libvirglrenderer without VideoToolbox was accepted"
+assert_contains "$output" "lacks hardware video acceleration"
+rm -f "$resources/runtime/lib/libvirglrenderer.1.dylib"
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
+output=$(launch) && fail "a runtime missing libvirglrenderer was accepted"
+assert_contains "$output" "lacks hardware video acceleration"
+printf '/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox\n' \
+  >"$resources/runtime/lib/libvirglrenderer.1.dylib"
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=1)
+output=$(launch) && fail "a QEMU without hardware video acceleration was accepted"
+assert_contains "$output" "lacks hardware video acceleration"
+launch_env=(OMARCHY_QEMU_GPU_VIDEO=0)
+output=$(launch)
+assert_not_contains "$output" "video=on"
+rm -f "$resources/runtime/lib/libvirglrenderer.1.dylib"
+for video in 2 yes; do
+  launch_env=(OMARCHY_QEMU_GPU_VIDEO="$video" OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+  output=$(launch) && fail "video acceleration $video was accepted"
+  assert_contains "$output" "OMARCHY_QEMU_GPU_VIDEO must be 0 or 1"
+  [[ ! -e $test_root/untouched ]] || fail "video acceleration $video touched storage"
+done
 
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a)
 output=$(launch)

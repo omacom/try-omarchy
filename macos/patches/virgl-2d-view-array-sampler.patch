@@ -1,0 +1,162 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 16fe301..2abc255 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -3739,6 +3739,22 @@ static GLenum vrend_get_arb_format(enum virgl_formats format)
+    }
+ }
+ 
++static void vrend_mark_2d_view_key_dirty(struct vrend_context *ctx,
++                                         uint32_t shader_type,
++                                         const struct vrend_sampler_view *old_view,
++                                         const struct vrend_sampler_view *new_view)
++{
++   bool old_2d = old_view && old_view->target == GL_TEXTURE_2D;
++   bool new_2d = new_view && new_view->target == GL_TEXTURE_2D;
++
++   if (old_2d == new_2d)
++      return;
++   if (shader_type == PIPE_SHADER_COMPUTE)
++      ctx->sub->cs_shader_dirty = true;
++   else
++      ctx->sub->shader_dirty = true;
++}
++
+ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+                                    uint32_t shader_type,
+                                    uint32_t index,
+@@ -3751,6 +3767,7 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+    if (handle) {
+       view = vrend_object_lookup(ctx->sub->object_hash, handle, VIRGL_OBJECT_SAMPLER_VIEW);
+       if (!view) {
++         vrend_mark_2d_view_key_dirty(ctx, shader_type, shader_view->views[index], NULL);
+          vrend_sampler_view_reference(&shader_view->views[index], NULL);
+          vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_HANDLE, handle);
+          return;
+@@ -3852,6 +3869,7 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+       }
+    }
+ 
++   vrend_mark_2d_view_key_dirty(ctx, shader_type, shader_view->views[index], view);
+    vrend_sampler_view_reference(&shader_view->views[index], view);
+ }
+ 
+@@ -3864,8 +3882,10 @@ void vrend_set_num_sampler_views(struct vrend_context *ctx,
+    int i;
+ 
+    struct vrend_shader_view *shader_view = &ctx->sub->views[shader_type];
+-   for (i = last_slot; i < shader_view->max_num_views; i++)
++   for (i = last_slot; i < shader_view->max_num_views; i++) {
++      vrend_mark_2d_view_key_dirty(ctx, shader_type, shader_view->views[i], NULL);
+       vrend_sampler_view_reference(&shader_view->views[i], NULL);
++   }
+ 
+    shader_view->max_num_views = last_slot;
+ }
+@@ -4410,6 +4430,9 @@ static inline void vrend_fill_shader_key(struct vrend_sub_context *sub_ctx,
+          vrend_shader_sampler_views_mask_set(key->sampler_views_emulated_rect_mask, i);
+       }
+ 
++      if (view->target == GL_TEXTURE_2D)
++         vrend_shader_sampler_views_mask_set(key->sampler_views_2d_mask, i);
++
+       /* Native GL already applies alpha swizzles in sampler state. Applying
+        * OOOR again in the shader would read zero instead of glyph coverage. */
+       if (view->texture->target == GL_TEXTURE_BUFFER) {
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 10eff2f..a7177c7 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2755,7 +2755,8 @@ static void emit_txq(struct dump_ctx *ctx,
+                      uint32_t sreg_index,
+                      const char *srcs[4],
+                      const char *dst,
+-                     const char *writemask)
++                     const char *writemask,
++                     bool layered_2d)
+ {
+    unsigned twm = TGSI_WRITEMASK_NONE;
+    char bias[128] = "";
+@@ -2847,6 +2848,8 @@ static void emit_txq(struct dump_ctx *ctx,
+             twm = TGSI_WRITEMASK_XYZ;
+             break;
+          }
++         if (layered_2d)
++            twm = TGSI_WRITEMASK_XYZ;
+       }
+    }
+ 
+@@ -2864,9 +2867,14 @@ static void emit_txq(struct dump_ctx *ctx,
+          writemask = wm_buffer;
+       }
+ 
+-      emit_buff(&ctx->glsl_strbufs, "%s%s = %s(textureSize(%s%s))%s;\n", dst,
+-                get_wm_string(twm), get_string(dtypeprefix),
+-                srcs[sampler_index], bias, txq_returns_vec ? writemask : "");
++      if (layered_2d)
++         emit_buff(&ctx->glsl_strbufs, "%s%s = %s(ivec3(textureSize(%s%s), 1))%s;\n", dst,
++                   get_wm_string(twm), get_string(dtypeprefix),
++                   srcs[sampler_index], bias, writemask);
++      else
++         emit_buff(&ctx->glsl_strbufs, "%s%s = %s(textureSize(%s%s))%s;\n", dst,
++                   get_wm_string(twm), get_string(dtypeprefix),
++                   srcs[sampler_index], bias, txq_returns_vec ? writemask : "");
+    }
+ }
+ 
+@@ -5547,6 +5555,25 @@ add_missing_inputs(const struct dump_ctx *ctx, struct vrend_shader_io *inputs,
+    return num_inputs;
+ }
+ 
++/* Gallium samples a 2D view through a 2D_ARRAY sampler at layer 0, but GL
++ * leaves the sampler2DArray binding empty and returns zero. */
++static bool retarget_2d_array_tex(const struct dump_ctx *ctx,
++                                  struct tgsi_full_instruction *inst,
++                                  uint32_t sreg_index)
++{
++   if (!inst->Instruction.Texture ||
++       inst->Texture.Texture != TGSI_TEXTURE_2D_ARRAY ||
++       sreg_index >= ARRAY_SIZE(ctx->samplers) ||
++       (ctx->info.indirect_files & (1 << TGSI_FILE_SAMPLER)) ||
++       !vrend_shader_sampler_views_mask_get(ctx->key->sampler_views_2d_mask, sreg_index))
++      return false;
++
++   inst->Texture.Texture = TGSI_TEXTURE_2D;
++   if (inst->Instruction.Opcode == TGSI_OPCODE_TXP)
++      inst->Instruction.Opcode = TGSI_OPCODE_TEX;
++   return true;
++}
++
+ static bool
+ iter_instruction(struct tgsi_iterate_context *iter,
+                  struct tgsi_full_instruction *inst)
+@@ -5614,6 +5641,8 @@ iter_instruction(struct tgsi_iterate_context *iter,
+    for (size_t i = 0; i < ARRAY_SIZE(dsts); ++i)
+       dsts[i] = ctx->dst_bufs[i].buf;
+ 
++   bool layered_2d = retarget_2d_array_tex(ctx, inst, sinfo.sreg_index);
++
+    switch (inst->Instruction.Opcode) {
+    case TGSI_OPCODE_SQRT:
+    case TGSI_OPCODE_DSQRT:
+@@ -5849,7 +5878,7 @@ iter_instruction(struct tgsi_iterate_context *iter,
+       emit_lodq(ctx, inst, &sinfo, &dinfo, srcs, dsts[0], writemask);
+       break;
+    case TGSI_OPCODE_TXQ:
+-      emit_txq(ctx, inst, sinfo.sreg_index, srcs, dsts[0], writemask);
++      emit_txq(ctx, inst, sinfo.sreg_index, srcs, dsts[0], writemask, layered_2d);
+       break;
+    case TGSI_OPCODE_TXQS:
+       emit_txqs(ctx, inst, sinfo.sreg_index, srcs, dsts[0]);
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index 825ffe9..15a21b1 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -220,6 +220,7 @@ struct vrend_shader_key {
+ 
+    uint64_t sampler_views_lower_swizzle_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
+    uint64_t sampler_views_emulated_rect_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
++   uint64_t sampler_views_2d_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
+    uint16_t tex_swizzle[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+ 
+    uint8_t ssbo_binding_offset;

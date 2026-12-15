@@ -57,6 +57,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let networkStore: VMNetworkPreferenceStore
     private let fullscreenPreferenceStore: FullscreenPreferenceStore
     private let keyboardRoutingPreferenceStore: KeyboardRoutingPreferenceStore
+    private let videoAccelerationPreferenceStore: VideoAccelerationPreferenceStore
     private let startupPreferenceStore: StartupPreferenceStore
     private let resourcePreferenceStore: VMResourcePreferenceStore
     private let resourceLimits: VMResourceLimits
@@ -129,6 +130,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         self.networkStore = VMNetworkPreferenceStore(storage: vmSettings)
         self.fullscreenPreferenceStore = FullscreenPreferenceStore(storage: vmSettings)
         self.keyboardRoutingPreferenceStore = KeyboardRoutingPreferenceStore(storage: vmSettings)
+        self.videoAccelerationPreferenceStore = VideoAccelerationPreferenceStore(storage: vmSettings)
         self.startupPreferenceStore = startupPreferenceStore
         self.resourcePreferenceStore = VMResourcePreferenceStore(storage: vmSettings)
         self.resourceLimits = resourceLimits
@@ -306,6 +308,12 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             minimumDiskGiB: { [weak self] in self?.minimumDiskGiB() ?? 1 },
             saveResources: { [weak self] resources in
                 self?.resourcePreferenceStore.save(resources)
+            },
+            videoAcceleration: { [weak self] in
+                self?.videoAccelerationPreferenceStore.load().isEnabled ?? false
+            },
+            setVideoAcceleration: { [weak self] isEnabled in
+                self?.videoAccelerationPreferenceStore.save(VideoAccelerationPreferences(isEnabled: isEnabled))
             },
             networkPreferences: { [weak self] in self?.resolvedNetworkPreferences() ?? VMNetworkPreferences() },
             saveNetworkPreferences: { [weak self] preferences in
@@ -516,6 +524,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         try? networkStore.save(VMNetworkPreferences())
         fullscreenPreferenceStore.save(.defaults)
         keyboardRoutingPreferenceStore.save(.defaults)
+        videoAccelerationPreferenceStore.save(.defaults)
         resourcePreferenceStore.clear()
         if let root = startupPreferenceRoot() {
             try? startupPreferenceStore.save(false, storageRoot: root)
@@ -646,7 +655,11 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             preferences: resolvedResources(),
             limits: resourceLimits
         )
-        let language = LanguageLaunchConfiguration.make(baseEnvironment: resources.environment)
+        let video = VideoAccelerationLaunchConfiguration.make(
+            baseEnvironment: resources.environment,
+            preferences: videoAccelerationPreferenceStore.load()
+        )
+        let language = LanguageLaunchConfiguration.make(baseEnvironment: video.environment)
         var storageEnvironment = language.environment
         if let directory = disposableWorkspace.directory {
             storageEnvironment[StorageLocationPolicy.environmentKey] = directory.path

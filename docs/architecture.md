@@ -74,6 +74,9 @@ only after a flush, so VirGL flushes context 0 after each upload. VirGL leaves
 capability bit 19 clear: Mesa 26.3 reads it as support for GBM format and layout
 queries, which a Mac has no GBM to answer. The guest runs
 Omarchy's own aarch64 Hyprland package unpatched.
+
+Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`). Turning on the Beta **Video Acceleration** setting sets `OMARCHY_QEMU_GPU_VIDEO=1` and starts `virtio-gpu-gl-pci` with `video=on`. Guest Mesa VA-API (`virtio_gpu_drv_video.so`) then forwards H.264 and HEVC decoding and encoding through `virglrenderer` to macOS VideoToolbox.
+
 Storage, networking, audio, and input use their matching
 QEMU virtual devices and host backends.
 The edk2 firmware has no virtio keyboard driver, so the VM also has a USB keyboard on an xHCI controller for the firmware and Limine's menu. QEMU sends keys to the USB keyboard until Linux starts its virtio keyboard driver, and to the virtio keyboard after that. Each reset hands the keys back to the USB keyboard.

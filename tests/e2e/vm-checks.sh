@@ -3,15 +3,17 @@
 # What only the real VM has, as root in the guest: the Mac on the other side of
 # the virtio ports, VirGL on the Mac's GPU, and the shared folder.
 #
-#   vm-checks.sh USER MAC_TIME_ZONE [SHARE_TOKEN]
+#   vm-checks.sh USER MAC_TIME_ZONE [SHARE_TOKEN] [VIDEO_ACCEL]
 #
 # SHARE_TOKEN: the content of e2e-from-mac.txt in the shared folder; the
-# guest writes e2e-from-guest.txt back. Prints "ok", "FAIL" or "note" lines.
+# guest writes e2e-from-guest.txt back. VIDEO_ACCEL: 1 when
+# OMARCHY_QEMU_GPU_VIDEO=1 is enabled. Prints "ok", "FAIL" or "note" lines.
 
 set -uo pipefail
 user=$1
 mac_zone=$2
 share_token=${3:-}
+video_accel=${4:-0}
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; }
 note() { echo "note $*"; }
@@ -63,6 +65,47 @@ if as_user cc -O2 -o /tmp/virgl-smoke /ci/virgl-smoke.c -lEGL -lGLESv2 2>/tmp/vi
   else bad "the rendering smoke test failed"; sed 's/^/     /' <<<"$output"; fi
 else
   bad "the rendering smoke test does not compile"; tail -5 /tmp/virgl-smoke.log | sed 's/^/     /'
+fi
+
+# --- video acceleration ----------------------------------------------------------------
+if [[ $video_accel == 1 ]]; then
+  vaapi_clip=/tmp/e2e-vaapi-h264.mp4
+  rm -f "$vaapi_clip"
+  if as_user ffmpeg -hide_banner -loglevel error -y \
+    -vaapi_device /dev/dri/renderD128 \
+    -f lavfi -i testsrc2=size=320x240:rate=30:duration=1 \
+    -vf 'format=nv12,hwupload' -c:v h264_vaapi "$vaapi_clip" && [[ -s $vaapi_clip ]]; then
+    ok "VA-API encodes H.264 through /dev/dri/renderD128"
+    decode_out=$(as_user ffmpeg -hide_banner -loglevel info \
+      -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
+      -hwaccel_output_format vaapi \
+      -i "$vaapi_clip" -vf 'hwdownload,format=yuv420p,showinfo' -f null - 2>&1)
+    decode_status=$?
+    means=$(grep -oE 'mean:\[[0-9 ]+\]' <<<"$decode_out" || true)
+    if ((decode_status == 0)) && [[ -n $means ]] && grep -qv '^mean:\[0 0 0\]$' <<<"$means"; then
+      ok "VA-API decodes H.264 with non-zero frames"
+    else
+      bad "VA-API H.264 decode failed or produced blank frames"
+      tail -5 <<<"$decode_out" | sed 's/^/     /'
+    fi
+    convert_out=$(as_user ffmpeg -hide_banner -loglevel info \
+      -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
+      -hwaccel_output_format vaapi \
+      -i "$vaapi_clip" -vf 'hwdownload,format=nv12,showinfo' -f null - 2>&1)
+    convert_status=$?
+    means=$(grep -oE 'mean:\[[0-9 ]+\]' <<<"$convert_out" || true)
+    if ((convert_status == 0)) && [[ -n $means ]] && grep -qvE '^mean:\[0( [0-9]+)*\]$' <<<"$means"; then
+      ok "VA-API converts decoded frames to NV12 with non-zero pixels"
+    else
+      bad "VA-API NV12 conversion failed or produced blank frames"
+      tail -5 <<<"$convert_out" | sed 's/^/     /'
+    fi
+  else
+    bad "VA-API H.264 encode failed on /dev/dri/renderD128"
+  fi
+  rm -f "$vaapi_clip"
+else
+  note "hardware video acceleration is off (OMARCHY_QEMU_GPU_VIDEO=0)"
 fi
 
 # --- shared folder ---------------------------------------------------------------------
