@@ -30,14 +30,19 @@ enum NativeCameraWireFormat {
     }
 
     static func message(kind: MessageKind, sequence: UInt32, payload: Data) -> Data {
-        var result = Data(capacity: headerBytes + payload.count)
+        var result = header(kind: kind, sequence: sequence, payloadBytes: payload.count)
+        result.append(payload)
+        return result
+    }
+
+    static func header(kind: MessageKind, sequence: UInt32, payloadBytes: Int) -> Data {
+        var result = Data(capacity: headerBytes + payloadBytes)
         result.append(magic)
         result.append(version)
         result.append(kind.rawValue)
         result.append(contentsOf: [0, 0])
-        append(UInt32(payload.count), to: &result)
+        append(UInt32(payloadBytes), to: &result)
         append(sequence, to: &result)
-        result.append(payload)
         return result
     }
 
@@ -71,6 +76,7 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private var sessionObservers: [NSObjectProtocol] = []
     private var streaming = false
     private var stopped = false
+    // Only the serial video queue numbers frames. Status messages use sequence zero.
     private var sequence: UInt32 = 0
 
     init(targetPID: pid_t, socketPath: String) throws {
@@ -314,15 +320,11 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         do {
-            let payload = try copyNV12Payload(from: pixelBuffer)
+            let nextSequence = sequence &+ 1
+            let message = try Self.frameMessage(from: pixelBuffer, sequence: nextSequence)
             writeLock.lock()
-            sequence &+= 1
-            let message = NativeCameraWireFormat.message(
-                kind: .frame,
-                sequence: sequence,
-                payload: payload
-            )
             defer { writeLock.unlock() }
+            sequence = nextSequence
             try NativeBridgeSocket.writeAll(message, to: descriptor, label: "camera")
         } catch {
             stateLock.lock()
@@ -336,7 +338,7 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
-    private func copyNV12Payload(from pixelBuffer: CVPixelBuffer) throws -> Data {
+    static func frameMessage(from pixelBuffer: CVPixelBuffer, sequence: UInt32) throws -> Data {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -358,12 +360,15 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-        var payload = Data(count: NativeCameraWireFormat.frameBytes)
-        try payload.withUnsafeMutableBytes { destination in
+        var message = NativeCameraWireFormat.header(
+            kind: .frame, sequence: sequence, payloadBytes: NativeCameraWireFormat.frameBytes
+        )
+        message.count += NativeCameraWireFormat.frameBytes
+        try message.withUnsafeMutableBytes { destination in
             guard let destinationBase = destination.baseAddress else {
                 throw HelperError.io("cannot allocate a camera frame")
             }
-            var destinationOffset = 0
+            var destinationOffset = NativeCameraWireFormat.headerBytes
             for plane in 0..<2 {
                 guard let sourceBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane) else {
                     throw HelperError.io("the Mac camera frame has no plane storage")
@@ -394,7 +399,7 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                 throw HelperError.io("the Mac camera frame is incomplete")
             }
         }
-        return payload
+        return message
     }
 
     private func sendStatus(_ fields: [String: Any]) throws {
