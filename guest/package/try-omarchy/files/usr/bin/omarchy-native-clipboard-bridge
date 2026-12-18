@@ -14,6 +14,7 @@ observe and replace the Hyprland selection without holding keyboard focus.
 from __future__ import annotations
 
 import base64
+from functools import partial
 import hashlib
 import json
 import os
@@ -242,6 +243,13 @@ def wl_copy(mime: str, payload: bytes) -> None:
     )
 
 
+def write_all(descriptor: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    offset = 0
+    while offset < len(view):
+        offset += os.write(descriptor, view[offset:])
+
+
 def open_port() -> int:
     while True:
         try:
@@ -278,11 +286,7 @@ def main() -> int:
 
     descriptor = open_port()
 
-    def send(payload: bytes) -> None:
-        offset = 0
-        while offset < len(payload):
-            offset += os.write(descriptor, payload[offset:])
-
+    send = partial(write_all, descriptor)
     sync = ClipboardSync(send, wl_copy)
     watcher = subprocess.Popen(
         ["wl-paste", "--watch", os.path.realpath(sys.argv[0]), "--emit"],
