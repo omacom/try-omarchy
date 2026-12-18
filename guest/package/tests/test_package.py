@@ -1295,6 +1295,23 @@ def load(path, name):
     return module
 
 
+class ClipboardPortWrites(unittest.TestCase):
+    def test_short_writes_reuse_the_message_and_deliver_every_byte(self):
+        bridge = load(FILES / "usr/bin/omarchy-native-clipboard-bridge", "clipboard_bridge")
+        message = bytes(range(251)) * 300
+        received = bytearray()
+
+        def short_write(fd, remaining):
+            self.assertIs(remaining.obj, message)
+            chunk = remaining[:32768]
+            received.extend(chunk)
+            return len(chunk)
+
+        with mock.patch.object(bridge.os, "write", short_write):
+            bridge.write_all(7, message)
+        self.assertEqual(received, message)
+
+
 class AudioBridge(unittest.TestCase):
     # Each pactl run is a client PipeWire, WirePlumber and the shell react to;
     # polling them every 0.25 s kept ~70% of a core busy on an idle desktop.
