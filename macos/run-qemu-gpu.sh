@@ -226,11 +226,12 @@ done
 # --- bridges -----------------------------------------------------------------
 # Audio and the guest status always run. The app that starts the VM chooses
 # the others; without settings the guest has no settings port, so Omarchy's
-# Setup menu shows no row for an app that cannot open them.
-enabled_bridges=${OMARCHY_QEMU_GPU_BRIDGES-clipboard authentication camera battery timezone settings}
+# Setup menu shows no row for an app that cannot open them, and without
+# stay-awake it has no Stay Awake port.
+enabled_bridges=${OMARCHY_QEMU_GPU_BRIDGES-clipboard authentication camera battery timezone stay-awake settings}
 for bridge in $enabled_bridges; do
   case $bridge in
-    clipboard | authentication | camera | battery | timezone | settings) ;;
+    clipboard | authentication | camera | battery | timezone | stay-awake | settings) ;;
     *) fail "OMARCHY_QEMU_GPU_BRIDGES names an unknown bridge: $bridge" ;;
   esac
 done
@@ -375,6 +376,14 @@ fi
 credential() { # name value
   printf 'io.systemd.credential.binary:%s=%s' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
 }
+
+fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
+if [[ -n $fido_device ]]; then
+  [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]] ||
+    fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID from --list-fido-devices"
+  [[ -z ${OMARCHY_QEMU_GPU_USB_HOST:-} ]] ||
+    fail "choose FIDO forwarding or experimental whole-device USB passthrough"
+fi
 
 # Experimental host USB passthrough: usb-host properties, either a device
 # class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
@@ -770,12 +779,14 @@ qmp_socket="$socket_dir/qmp.sock"
 audio_socket="$socket_dir/audio.sock"
 clipboard_socket="$socket_dir/clipboard.sock"
 authentication_socket="$socket_dir/authentication.sock"
+fido_socket="$socket_dir/fido.sock"
 camera_socket="$socket_dir/camera.sock"
 battery_socket="$socket_dir/battery.sock"
 timezone_socket="$socket_dir/timezone.sock"
 display_socket="$socket_dir/display.sock"
 settings_socket="$socket_dir/settings.sock"
 guest_socket="$socket_dir/guest.sock"
+stay_awake_socket="$socket_dir/stay-awake.sock"
 audio_routes="$socket_dir/audio-routes"
 mkdir -m 700 "$work_dir/audio-routes"
 
@@ -810,6 +821,8 @@ qemu_args=(
   -smp "$vcpu_count,sockets=1,cores=$vcpu_count,threads=1"
   -m "${memory_mib}M"
   -nodefaults
+  # edk2 reads splash-time only with menu=on; 0 skips its 5 s boot-manager wait.
+  -boot 'menu=on,splash-time=0'
   -action 'reboot=reset,shutdown=poweroff'
   -drive "if=pflash,format=raw,readonly=on,file=${firmware_code//,/,,}"
   -drive "if=pflash,format=raw,file=${working_vars//,/,,}"
@@ -863,6 +876,12 @@ if bridge_enabled settings; then
     -device 'virtserialport,bus=omarchy-serial.0,nr=6,chardev=omarchy-settings-bridge,name=dev.tryomarchy.settings'
   )
 fi
+if bridge_enabled stay-awake; then
+  qemu_args+=(
+    -chardev "socket,id=omarchy-stay-awake,path=$stay_awake_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=10,chardev=omarchy-stay-awake,name=dev.tryomarchy.awake'
+  )
+fi
 
 if [[ -n $package_to_install ]]; then
   qemu_args+=(
@@ -881,6 +900,12 @@ if [[ -n $shared_folder ]]; then
   qemu_args+=(
     -fsdev "local,id=omarchy-share,path=$shared_folder,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
     -device 'virtio-9p-pci,fsdev=omarchy-share,mount_tag=mac,romfile='
+  )
+fi
+if [[ -n $fido_device ]]; then
+  qemu_args+=(
+    -chardev "socket,id=omarchy-fido-bridge,path=$fido_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2'
   )
 fi
 if [[ -n $usb_host_properties ]]; then
@@ -936,10 +961,11 @@ echo "[qemu-gpu] Ready. QMP: $qmp_socket" >&2
 status_file="$vm_dir/guest-status.json"
 [[ $storage_mode == persistent ]] || status_file="$work_dir/guest-status.json"
 bridge_names=(audio)
-for bridge in clipboard authentication camera battery timezone; do
+for bridge in clipboard authentication camera battery timezone stay-awake; do
   bridge_enabled "$bridge" && bridge_names+=("$bridge")
 done
 bridge_names+=(guest-status)
+[[ -z $fido_device ]] || bridge_names+=(fido)
 bridge_restarts=()
 for _ in "${bridge_names[@]}"; do bridge_restarts+=(0); done
 start_bridge() { # index
@@ -948,9 +974,11 @@ start_bridge() { # index
     clipboard) "$native_bridge" --bridge-native-clipboard "$qemu_pid" "$clipboard_socket" 9>&- & ;;
     authentication) "$native_bridge" --bridge-native-authentication "$qemu_pid" "$authentication_socket" 9>&- & ;;
     camera) "$native_bridge" --bridge-native-camera "$qemu_pid" "$camera_socket" 9>&- & ;;
+    fido) "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- & ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;
     timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;
+    stay-awake) "$native_bridge" --bridge-stay-awake "$qemu_pid" "$stay_awake_socket" 9>&- & ;;
   esac
   bridge_pids[$1]=$!
 }
