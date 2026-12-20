@@ -237,7 +237,7 @@ separate host-port namespaces, matching QEMU's socket behavior.
 NAT can also isolate the Mac from the guest. When that setting is on, libslirp
 drops guest TCP, UDP and ICMP to the Mac, including `10.0.2.2`, loopback and
 the Mac's own addresses, unless the destination port is on the saved allow
-list. Internet destinations and the virtual DNS proxy stay available. The
+list. Internet destinations and DNS to the virtual nameserver stay available. The
 guest is untrusted, so this check lives in the runtime rather than in Omarchy's
 firewall. Mac-to-guest `hostfwd` rules are unchanged.
 

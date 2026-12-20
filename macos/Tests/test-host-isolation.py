@@ -28,6 +28,10 @@ class HostIsolationPatchTests(unittest.TestCase):
         self.assertIn("slirp_add_host_allow", patch)
         self.assertIn("src/ip_icmp.c", patch)
         self.assertIn("src/ip6_icmp.c", patch)
+        self.assertIn("vnameserver_addr", patch)
+        self.assertNotIn("vhost_addr.s_addr)) {\n+            return false;", patch)
+        self.assertIn("slirp_input", patch)
+        self.assertIn("blocked UDP reached the host", patch)
 
     def test_qemu_patch_exposes_netdev_options(self):
         patch = (NATIVE / "patches/qemu-slirp-host-isolation.patch").read_text()

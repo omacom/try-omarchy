@@ -60,7 +60,6 @@ struct VMNetworkPreferenceStore {
               payload.version == 1 else { return VMNetworkPreferences() }
         var preferences = payload.preferences
         if (try? VMHostAllowPolicy.validate(preferences.hostAllows)) == nil {
-            preferences.hostIsolation = false
             preferences.hostAllows = []
         }
         return preferences

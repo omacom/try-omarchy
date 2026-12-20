@@ -97,6 +97,9 @@ struct NetworkingTests {
         defaults.set(Data("{\"version\":1,\"preferences\":{\"mode\":\"nat\",\"interface\":\"\",\"wifiCompatibility\":false,\"bridgedSSH\":false}}".utf8),
                      forKey: VMNetworkPreferenceStore.key)
         #expect(store.load() == VMNetworkPreferences())
+        defaults.set(Data("{\"version\":1,\"preferences\":{\"mode\":\"nat\",\"interface\":\"\",\"wifiCompatibility\":false,\"bridgedSSH\":false,\"hostIsolation\":true,\"hostAllows\":[{\"protocol\":\"tcp\",\"port\":8080},{\"protocol\":\"tcp\",\"port\":8080}]}}".utf8),
+                     forKey: VMNetworkPreferenceStore.key)
+        #expect(store.load() == VMNetworkPreferences(hostIsolation: true))
     }
 
     @Test("Interface arguments reject delimiters and shell syntax", arguments: ["", "../en0", "en0,mode=shared", "en0\n", "$(id)", "-en0", String(repeating: "a", count: 33)])
