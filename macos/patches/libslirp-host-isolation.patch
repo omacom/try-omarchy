@@ -1,6 +1,6 @@
 diff -ruN a/meson.build b/meson.build
---- a/meson.build	2026-12-20 15:56:29
-+++ b/meson.build	2026-12-20 15:56:29
+--- a/meson.build	2026-12-20 18:53:25
++++ b/meson.build	2026-12-20 18:53:25
 @@ -137,6 +137,7 @@
    'src/bootp.c',
    'src/cksum.c',
@@ -26,7 +26,7 @@ diff -ruN a/meson.build b/meson.build
  endif
 diff -ruN a/src/host-isolation.c b/src/host-isolation.c
 --- a/src/host-isolation.c	1969-12-31 19:00:00
-+++ b/src/host-isolation.c	2026-12-20 16:02:56
++++ b/src/host-isolation.c	2026-12-20 18:53:25
 @@ -0,0 +1,190 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#include "slirp.h"
@@ -220,7 +220,7 @@ diff -ruN a/src/host-isolation.c b/src/host-isolation.c
 +}
 diff -ruN a/src/host-isolation.h b/src/host-isolation.h
 --- a/src/host-isolation.h	1969-12-31 19:00:00
-+++ b/src/host-isolation.h	2026-12-20 15:56:29
++++ b/src/host-isolation.h	2026-12-20 18:53:25
 @@ -0,0 +1,10 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#ifndef SLIRP_HOST_ISOLATION_H
@@ -234,7 +234,7 @@ diff -ruN a/src/host-isolation.h b/src/host-isolation.h
 +#endif
 diff -ruN a/src/ip6_icmp.c b/src/ip6_icmp.c
 --- a/src/ip6_icmp.c	2026-10-29 21:22:53
-+++ b/src/ip6_icmp.c	2026-12-20 15:56:29
++++ b/src/ip6_icmp.c	2026-12-20 18:53:25
 @@ -5,6 +5,7 @@
   */
  
@@ -258,8 +258,8 @@ diff -ruN a/src/ip6_icmp.c b/src/ip6_icmp.c
      addr.sin6_family = AF_INET6;
      addr.sin6_addr = so->so_faddr6;
 diff -ruN a/src/ip_icmp.c b/src/ip_icmp.c
---- a/src/ip_icmp.c	2026-12-20 15:56:29
-+++ b/src/ip_icmp.c	2026-12-20 15:56:29
+--- a/src/ip_icmp.c	2026-12-20 18:53:25
++++ b/src/ip_icmp.c	2026-12-20 18:53:25
 @@ -32,6 +32,7 @@
   */
  
@@ -284,7 +284,7 @@ diff -ruN a/src/ip_icmp.c b/src/ip_icmp.c
      addr.sin_addr = so->so_faddr;
 diff -ruN a/src/libslirp.h b/src/libslirp.h
 --- a/src/libslirp.h	2026-10-29 21:22:53
-+++ b/src/libslirp.h	2026-12-20 15:56:29
++++ b/src/libslirp.h	2026-12-20 18:53:25
 @@ -268,6 +268,11 @@
  SLIRP_EXPORT
  void slirp_cleanup(Slirp *slirp);
@@ -299,7 +299,7 @@ diff -ruN a/src/libslirp.h b/src/libslirp.h
  void slirp_pollfds_fill(Slirp *slirp, uint32_t *timeout,
 diff -ruN a/src/libslirp.map b/src/libslirp.map
 --- a/src/libslirp.map	2026-10-29 21:22:53
-+++ b/src/libslirp.map	2026-12-20 15:56:29
++++ b/src/libslirp.map	2026-12-20 18:53:25
 @@ -43,4 +43,6 @@
      slirp_pollfds_fill_socket;
      slirp_set_debug;
@@ -309,7 +309,7 @@ diff -ruN a/src/libslirp.map b/src/libslirp.map
  } SLIRP_4.7;
 diff -ruN a/src/slirp.c b/src/slirp.c
 --- a/src/slirp.c	2026-10-29 21:22:53
-+++ b/src/slirp.c	2026-12-20 15:56:29
++++ b/src/slirp.c	2026-12-20 18:53:25
 @@ -23,6 +23,7 @@
   * THE SOFTWARE.
   */
@@ -327,8 +327,8 @@ diff -ruN a/src/slirp.c b/src/slirp.c
  }
  
 diff -ruN a/src/slirp.h b/src/slirp.h
---- a/src/slirp.h	2026-12-20 15:56:29
-+++ b/src/slirp.h	2026-12-20 15:56:29
+--- a/src/slirp.h	2026-12-20 18:53:25
++++ b/src/slirp.h	2026-12-20 18:53:25
 @@ -160,6 +160,8 @@
      int if_mru;
  
@@ -340,7 +340,7 @@ diff -ruN a/src/slirp.h b/src/slirp.h
      uint8_t oob_eth_addr[ETH_ALEN];
 diff -ruN a/src/socket.c b/src/socket.c
 --- a/src/socket.c	2026-10-29 21:22:53
-+++ b/src/socket.c	2026-12-20 15:56:29
++++ b/src/socket.c	2026-12-20 18:53:25
 @@ -4,6 +4,7 @@
   */
  
@@ -362,8 +362,8 @@ diff -ruN a/src/socket.c b/src/socket.c
      if (!ok) {
 diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 --- a/test/host-isolation-test.c	1969-12-31 19:00:00
-+++ b/test/host-isolation-test.c	2026-12-20 16:17:17
-@@ -0,0 +1,459 @@
++++ b/test/host-isolation-test.c	2026-12-20 18:53:25
+@@ -0,0 +1,482 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#include "libslirp.h"
 +#include <arpa/inet.h>
@@ -386,6 +386,7 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +
 +static struct captured last_guest;
 +static int guest_packets;
++static int guest_tcp_ssh;
 +static int icmp_unreach;
 +static uint8_t arp_reply[42];
 +static int arp_pending;
@@ -424,6 +425,10 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +    if (len >= 35 && frame[12] == 0x08 && frame[13] == 0x00 && frame[23] == 1 &&
 +        frame[34] == 3) {
 +        icmp_unreach++;
++    }
++    if (len >= 38 && frame[12] == 0x08 && frame[13] == 0x00 && frame[23] == 6 &&
++        frame[36] == 0 && frame[37] == 22) {
++        guest_tcp_ssh++;
 +    }
 +    return (slirp_ssize_t)len;
 +}
@@ -691,12 +696,6 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +    if (!slirp) {
 +        return fail("slirp_new failed");
 +    }
-+    slirp_set_host_isolation(slirp, true);
-+    if (slirp_add_host_allow(slirp, 0, 0) == 0 ||
-+        slirp_add_host_allow(slirp, 0, 65536) == 0) {
-+        slirp_cleanup(slirp);
-+        return fail("allow list accepted an invalid port");
-+    }
 +
 +    udp_fd = bind_udp(&udp_port);
 +    tcp_fd = bind_tcp(&tcp_port);
@@ -705,6 +704,30 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +        return fail("could not bind host sockets");
 +    }
 +
++    slirp_input(slirp, frame, udp_frame(frame, "10.0.2.2", udp_port, "open", 4));
++    saw_udp = 0;
++    for (i = 0; i < PUMP_STEPS; i++) {
++        pump_io(slirp);
++        if (udp_received(udp_fd)) {
++            saw_udp = 1;
++            break;
++        }
++    }
++    if (!saw_udp) {
++        slirp_cleanup(slirp);
++        return fail("open NAT did not deliver UDP to the host");
++    }
++    while (udp_received(udp_fd)) {
++    }
++
++    slirp_set_host_isolation(slirp, true);
++    if (slirp_add_host_allow(slirp, 0, 0) == 0 ||
++        slirp_add_host_allow(slirp, 0, 65536) == 0) {
++        slirp_cleanup(slirp);
++        return fail("allow list accepted an invalid port");
++    }
++
++    saw_udp = 0;
 +    slirp_input(slirp, frame, udp_frame(frame, "10.0.2.2", udp_port, "deny", 4));
 +    for (i = 0; i < PUMP_STEPS; i++) {
 +        pump_io(slirp);
@@ -803,17 +826,17 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +    fwd.sin_family = AF_INET;
 +    fwd.sin_addr = hostfwd_addr;
 +    fwd.sin_port = htons(fwd_port);
-+    guest_packets = 0;
++    guest_tcp_ssh = 0;
 +    if (client < 0 ||
 +        connect(client, (struct sockaddr *)&fwd, sizeof(fwd)) < 0) {
 +        slirp_cleanup(slirp);
 +        return fail("host forward connect failed");
 +    }
-+    for (i = 0; i < PUMP_STEPS && guest_packets == 0; i++) {
++    for (i = 0; i < PUMP_STEPS && guest_tcp_ssh == 0; i++) {
 +        pump_io(slirp);
 +    }
 +    close(client);
-+    if (guest_packets == 0) {
++    if (guest_tcp_ssh == 0) {
 +        slirp_cleanup(slirp);
 +        return fail("host forward did not reach the guest");
 +    }
