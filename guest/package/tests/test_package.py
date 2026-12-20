@@ -1095,7 +1095,8 @@ class MenuEntries(unittest.TestCase):
         self.omarchy.write_text(self.moved_timezone())
         self.entries()
         parsed = self.parse(self.menu.read_text())
-        self.assertEqual(set(parsed), {"update.timezone", "setup.region.timezone"})
+        self.assertEqual(set(parsed), {"update.timezone", "setup.region.timezone",
+                                       "setup.move-to-native-install"})
         self.assertEqual(parsed["setup.region.timezone"]["label"], "Timezone")
 
     def test_moves_a_timezone_row_once_without_a_marker(self):
