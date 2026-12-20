@@ -62,7 +62,7 @@ final class PortForwardingEditor: NSObject, NSWindowDelegate, NSTextFieldDelegat
         window.delegate = self
 
         let explanation = NSTextField(
-            wrappingLabelWithString: "Mac → Omarchy mappings expose guest services on Mac localhost. For Omarchy → Mac, connect to \(PortForwardPolicy.guestToHostAddress)."
+            wrappingLabelWithString: "Mac → Omarchy mappings expose guest services on Mac localhost. For Omarchy → Mac, connect to \(PortForwardPolicy.guestToHostAddress), unless Networking blocks Mac access."
         )
         explanation.maximumNumberOfLines = 2
         explanation.identifier = NSUserInterfaceItemIdentifier("port-forward-explanation")

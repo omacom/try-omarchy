@@ -254,6 +254,12 @@ final class LauncherState {
         serviceEnabled: Bool
     ) -> (detail: String, warning: String?) {
         guard network.mode == .bridged else {
+            if network.hostIsolation {
+                let exceptions = network.hostAllows.isEmpty
+                    ? "no Mac ports"
+                    : VMHostAllowPolicy.displayList(network.hostAllows)
+                return ("Shared (NAT) · Mac access blocked except \(exceptions)", nil)
+            }
             return ("Shared (NAT) · Uses your Mac’s connection", nil)
         }
         let warning = !bridgeAvailable

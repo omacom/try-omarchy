@@ -234,6 +234,13 @@ again at every Swift-to-shell boundary, and translated into QEMU user-network
 launcher never creates wildcard or LAN-facing listeners. TCP and UDP occupy
 separate host-port namespaces, matching QEMU's socket behavior.
 
+NAT can also isolate the Mac from the guest. When that setting is on, libslirp
+drops guest TCP, UDP and ICMP to the Mac, including `10.0.2.2`, loopback and
+the Mac's own addresses, unless the destination port is on the saved allow
+list. Internet destinations and the virtual DNS proxy stay available. The
+guest is untrusted, so this check lives in the runtime rather than in Omarchy's
+firewall. Mac-to-guest `hostfwd` rules are unchanged.
+
 **Add SSH** inserts an ordinary `tcp:2222:22` mapping into that same setting;
 there is no second SSH forwarding store or QEMU argument path. After the shell
 parser accepts the complete mapping list, any TCP rule targeting guest port 22

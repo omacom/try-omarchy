@@ -457,7 +457,8 @@ verify_runtime_tree() {
     OMARCHY_SDL_OUTPUT_DEVICE_NAME \
     'HVF free-page backing replacement failed' \
     guest_owner_uid \
-    guest_owner_gid; do
+    guest_owner_gid \
+    host-isolation; do
     LC_ALL=C grep -aFq "$marker" "$qemu" || \
       die "relocated QEMU is missing the $marker integration hook"
   done

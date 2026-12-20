@@ -1,0 +1,81 @@
+diff -ruN a/net/slirp.c b/net/slirp.c
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -440,6 +440,7 @@
+                           const char *smb_export, const char *vsmbserver,
+                           const char **dnssearch, const char *vdomainname,
+                           const char *tftp_server_name,
++                          bool host_isolation, strList *hostallow,
+                           Error **errp)
+ {
+     /* default settings according to historic slirp */
+@@ -664,6 +665,33 @@
+     cfg.vdnssearch = dnssearch;
+     cfg.vdomainname = vdomainname;
+     s->slirp = slirp_new(&cfg, &slirp_cb, s);
++    if (host_isolation) {
++        slirp_set_host_isolation(s->slirp, true);
++    }
++    for (; hostallow; hostallow = hostallow->next) {
++        const char *rule = hostallow->value;
++        int is_udp;
++        int port;
++        const char *port_text;
++
++        if (g_str_has_prefix(rule, "tcp:")) {
++            is_udp = 0;
++            port_text = rule + 4;
++        } else if (g_str_has_prefix(rule, "udp:")) {
++            is_udp = 1;
++            port_text = rule + 4;
++        } else {
++            error_setg(errp, "Invalid hostallow rule '%s'", rule);
++            qemu_del_net_client(nc);
++            return -1;
++        }
++        if (qemu_strtoi(port_text, NULL, 10, &port) || port < 1 || port > 65535 ||
++            slirp_add_host_allow(s->slirp, is_udp, port) < 0) {
++            error_setg(errp, "Invalid hostallow rule '%s'", rule);
++            qemu_del_net_client(nc);
++            return -1;
++        }
++    }
+     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
+ 
+     /*
+@@ -1311,7 +1339,8 @@
+                          user->bootfile, user->dhcpstart,
+                          user->dns, user->ipv6_dns, user->smb,
+                          user->smbserver, dnssearch, user->domainname,
+-                         user->tftp_server_name, errp);
++                         user->tftp_server_name,
++                         user->host_isolation, user->hostallow, errp);
+ 
+     while (slirp_configs) {
+         config = slirp_configs;
+diff -ruN a/qapi/net.json b/qapi/net.json
+--- a/qapi/net.json
++++ b/qapi/net.json
+@@ -358,6 +358,13 @@
+ #
+ # @guestfwd: forward guest TCP connections
+ #
++# @host-isolation: block guest connections to the host,
++#     except DNS through the virtual nameserver and any
++#     ports named by hostallow (since 11.1)
++#
++# @hostallow: guest-to-host TCP or UDP ports allowed when
++#     host-isolation is on, as protocol:port (since 11.1)
++#
+ # @tftp-server-name: RFC2132 "TFTP server name" string (Since 3.1)
+ #
+ # Since: 1.2
+@@ -385,6 +392,8 @@
+     '*smbserver': 'str',
+     '*hostfwd':   ['NetdevUserHostForward'],
+     '*guestfwd':  ['NetdevUserGuestForward'],
++    '*host-isolation': 'bool',
++    '*hostallow': ['str'],
+     '*tftp-server-name': 'str' } }
+ 
+ ##

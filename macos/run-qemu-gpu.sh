@@ -283,7 +283,7 @@ qemu_network_validate
 network_forwards=${OMARCHY_QEMU_GPU_PORT_FORWARDS:-}
 [[ $QEMU_NETWORK_MODE == nat ]] || network_forwards=
 qemu_port_forwarding_configure "$network_forwards" || fail "$QEMU_PORT_FORWARDING_ERROR"
-qemu_netdev=$QEMU_PORT_FORWARDING_NETDEV
+qemu_netdev=$QEMU_PORT_FORWARDING_NETDEV$QEMU_NETWORK_USER_OPTIONS
 port_forwarding_summary=$QEMU_PORT_FORWARDING_SUMMARY
 if ((QEMU_PORT_FORWARDING_ENABLES_SSH)); then
   host_options+=" tryomarchy.ssh_access=1"
@@ -928,6 +928,13 @@ if ((dry_run)); then
   printf '\n[qemu-gpu] host settings: %s\n' "$host_options" >&2
   printf '[qemu-gpu] Caps Lock input: %s\n' "${TRYOMARCHY_CAPS_LOCK:-caps-lock}" >&2
   printf '[qemu-gpu] Product icon: %s\n' "${TRYOMARCHY_PRODUCT_ICON:-none}" >&2
+  if [[ $QEMU_NETWORK_MODE == nat && $QEMU_NETWORK_HOST_ISOLATION == 1 ]]; then
+    if [[ -n $QEMU_NETWORK_HOST_ALLOW_CANONICAL ]]; then
+      echo "[qemu-gpu] Host isolation: on, except $QEMU_NETWORK_HOST_ALLOW_CANONICAL" >&2
+    else
+      echo "[qemu-gpu] Host isolation: on" >&2
+    fi
+  fi
   exit 0
 fi
 
@@ -938,6 +945,13 @@ else
   echo "[qemu-gpu] Starting a disposable Omarchy VM with $vcpu_count vCPUs and $memory_mib MiB RAM." >&2
 fi
 echo "[qemu-gpu] Port forwarding: $port_forwarding_summary" >&2
+if [[ $QEMU_NETWORK_MODE == nat && $QEMU_NETWORK_HOST_ISOLATION == 1 ]]; then
+  if [[ -n $QEMU_NETWORK_HOST_ALLOW_CANONICAL ]]; then
+    echo "[qemu-gpu] Host isolation: on, except $QEMU_NETWORK_HOST_ALLOW_CANONICAL" >&2
+  else
+    echo "[qemu-gpu] Host isolation: on" >&2
+  fi
+fi
 [[ -z $shared_folder ]] || echo "[qemu-gpu] Shared folder: $shared_folder (guest ~/$shared_folder_name)" >&2
 [[ -z $previous_disk ]] || echo "[qemu-gpu] Previous VM attached read-only: $previous_disk" >&2
 echo '[qemu-gpu] Launch phase: starting' >&2

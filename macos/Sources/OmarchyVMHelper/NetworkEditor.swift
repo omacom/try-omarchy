@@ -1,12 +1,16 @@
 import AppKit
 
 @MainActor
-final class NetworkEditor: NSObject {
+final class NetworkEditor: NSObject, NSTextFieldDelegate {
     private let alert = NSAlert()
     private let mode = NSPopUpButton()
     private let interface = NSPopUpButton()
     private let explanation = NSTextField(wrappingLabelWithString: "")
     private let ssh = NSButton(checkboxWithTitle: "Allow SSH connections from the LAN", target: nil, action: nil)
+    private let isolate = NSButton(checkboxWithTitle: "Block Omarchy connections to this Mac", target: nil, action: nil)
+    private let allowLabel = NSTextField(labelWithString: "Allowed Mac ports")
+    private let allowField = NSTextField(string: "")
+    private let allowHelp = NSTextField(wrappingLabelWithString: "Internet stays available. List exceptions as tcp:8080, udp:53. Leave empty to block every Mac port.")
     private let macAddress = NSTextField(wrappingLabelWithString: "")
     private let macHelp = NSTextField(wrappingLabelWithString: "This address stays the same when you update or move this VM. For a copied VM, generate a new address before running both copies.")
     private let copyMAC = NSButton(title: "Copy MAC", target: nil, action: nil)
@@ -61,6 +65,15 @@ final class NetworkEditor: NSObject {
         interface.target = self; interface.action = #selector(update)
         interface.setAccessibilityLabel("Bridge interface")
         ssh.state = preferences.bridgedSSH ? .on : .off
+        isolate.state = preferences.hostIsolation ? .on : .off
+        isolate.target = self; isolate.action = #selector(update)
+        isolate.setAccessibilityLabel("Block Omarchy connections to this Mac")
+        allowField.stringValue = VMHostAllowPolicy.displayList(preferences.hostAllows)
+        allowField.placeholderString = "tcp:8080, udp:53"
+        allowField.setAccessibilityLabel("Allowed Mac ports")
+        allowField.delegate = self
+        allowHelp.font = .systemFont(ofSize: 12)
+        allowHelp.textColor = .secondaryLabelColor
         explanation.font = .systemFont(ofSize: 12)
         explanation.textColor = .secondaryLabelColor
         setup.title = "Set Up / Repair Networking…"
@@ -82,7 +95,7 @@ final class NetworkEditor: NSObject {
         macControls.addArrangedSubview(regenerateMAC)
         macControls.spacing = 8
         loadIdentity()
-        let rows: [NSView] = [mode, interface, explanation, ssh, macAddress, macHelp, macControls, detail, serviceStatus, controls]
+        let rows: [NSView] = [mode, isolate, allowLabel, allowField, allowHelp, interface, explanation, ssh, macAddress, macHelp, macControls, detail, serviceStatus, controls]
         for row in rows { stack.addArrangedSubview(row) }
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -97,6 +110,10 @@ final class NetworkEditor: NSObject {
         update()
     }
 
+    func controlTextDidChange(_ notification: Notification) {
+        update()
+    }
+
     @objc private func update() {
         serviceStatus.stringValue = serviceBusy ? "Checking networking helper" : (serviceResult ?? service.status())
         setup.isEnabled = !serviceBusy
@@ -104,6 +121,13 @@ final class NetworkEditor: NSObject {
         mode.isEnabled = !serviceBusy
         alert.buttons.last?.isEnabled = !serviceBusy
         let bridged = mode.indexOfSelectedItem == 1
+        let isolating = !bridged && isolate.state == .on
+        isolate.isHidden = bridged
+        isolate.isEnabled = !bridged && !serviceBusy
+        for view in [allowLabel, allowField, allowHelp] as [NSView] {
+            view.isHidden = !isolating
+        }
+        allowField.isEnabled = isolating && !serviceBusy
         for view in [interface, explanation, ssh, macAddress, macHelp, macControls, serviceStatus, controls] as [NSView] {
             view.isHidden = !bridged
         }
@@ -119,10 +143,13 @@ final class NetworkEditor: NSObject {
         copyMAC.isEnabled = !serviceBusy && !currentMAC.isEmpty
         regenerateMAC.isEnabled = !serviceBusy && !currentMAC.isEmpty && canReplaceMAC
         ssh.isEnabled = bridged && !serviceBusy
-        alert.buttons.first?.isEnabled = !serviceBusy && (!bridged || valid || !savedPreferences.interface.isEmpty)
+        let allowsValid = !isolating || (try? VMHostAllowPolicy.parseList(allowField.stringValue)) != nil
+        alert.buttons.first?.isEnabled = !serviceBusy && allowsValid && (!bridged || valid || !savedPreferences.interface.isEmpty)
         detail.stringValue = bridged
             ? "Bridging requires one-time helper approval in System Settings. Services listening on the guest network interface can be reached from the LAN. Saved port-forwarding rules are inactive."
-            : "Omarchy uses your Mac’s network connection. No additional setup is needed. Saved port-forwarding rules apply in this mode."
+            : isolating
+                ? "Omarchy can use the internet. Connections from Omarchy to this Mac are blocked except the allowed ports. Port forwarding from the Mac still applies."
+                : "Omarchy uses your Mac’s network connection. No additional setup is needed. Saved port-forwarding rules apply in this mode."
         if bridged && !valid { detail.stringValue = "The selected adapter is unavailable. Omarchy will start offline and connect automatically when this adapter returns." }
         stack.layoutSubtreeIfNeeded()
         stack.setFrameSize(NSSize(width: 430, height: stack.fittingSize.height))
@@ -228,10 +255,28 @@ final class NetworkEditor: NSObject {
                 let bridged = mode.indexOfSelectedItem == 1
                 let selected = interfaces.indices.contains(interface.indexOfSelectedItem)
                     ? interfaces[interface.indexOfSelectedItem] : nil
+                let isolating = !bridged && isolate.state == .on
+                let allows: [VMHostAllow]
+                if isolating {
+                    do {
+                        allows = try VMHostAllowPolicy.parseList(allowField.stringValue)
+                    } catch {
+                        let problem = NSAlert()
+                        problem.messageText = "Networking could not be saved"
+                        problem.informativeText = error.localizedDescription
+                        problem.beginSheetModal(for: window)
+                        didClose()
+                        return
+                    }
+                } else {
+                    allows = savedPreferences.hostAllows
+                }
                 let value = VMNetworkPreferences(mode: bridged ? .bridged : .nat,
                     interface: selected?.name ?? savedPreferences.interface,
                     wifiCompatibility: selected.map { VMNetworkPolicy.requiresWiFiCompatibility(isWiFi: $0.isWiFi, supported: VMNetworkPolicy.supportsWiFiCompatibility) } ?? savedPreferences.wifiCompatibility,
-                    bridgedSSH: ssh.state == .on)
+                    bridgedSSH: ssh.state == .on,
+                    hostIsolation: isolating || (bridged && savedPreferences.hostIsolation),
+                    hostAllows: allows)
                 if let error = save(value) {
                     let problem = NSAlert()
                     problem.messageText = "Networking could not be saved"

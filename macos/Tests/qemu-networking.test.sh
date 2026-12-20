@@ -8,12 +8,34 @@ network_stage=''
 trap 'rm -rf "$test_root"; [[ -z $network_stage ]] || rm -rf "$network_stage"' EXIT
 qemu_network_validate
 [[ $QEMU_NETWORK_MODE == nat ]] || fail 'default is not NAT'
+[[ -z $QEMU_NETWORK_USER_OPTIONS ]] || fail 'default NAT added user-network options'
 [[ $(qemu_network_mac) == 52:54:00:12:34:56 ]] || fail 'NAT identity changed'
+OMARCHY_NETWORK_HOST_ISOLATION=1
+qemu_network_validate
+[[ $QEMU_NETWORK_USER_OPTIONS == ',host-isolation=on' ]] || fail 'isolation without exceptions is wrong'
+OMARCHY_NETWORK_HOST_ALLOW='tcp:8080;udp:53'
+qemu_network_validate
+[[ $QEMU_NETWORK_USER_OPTIONS == ',host-isolation=on,hostallow=tcp:8080,hostallow=udp:53' ]] ||
+  fail "isolation allow list is wrong: $QEMU_NETWORK_USER_OPTIONS"
+for invalid in 'tcp:0' 'tcp:080' 'tcp:8080;' 'http:80' 'tcp:8080;tcp:8080' 'TCP:80'; do
+  if (OMARCHY_NETWORK_HOST_ISOLATION=1 OMARCHY_NETWORK_HOST_ALLOW="$invalid"; qemu_network_validate) 2>/dev/null; then
+    fail "invalid host allow accepted: $invalid"
+  fi
+done
+unset OMARCHY_NETWORK_HOST_ISOLATION
+if (OMARCHY_NETWORK_HOST_ALLOW='tcp:8080'; qemu_network_validate) 2>/dev/null; then
+  fail 'allow list without isolation was accepted'
+fi
+unset OMARCHY_NETWORK_HOST_ALLOW
 for invalid in unknown NAT ''; do
   if (OMARCHY_NETWORK_MODE="${invalid:-bad}"; qemu_network_validate) 2>/dev/null; then fail 'invalid mode accepted'; fi
 done
 OMARCHY_NETWORK_MODE=bridged OMARCHY_NETWORK_INTERFACE=en0
 qemu_network_validate
+if (OMARCHY_NETWORK_MODE=bridged OMARCHY_NETWORK_INTERFACE=en0 OMARCHY_NETWORK_HOST_ISOLATION=1
+    qemu_network_validate) 2>/dev/null; then
+  fail 'bridged host isolation was accepted'
+fi
 QEMU_SELECTED_STORAGE_MODE=ephemeral QEMU_NETWORK_STATE_ROOT=$test_root
 first=$(qemu_network_mac)
 [[ $first =~ ^02(:[0-9a-f]{2}){5}$ ]] || fail 'invalid bridge MAC'

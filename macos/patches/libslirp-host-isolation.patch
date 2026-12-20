@@ -1,0 +1,427 @@
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -137,6 +137,7 @@
+   'src/bootp.c',
+   'src/cksum.c',
+   'src/dhcpv6.c',
++  'src/host-isolation.c',
+   'src/dnssearch.c',
+   'src/if.c',
+   'src/ip6_icmp.c',
+@@ -326,4 +327,14 @@
+     dependencies: libslirp_deps,
+   )
+   test('tcp-close', tcpclosetest, timeout: 30)
++endif
++
++if host_system != 'windows'
++  hostisolationtest = executable('hostisolationtest', 'test/host-isolation-test.c',
++    link_with: [lib],
++    c_args: cargs,
++    link_args: vflag,
++    include_directories: ['src'],
++    dependencies: libslirp_deps)
++  test('host-isolation', hostisolationtest)
+ endif
+diff -ruN a/src/ip6_icmp.c b/src/ip6_icmp.c
+--- a/src/ip6_icmp.c
++++ b/src/ip6_icmp.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "slirp.h"
++#include "host-isolation.h"
+ #include "ip6_icmp.h"
+ 
+ #define NDP_Interval \
+@@ -92,6 +93,13 @@
+     so->so_state = SS_ISFCONNECTED;
+     so->so_expire = curtime + SO_EXPIRE;
+ 
++    so->so_ffamily = AF_INET6;
++    if (host_isolation_blocks(slirp, so)) {
++        closesocket(so->s);
++        so->s = -1;
++        return -1;
++    }
++
+     addr.sin6_family = AF_INET6;
+     addr.sin6_addr = so->so_faddr6;
+ 
+diff -ruN a/src/ip_icmp.c b/src/ip_icmp.c
+--- a/src/ip_icmp.c
++++ b/src/ip_icmp.c
+@@ -32,6 +32,7 @@
+  */
+ 
+ #include "slirp.h"
++#include "host-isolation.h"
+ #include "ip_icmp.h"
+ 
+ #ifndef _WIN32
+@@ -294,6 +295,13 @@
+     so->so_state = SS_ISFCONNECTED;
+     so->so_expire = curtime + SO_EXPIRE;
+ 
++    so->so_ffamily = AF_INET;
++    if (host_isolation_blocks(slirp, so)) {
++        closesocket(so->s);
++        so->s = SLIRP_INVALID_SOCKET;
++        return -1;
++    }
++
+     addr.sin_family = AF_INET;
+     addr.sin_addr = so->so_faddr;
+ 
+diff -ruN a/src/host-isolation.c b/src/host-isolation.c
+--- a/src/host-isolation.c
++++ b/src/host-isolation.c
+@@ -0,0 +1,192 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++#include "slirp.h"
++#include "host-isolation.h"
++
++#ifndef _WIN32
++#include <ifaddrs.h>
++#include <net/if.h>
++#endif
++
++#define HOST_ISOLATION_MAX_ALLOWS 32
++
++struct host_allow {
++    uint8_t is_udp;
++    uint16_t port;
++    struct host_allow *next;
++};
++
++void slirp_set_host_isolation(Slirp *slirp, bool enabled)
++{
++    slirp->host_isolation = enabled;
++}
++
++int slirp_add_host_allow(Slirp *slirp, int is_udp, int port)
++{
++    struct host_allow *allow;
++    int count = 0;
++
++    if (port < 1 || port > 65535) {
++        return -1;
++    }
++    for (allow = slirp->host_allows; allow; allow = allow->next) {
++        if (allow->is_udp == !!is_udp && allow->port == (uint16_t)port) {
++            return 0;
++        }
++        count++;
++    }
++    if (count >= HOST_ISOLATION_MAX_ALLOWS) {
++        return -1;
++    }
++    allow = g_new(struct host_allow, 1);
++    allow->is_udp = !!is_udp;
++    allow->port = (uint16_t)port;
++    allow->next = slirp->host_allows;
++    slirp->host_allows = allow;
++    return 0;
++}
++
++void host_isolation_cleanup(Slirp *slirp)
++{
++    struct host_allow *allow, *next;
++
++    for (allow = slirp->host_allows; allow; allow = next) {
++        next = allow->next;
++        g_free(allow);
++    }
++    slirp->host_allows = NULL;
++}
++
++static bool host_allow_matches(Slirp *slirp, uint8_t so_type, uint16_t port)
++{
++    struct host_allow *allow;
++    uint8_t is_udp;
++
++    if (so_type == IPPROTO_TCP) {
++        is_udp = 0;
++    } else if (so_type == IPPROTO_UDP) {
++        is_udp = 1;
++    } else {
++        return false;
++    }
++    for (allow = slirp->host_allows; allow; allow = allow->next) {
++        if (allow->is_udp == is_udp && htons(allow->port) == port) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool ipv4_is_loopback(struct in_addr addr)
++{
++    return (ntohl(addr.s_addr) & 0xff000000) == 0x7f000000;
++}
++
++static bool ipv4_is_local(struct in_addr addr)
++{
++#ifndef _WIN32
++    struct ifaddrs *ifaddr, *ifa;
++
++    if (getifaddrs(&ifaddr) != 0) {
++        return false;
++    }
++    for (ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
++        struct sockaddr_in *sin;
++
++        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
++            continue;
++        }
++        sin = (struct sockaddr_in *)ifa->ifa_addr;
++        if (sin->sin_addr.s_addr == addr.s_addr) {
++            freeifaddrs(ifaddr);
++            return true;
++        }
++    }
++    freeifaddrs(ifaddr);
++#endif
++    return false;
++}
++
++static bool ipv6_is_local(const struct in6_addr *addr)
++{
++#ifndef _WIN32
++    struct ifaddrs *ifaddr, *ifa;
++
++    if (getifaddrs(&ifaddr) != 0) {
++        return false;
++    }
++    for (ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
++        struct sockaddr_in6 *sin6;
++
++        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) {
++            continue;
++        }
++        sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
++        if (in6_equal(&sin6->sin6_addr, addr)) {
++            freeifaddrs(ifaddr);
++            return true;
++        }
++    }
++    freeifaddrs(ifaddr);
++#endif
++    return false;
++}
++
++static bool ipv4_is_host(Slirp *slirp, struct in_addr addr)
++{
++    if (addr.s_addr == slirp->vhost_addr.s_addr || addr.s_addr == 0xffffffff) {
++        return true;
++    }
++    if (ipv4_is_loopback(addr) || addr.s_addr == 0) {
++        return true;
++    }
++    return ipv4_is_local(addr);
++}
++
++static bool ipv6_is_host(Slirp *slirp, const struct in6_addr *addr)
++{
++    if (in6_equal(addr, &in6addr_loopback) || in6_equal(addr, &in6addr_any)) {
++        return true;
++    }
++    if (in6_equal_net(addr, &slirp->vprefix_addr6, slirp->vprefix_len)) {
++        return true;
++    }
++    return ipv6_is_local(addr);
++}
++
++bool host_isolation_blocks(Slirp *slirp, struct socket *so)
++{
++    uint16_t port;
++
++    if (!slirp->host_isolation) {
++        return false;
++    }
++
++    switch (so->so_ffamily) {
++    case AF_INET:
++        if (!slirp->disable_dns && so->so_fport == htons(53) &&
++            (so->so_faddr.s_addr == slirp->vnameserver_addr.s_addr ||
++             so->so_faddr.s_addr == slirp->vhost_addr.s_addr)) {
++            return false;
++        }
++        if (!ipv4_is_host(slirp, so->so_faddr)) {
++            return false;
++        }
++        port = so->so_fport;
++        break;
++    case AF_INET6:
++        if (!slirp->disable_dns && so->so_fport6 == htons(53) &&
++            (in6_equal(&so->so_faddr6, &slirp->vnameserver_addr6) ||
++             in6_equal(&so->so_faddr6, &slirp->vhost_addr6))) {
++            return false;
++        }
++        if (!ipv6_is_host(slirp, &so->so_faddr6)) {
++            return false;
++        }
++        port = so->so_fport6;
++        break;
++    default:
++        return false;
++    }
++
++    return !host_allow_matches(slirp, so->so_type, port);
++}
+diff -ruN a/src/host-isolation.h b/src/host-isolation.h
+--- a/src/host-isolation.h
++++ b/src/host-isolation.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++#ifndef SLIRP_HOST_ISOLATION_H
++#define SLIRP_HOST_ISOLATION_H
++
++#include "slirp.h"
++
++void host_isolation_cleanup(Slirp *slirp);
++bool host_isolation_blocks(Slirp *slirp, struct socket *so);
++
++#endif
+diff -ruN a/src/libslirp.h b/src/libslirp.h
+--- a/src/libslirp.h
++++ b/src/libslirp.h
+@@ -268,6 +268,11 @@
+ SLIRP_EXPORT
+ void slirp_cleanup(Slirp *slirp);
+ 
++SLIRP_EXPORT
++void slirp_set_host_isolation(Slirp *slirp, bool enabled);
++SLIRP_EXPORT
++int slirp_add_host_allow(Slirp *slirp, int is_udp, int port);
++
+ /* This is deprecated, use slirp_pollfds_fill_socket instead. */
+ SLIRP_EXPORT
+ void slirp_pollfds_fill(Slirp *slirp, uint32_t *timeout,
+diff -ruN a/src/libslirp.map b/src/libslirp.map
+--- a/src/libslirp.map
++++ b/src/libslirp.map
+@@ -43,4 +43,6 @@
+     slirp_pollfds_fill_socket;
+     slirp_set_debug;
+     slirp_reset_debug;
++    slirp_set_host_isolation;
++    slirp_add_host_allow;
+ } SLIRP_4.7;
+diff -ruN a/src/slirp.c b/src/slirp.c
+--- a/src/slirp.c
++++ b/src/slirp.c
+@@ -23,6 +23,7 @@
+  * THE SOFTWARE.
+  */
+ #include "slirp.h"
++#include "host-isolation.h"
+ 
+ #ifndef g_warning_once
+ #define g_warning_once g_warning
+@@ -780,6 +781,7 @@
+     g_free(slirp->bootp_filename);
+     g_free(slirp->vdomainname);
+     g_free(slirp->tftp_server_name);
++    host_isolation_cleanup(slirp);
+     g_free(slirp);
+ }
+ 
+diff -ruN a/src/slirp.h b/src/slirp.h
+--- a/src/slirp.h
++++ b/src/slirp.h
+@@ -160,6 +160,8 @@
+     int if_mru;
+ 
+     bool disable_host_loopback;
++    bool host_isolation;
++    struct host_allow *host_allows;
+ 
+     uint32_t mfr_id;
+     uint8_t oob_eth_addr[ETH_ALEN];
+diff -ruN a/src/socket.c b/src/socket.c
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "slirp.h"
++#include "host-isolation.h"
+ #include "ip_icmp.h"
+ #ifdef __sun__
+ #include <sys/filio.h>
+@@ -1047,6 +1048,10 @@
+     case AF_INET6:
+         ok = sotranslate_out6(so->slirp, so, (struct sockaddr_in6 *)addr);
+         break;
+     }
+ 
++    if (ok && host_isolation_blocks(so->slirp, so)) {
++        ok = false;
++    }
++
+     if (!ok) {
+diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
+--- a/test/host-isolation-test.c
++++ b/test/host-isolation-test.c
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++#include "libslirp.h"
++#include <glib.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static ssize_t unused_write(const void *buf, size_t len, void *opaque)
++{
++    (void)buf;
++    (void)opaque;
++    return (ssize_t)len;
++}
++
++static int64_t clock_get_ns(void *opaque)
++{
++    (void)opaque;
++    return 0;
++}
++
++int main(void)
++{
++    SlirpConfig cfg = { 0 };
++    SlirpCb cb = {
++        .send_packet = unused_write,
++        .clock_get_ns = clock_get_ns,
++    };
++    Slirp *slirp;
++
++    cfg.version = 1;
++    cfg.in_enabled = true;
++    cfg.vnetwork.s_addr = htonl(0x0a000200);
++    cfg.vnetmask.s_addr = htonl(0xffffff00);
++    cfg.vhost.s_addr = htonl(0x0a000202);
++    cfg.vdhcp_start.s_addr = htonl(0x0a00020f);
++    cfg.vnameserver.s_addr = htonl(0x0a000203);
++
++    slirp = slirp_new(&cfg, &cb, NULL);
++    if (!slirp) {
++        fprintf(stderr, "slirp_new failed\n");
++        return 1;
++    }
++    slirp_set_host_isolation(slirp, true);
++    if (slirp_add_host_allow(slirp, 0, 8080) != 0 ||
++        slirp_add_host_allow(slirp, 1, 53) != 0 ||
++        slirp_add_host_allow(slirp, 0, 8080) != 0) {
++        fprintf(stderr, "allow list rejected a valid port\n");
++        slirp_cleanup(slirp);
++        return 1;
++    }
++    if (slirp_add_host_allow(slirp, 0, 0) == 0 ||
++        slirp_add_host_allow(slirp, 0, 65536) == 0) {
++        fprintf(stderr, "allow list accepted an invalid port\n");
++        slirp_cleanup(slirp);
++        return 1;
++    }
++    slirp_cleanup(slirp);
++    return 0;
++}

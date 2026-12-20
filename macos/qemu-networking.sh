@@ -2,17 +2,120 @@
 # Sourced by the sealed launcher. NAT never invokes privileged code.
 QEMU_NETWORK_DIRECTORY=''
 QEMU_NETWORK_STOP=''
+QEMU_NETWORK_HOST_ISOLATION=0
+QEMU_NETWORK_HOST_ALLOW=''
+QEMU_NETWORK_USER_OPTIONS=''
+QEMU_NETWORK_HOST_ALLOW_MAX_RULES=32
+QEMU_NETWORK_HOST_ALLOW_MAX_INPUT_BYTES=4096
 
 qemu_network_validate() {
   QEMU_NETWORK_MODE=${OMARCHY_NETWORK_MODE:-nat}
   QEMU_NETWORK_INTERFACE=${OMARCHY_NETWORK_INTERFACE:-}
   QEMU_NETWORK_COMPATIBILITY=${OMARCHY_NETWORK_WIFI_COMPATIBILITY:-0}
   QEMU_NETWORK_SSH=${OMARCHY_NETWORK_BRIDGED_SSH:-0}
+  QEMU_NETWORK_HOST_ISOLATION=${OMARCHY_NETWORK_HOST_ISOLATION:-0}
+  QEMU_NETWORK_HOST_ALLOW=${OMARCHY_NETWORK_HOST_ALLOW:-}
+  QEMU_NETWORK_USER_OPTIONS=''
   case "$QEMU_NETWORK_MODE" in nat|bridged) ;; *) fail 'Network mode must be NAT or Bridged.' ;; esac
+  case "$QEMU_NETWORK_HOST_ISOLATION" in 0|1) ;; *) fail 'Host isolation must be 0 or 1.' ;; esac
   if [[ $QEMU_NETWORK_MODE == bridged ]]; then
     [[ $QEMU_NETWORK_INTERFACE =~ ^[A-Za-z][A-Za-z0-9]{0,31}$ ]] || fail 'Choose an available bridge interface.'
     case "$QEMU_NETWORK_COMPATIBILITY:$QEMU_NETWORK_SSH" in 0:0|0:1|1:0|1:1) ;; *) fail 'Invalid bridged networking options.' ;; esac
+    [[ $QEMU_NETWORK_HOST_ISOLATION == 0 ]] || fail 'Host isolation applies only in NAT mode.'
+    [[ -z $QEMU_NETWORK_HOST_ALLOW ]] || fail 'Host isolation applies only in NAT mode.'
+  elif [[ $QEMU_NETWORK_HOST_ISOLATION == 1 ]]; then
+    qemu_network_parse_host_allow "$QEMU_NETWORK_HOST_ALLOW" || fail "$QEMU_NETWORK_HOST_ALLOW_ERROR"
+    QEMU_NETWORK_USER_OPTIONS=',host-isolation=on'
+    local remaining=$QEMU_NETWORK_HOST_ALLOW_CANONICAL
+    local rule
+    while [[ -n $remaining ]]; do
+      rule=${remaining%%;*}
+      QEMU_NETWORK_USER_OPTIONS+=",hostallow=$rule"
+      if [[ $remaining == *';'* ]]; then
+        remaining=${remaining#*;}
+      else
+        remaining=''
+      fi
+    done
+  elif [[ -n $QEMU_NETWORK_HOST_ALLOW ]]; then
+    fail 'Host allow rules require host isolation.'
   fi
+}
+
+qemu_network_parse_host_allow() {
+  local input=${1-}
+  local remaining=''
+  local rule=''
+  local protocol=''
+  local port_text=''
+  local port=0
+  local count=0
+  local final=0
+  local key=''
+  local seen='|'
+  local LC_ALL=C
+
+  QEMU_NETWORK_HOST_ALLOW_CANONICAL=''
+  QEMU_NETWORK_HOST_ALLOW_ERROR=''
+  if ((${#input} > QEMU_NETWORK_HOST_ALLOW_MAX_INPUT_BYTES)); then
+    QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow configuration exceeds $QEMU_NETWORK_HOST_ALLOW_MAX_INPUT_BYTES bytes"
+    return 1
+  fi
+  [[ -n $input ]] || return 0
+
+  remaining=$input
+  while :; do
+    count=$((count + 1))
+    if ((count > QEMU_NETWORK_HOST_ALLOW_MAX_RULES)); then
+      QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow configuration has more than $QEMU_NETWORK_HOST_ALLOW_MAX_RULES rules"
+      return 1
+    fi
+    if [[ $remaining == *';'* ]]; then
+      rule=${remaining%%;*}
+      remaining=${remaining#*;}
+      final=0
+    else
+      rule=$remaining
+      remaining=''
+      final=1
+    fi
+    if [[ -z $rule ]]; then
+      QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow rule $count is empty"
+      return 1
+    fi
+    if [[ ! $rule =~ ^(tcp|udp):([0-9]+)$ ]]; then
+      QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow rule $count must use protocol:port"
+      return 1
+    fi
+    protocol=${BASH_REMATCH[1]}
+    port_text=${BASH_REMATCH[2]}
+    if [[ $port_text == 0?* ]]; then
+      QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow rule $count ports must use canonical decimal without leading zeroes"
+      return 1
+    fi
+    if ((${#port_text} > 5)); then
+      QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow rule $count port must be 1...65535"
+      return 1
+    fi
+    port=$((10#$port_text))
+    if ((port < 1 || port > 65535)); then
+      QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow rule $count port must be 1...65535"
+      return 1
+    fi
+    key="$protocol:$port"
+    case "$seen" in
+      *"|$key|"*)
+        QEMU_NETWORK_HOST_ALLOW_ERROR="host-allow rule $count duplicates $protocol port $port"
+        return 1
+        ;;
+    esac
+    seen="${seen}${key}|"
+    if [[ -n $QEMU_NETWORK_HOST_ALLOW_CANONICAL ]]; then
+      QEMU_NETWORK_HOST_ALLOW_CANONICAL+=';'
+    fi
+    QEMU_NETWORK_HOST_ALLOW_CANONICAL+="$protocol:$port"
+    ((final)) && break
+  done
 }
 
 qemu_network_mac() {

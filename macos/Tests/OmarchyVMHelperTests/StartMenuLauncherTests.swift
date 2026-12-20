@@ -492,6 +492,10 @@ struct StartMenuLauncherTests {
     func networkSummary() {
         #expect(LauncherState.networkSummary(VMNetworkPreferences(), bridgeAvailable: false, serviceEnabled: false)
             == ("Shared (NAT) · Uses your Mac’s connection", nil))
+        #expect(LauncherState.networkSummary(
+            VMNetworkPreferences(hostIsolation: true, hostAllows: [VMHostAllow(protocol: .tcp, port: 8080)]),
+            bridgeAvailable: false, serviceEnabled: false)
+            == ("Shared (NAT) · Mac access blocked except tcp:8080", nil))
         var bridged = VMNetworkPreferences()
         bridged.mode = .bridged
         bridged.interface = "en7"

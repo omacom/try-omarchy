@@ -12,6 +12,7 @@ Share one Mac folder from the launcher's **Sharing** pane. It shows up in Omarch
 
 - **From Omarchy to the Mac:** connect to `10.0.2.2:<port>`.
 - **From the Mac to Omarchy:** add a port forward in the launcher's **Network** pane. Forwards listen only on the Mac's `127.0.0.1`, so other devices can't reach them. The service in Omarchy must listen on `0.0.0.0`, not only on localhost.
+- **Block Omarchy from reaching the Mac:** in **Networking**, turn on **Block Omarchy connections to this Mac**. Internet still works. Add exceptions such as `tcp:8080` if Omarchy must open that Mac port. Port forwards from the Mac still apply.
 
 ## SSH
 

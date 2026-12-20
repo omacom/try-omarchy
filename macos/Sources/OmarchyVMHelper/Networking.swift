@@ -6,11 +6,44 @@ enum VMNetworkMode: String, Codable, CaseIterable {
     case nat, bridged
 }
 
-struct VMNetworkPreferences: Codable, Equatable {
+struct VMHostAllow: Codable, Equatable, Hashable, Sendable {
+    var `protocol`: PortForwardProtocol
+    var port: Int
+}
+
+struct VMNetworkPreferences: Equatable {
     var mode: VMNetworkMode = .nat
     var interface: String = ""
     var wifiCompatibility: Bool = false
     var bridgedSSH: Bool = false
+    var hostIsolation: Bool = false
+    var hostAllows: [VMHostAllow] = []
+}
+
+extension VMNetworkPreferences: Codable {
+    enum CodingKeys: String, CodingKey {
+        case mode, interface, wifiCompatibility, bridgedSSH, hostIsolation, hostAllows
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try container.decodeIfPresent(VMNetworkMode.self, forKey: .mode) ?? .nat
+        interface = try container.decodeIfPresent(String.self, forKey: .interface) ?? ""
+        wifiCompatibility = try container.decodeIfPresent(Bool.self, forKey: .wifiCompatibility) ?? false
+        bridgedSSH = try container.decodeIfPresent(Bool.self, forKey: .bridgedSSH) ?? false
+        hostIsolation = try container.decodeIfPresent(Bool.self, forKey: .hostIsolation) ?? false
+        hostAllows = try container.decodeIfPresent([VMHostAllow].self, forKey: .hostAllows) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mode, forKey: .mode)
+        try container.encode(interface, forKey: .interface)
+        try container.encode(wifiCompatibility, forKey: .wifiCompatibility)
+        try container.encode(bridgedSSH, forKey: .bridgedSSH)
+        try container.encode(hostIsolation, forKey: .hostIsolation)
+        try container.encode(hostAllows, forKey: .hostAllows)
+    }
 }
 
 struct VMNetworkPreferenceStore {
@@ -25,13 +58,19 @@ struct VMNetworkPreferenceStore {
         guard let data = storage.settingData(forKey: Self.key),
               let payload = try? JSONDecoder().decode(Payload.self, from: data),
               payload.version == 1 else { return VMNetworkPreferences() }
-        return payload.preferences
+        var preferences = payload.preferences
+        if (try? VMHostAllowPolicy.validate(preferences.hostAllows)) == nil {
+            preferences.hostIsolation = false
+            preferences.hostAllows = []
+        }
+        return preferences
     }
 
     func save(_ preferences: VMNetworkPreferences) throws {
         if preferences.mode == .bridged && !VMNetworkPolicy.validInterface(preferences.interface) {
             throw HelperError.io("Choose an available interface for bridged networking.")
         }
+        try VMHostAllowPolicy.validate(preferences.hostAllows)
         try storage.setSettingData(JSONEncoder().encode(Payload(version: 1, preferences: preferences)), forKey: Self.key)
     }
 
@@ -46,8 +85,10 @@ enum VMNetworkPolicy {
     static let interfaceKey = "OMARCHY_NETWORK_INTERFACE"
     static let compatibilityKey = "OMARCHY_NETWORK_WIFI_COMPATIBILITY"
     static let sshKey = "OMARCHY_NETWORK_BRIDGED_SSH"
+    static let isolationKey = "OMARCHY_NETWORK_HOST_ISOLATION"
+    static let allowKey = "OMARCHY_NETWORK_HOST_ALLOW"
     static let ownerKey = "OMARCHY_NETWORK_OWNER_PID"
-    static let keys = [modeKey, interfaceKey, compatibilityKey, sshKey, ownerKey]
+    static let keys = [modeKey, interfaceKey, compatibilityKey, sshKey, isolationKey, allowKey, ownerKey]
 
     static var supportsWiFiCompatibility: Bool {
         var value: Int32 = 0
@@ -74,8 +115,81 @@ enum VMNetworkPolicy {
             result[compatibilityKey] = preferences.wifiCompatibility ? "1" : "0"
             result[sshKey] = preferences.bridgedSSH ? "1" : "0"
             result.removeValue(forKey: PortForwardPolicy.environmentKey)
+        } else if preferences.hostIsolation {
+            result[isolationKey] = "1"
+            if let encoded = try? VMHostAllowPolicy.encodedEnvironmentValue(for: preferences.hostAllows) {
+                result[allowKey] = encoded
+            }
         }
         return result
+    }
+}
+
+enum VMHostAllowPolicyError: LocalizedError, Equatable {
+    case invalidSyntax
+    case invalidPort(Int)
+    case duplicate(PortForwardProtocol, Int)
+    case tooMany(maximum: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSyntax:
+            "Use protocol:port, such as tcp:8080 or udp:53."
+        case .invalidPort(let port):
+            "The Mac port must be between 1 and 65535 (received \(port))."
+        case .duplicate(let transport, let port):
+            "Mac \(transport.displayName) port \(port) is already allowed."
+        case .tooMany(let maximum):
+            "You can allow up to \(maximum) Mac ports."
+        }
+    }
+}
+
+enum VMHostAllowPolicy {
+    static let maximumAllows = 32
+    static let validPortRange = 1...65_535
+
+    static func validate(_ allows: [VMHostAllow]) throws {
+        guard allows.count <= maximumAllows else {
+            throw VMHostAllowPolicyError.tooMany(maximum: maximumAllows)
+        }
+        var occupied = Set<VMHostAllow>()
+        for allow in allows {
+            guard validPortRange.contains(allow.port) else {
+                throw VMHostAllowPolicyError.invalidPort(allow.port)
+            }
+            guard occupied.insert(allow).inserted else {
+                throw VMHostAllowPolicyError.duplicate(allow.protocol, allow.port)
+            }
+        }
+    }
+
+    static func encodedEnvironmentValue(for allows: [VMHostAllow]) throws -> String? {
+        try validate(allows)
+        guard !allows.isEmpty else { return nil }
+        return allows.map { "\($0.protocol.rawValue):\($0.port)" }.joined(separator: ";")
+    }
+
+    static func parseList(_ text: String) throws -> [VMHostAllow] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let parts = trimmed.split { $0 == "," || $0 == ";" || $0.isWhitespace }.map(String.init)
+        let allows = try parts.map { part -> VMHostAllow in
+            let pieces = part.split(separator: ":", maxSplits: 1).map(String.init)
+            guard pieces.count == 2,
+                  let transport = PortForwardProtocol(rawValue: pieces[0].lowercased()),
+                  let port = Int(pieces[1]),
+                  pieces[1] == String(port) else {
+                throw VMHostAllowPolicyError.invalidSyntax
+            }
+            return VMHostAllow(protocol: transport, port: port)
+        }
+        try validate(allows)
+        return allows
+    }
+
+    static func displayList(_ allows: [VMHostAllow]) -> String {
+        allows.map { "\($0.protocol.rawValue):\($0.port)" }.joined(separator: ", ")
     }
 }
 

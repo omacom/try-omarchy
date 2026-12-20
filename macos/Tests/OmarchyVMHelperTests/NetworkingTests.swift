@@ -46,6 +46,22 @@ struct NetworkingTests {
         #expect(result[PortForwardPolicy.environmentKey] == "tcp:2222:22")
         #expect(result["KEEP"] == "yes")
         #expect(result[VMNetworkPolicy.ownerKey] == String(ProcessInfo.processInfo.processIdentifier))
+        #expect(result[VMNetworkPolicy.isolationKey] == nil)
+        #expect(result[VMNetworkPolicy.allowKey] == nil)
+    }
+
+    @Test("NAT host isolation emits only the validated allow list")
+    func isolationEnvironment() throws {
+        let preferences = VMNetworkPreferences(
+            hostIsolation: true,
+            hostAllows: [VMHostAllow(protocol: .tcp, port: 8080), VMHostAllow(protocol: .udp, port: 53)]
+        )
+        let result = VMNetworkPolicy.environment(base: [:], preferences: preferences)
+        #expect(result[VMNetworkPolicy.modeKey] == "nat")
+        #expect(result[VMNetworkPolicy.isolationKey] == "1")
+        #expect(result[VMNetworkPolicy.allowKey] == "tcp:8080;udp:53")
+        #expect(try VMHostAllowPolicy.parseList("tcp:8080, udp:53")
+            == [VMHostAllow(protocol: .tcp, port: 8080), VMHostAllow(protocol: .udp, port: 53)])
     }
 
     @Test("Bridging requires separate explicit SSH and compatibility choices")
@@ -77,6 +93,9 @@ struct NetworkingTests {
         defaults.set(Data("{\"version\":99}".utf8), forKey: VMNetworkPreferenceStore.key)
         #expect(store.load() == VMNetworkPreferences())
         defaults.set(Data("invalid".utf8), forKey: VMNetworkPreferenceStore.key)
+        #expect(store.load() == VMNetworkPreferences())
+        defaults.set(Data("{\"version\":1,\"preferences\":{\"mode\":\"nat\",\"interface\":\"\",\"wifiCompatibility\":false,\"bridgedSSH\":false}}".utf8),
+                     forKey: VMNetworkPreferenceStore.key)
         #expect(store.load() == VMNetworkPreferences())
     }
 

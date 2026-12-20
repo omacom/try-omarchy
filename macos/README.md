@@ -218,6 +218,10 @@ builder and derives the boot's `tryomarchy.ssh_access=1` setting only from a
 fully valid TCP mapping to guest port 22. No SSH-specific preference, port probe, status code, or
 parallel forwarding path exists.
 
+NAT host isolation is a separate setting. When it is on, the launcher adds
+`host-isolation=on` and any `hostallow` exceptions to the same user-network
+backend. The runtime drops guest connections to the Mac except those ports.
+
 Ad-hoc signing identifies one exact build, so macOS intentionally invalidates
 its privacy grants when that build is replaced. The app's **Open Settings**
 action repairs a stale Accessibility entry and registers the installed build,

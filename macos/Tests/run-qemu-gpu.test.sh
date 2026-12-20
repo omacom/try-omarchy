@@ -163,6 +163,7 @@ package=$(printf '%s' try-omarchy-0.2.0-1-aarch64.pkg.tar.zst | base64 | tr -d '
 assert_contains "$output" "io.systemd.credential.binary:tryomarchy.package=$package"
 assert_contains "$output" "mount_tag=tryomarchy-packages"
 assert_contains "$output" "hostfwd=tcp:127.0.0.1:2222-:22"
+assert_not_contains "$output" "host-isolation="
 assert_contains "$output" "Nested virtualization is off"
 assert_not_contains "$output" "virtualization=on"
 assert_contains "$output" "-add-fd fd=9,set=77,opaque=omarchy-persistent-lock"
@@ -570,6 +571,16 @@ for refused in "$HOME" "$HOME/Library" /Applications; do
     fail "sharing $refused failed for another reason: $output"
 done
 
+# --- NAT host isolation ------------------------------------------------------------------
+launch_env=(OMARCHY_NETWORK_HOST_ISOLATION=1 OMARCHY_NETWORK_HOST_ALLOW='tcp:8080;udp:53'
+  OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:2222:22)
+output=$(launch)
+assert_contains "$output" "host-isolation=on"
+assert_contains "$output" "hostallow=tcp:8080"
+assert_contains "$output" "hostallow=udp:53"
+assert_contains "$output" "hostfwd=tcp:127.0.0.1:2222-:22"
+assert_contains "$output" "Host isolation: on, except tcp:8080;udp:53"
+
 # --- bridged networking ------------------------------------------------------------------
 # A dry run never starts the network helper (this bundle has none) and the
 # persistent VM gets its saved address.
@@ -592,10 +603,11 @@ for setting in OMARCHY_QEMU_GPU_CPUS=2 OMARCHY_QEMU_GPU_MEMORY_MIB=1024 OMARCHY_
   OMARCHY_QEMU_GPU_HVF_TRACE_LOG=relative.log OMARCHY_QEMU_GPU_IMMERSIVE=2 OMARCHY_QEMU_GPU_DRY_RUN=2 \
   OMARCHY_QEMU_GPU_NESTED_VIRT=yes \
   OMARCHY_QEMU_GPU_SHARED_FOLDER=/etc,x OMARCHY_SHELL_INSTALL_PACKAGE=/etc/hosts OMARCHY_NETWORK_MODE=vmnet \
-  OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:22:22:22; do
+  OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:22:22:22 OMARCHY_NETWORK_HOST_ISOLATION=2 \
+  OMARCHY_NETWORK_HOST_ALLOW=tcp:8080; do
   launch_env=("$setting" OMARCHY_QEMU_GPU_STATE_ROOT="$untouched")
   output=$(launch) && fail "$setting was accepted"
-  [[ $output == *run-qemu-gpu:* || $output == *'Network mode'* || $output == *forward* ]] ||
+  [[ $output == *run-qemu-gpu:* || $output == *'Network mode'* || $output == *forward* || $output == *'Host isolation'* || $output == *'Host allow'* ]] ||
     fail "$setting failed without a launcher error: $output"
   [[ ! -e $untouched ]] || fail "$setting touched storage"
 done

@@ -90,6 +90,8 @@ main_loop_qos_patch="$native_dir/patches/qemu-darwin-main-loop-qos.patch"
 slirp_patch="$native_dir/patches/libslirp-darwin-icmp-matching.patch"
 udp_patch="$native_dir/patches/libslirp-ipv4-udp-translation.patch"
 close_patch="$native_dir/patches/libslirp-darwin-async-close.patch"
+host_isolation_patch="$native_dir/patches/libslirp-host-isolation.patch"
+qemu_host_isolation_patch="$native_dir/patches/qemu-slirp-host-isolation.patch"
 fence_poll_patch="$native_dir/patches/qemu-darwin-gpu-fence-poll.patch"
 multi_display_patch="$native_dir/patches/qemu-cocoa-multi-display.patch"
 guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
@@ -151,6 +153,8 @@ main_loop_qos_patch_sha256=a8e7dbdf602b9451123fe55a6a714c816dbcc5c94811d85dbbaed
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
 slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289a0e
 close_patch_sha256=f9e456afb54f50dbc5dafe5d5215b4e5848b8fab70eacab1e1931f7de39951b1
+host_isolation_patch_sha256=0e1f19b18161ee6ecf8d7f75b798274b93022a54fc1d75862e8c18bdf5d8ba0f
+qemu_host_isolation_patch_sha256=ab8b00174e33a757ee1ea6d24eb5cb34863efd28f18bce6934fb500f439f187f
 # Pin the commit behind v4.9.7 so a moved tag cannot change the source archive.
 slirp_commit=ce12dcddf710a71dc0de6450ec95edbadf8e9f66
 slirp_source_root="libslirp-$slirp_commit"
@@ -320,6 +324,10 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing Cocoa host-shortcuts patch: $host_shortcuts_patch"
 [[ -f $release_key_patch && ! -L $release_key_patch ]] || \
   die "missing Cocoa release-key patch: $release_key_patch"
+[[ -f $host_isolation_patch && ! -L $host_isolation_patch ]] || \
+  die "missing libslirp host-isolation patch: $host_isolation_patch"
+[[ -f $qemu_host_isolation_patch && ! -L $qemu_host_isolation_patch ]] || \
+  die "missing QEMU host-isolation patch: $qemu_host_isolation_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
 if [[ -n $archive_cache ]]; then
@@ -493,6 +501,8 @@ verify_file_sha "IPv4 UDP reply translation patch" "$udp_patch" "$udp_patch_sha2
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$udp_patch"
 verify_file_sha "Darwin asynchronous TCP close patch" "$close_patch" "$close_patch_sha256"
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$close_patch"
+verify_file_sha "Host isolation patch" "$host_isolation_patch" "$host_isolation_patch_sha256"
+patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$host_isolation_patch"
 tar -xzf "$qemu_archive" -C "$source_parent"
 tar -xzf "$virgl_archive" -C "$source_parent"
 tar -xzf "$virgl_tap_archive" -C "$source_parent"
@@ -592,6 +602,9 @@ verify_file_sha "Try Omarchy Darwin main-loop QoS patch" \
 log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, and release-key patches"
 patch -d "$source_dir" -p1 -f -i "$texture_patch"
 patch -d "$source_dir" -p1 -f -i "$gpu_fix_patch"
+verify_file_sha "Try Omarchy SLIRP host-isolation patch" \
+  "$qemu_host_isolation_patch" "$qemu_host_isolation_patch_sha256"
+patch -d "$source_dir" -p1 -f -i "$qemu_host_isolation_patch"
 patch -d "$source_dir" -p1 -f -i "$identity_patch"
 patch -d "$source_dir" -p1 -f -i "$display_patch"
 patch -d "$source_dir" -p1 -f -i "$immersive_patch"
