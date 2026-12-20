@@ -25,7 +25,10 @@ jobs:
     runs-on: ${{ github.repository_owner == 'omacom' && format('namespace-profile-{0}-4x7', matrix.os) || matrix.os }}
     timeout-minutes: 30
     env:
-      XCODE_VERSION: ${{ fromJSON('{"macos-15":"16.4","macos-26":"26.1.1","macos-27":"27"}')[matrix.os] }}
+      # The sanitized HDA harness stalls with Xcode 26.1.1 on Namespace's macOS 26 runners.
+      XCODE_VERSION: >-
+        ${{ github.repository_owner == 'omacom' && matrix.os == 'macos-26' && matrix.target == 'test'
+            && '26.6' || fromJSON('{"macos-15":"16.4","macos-26":"26.1.1","macos-27":"27"}')[matrix.os] }}
 
     steps:
       - name: Check out repository
