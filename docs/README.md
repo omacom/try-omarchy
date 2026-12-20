@@ -10,7 +10,9 @@ How Try Omarchy works, for contributors. User guides are in the [manual](../manu
 - Integrations:
   - [audio continuity](audio-continuity.md)
   - [camera notch](camera-notch.md)
+  - [multiple displays](multi-display.md)
   - [host battery](host-battery.md)
+  - [USB FIDO keys](fido.md)
   - [time zone](host-timezone.md)
   - [clock recovery](guest-clock-recovery.md)
   - [Mac keyboard](mac-keyboard.md)
@@ -19,7 +21,7 @@ How Try Omarchy works, for contributors. User guides are in the [manual](../manu
   - [memory reclamation](memory-reclamation.md)
   - [shared-folder safety](shared-folder-safety.md)
   - [native install export](native-install-export.md)
-- Networking: [ICMP replies](nat-icmp-reply-matching.md) and [UDP replies](nat-udp-reply-translation.md)
+- Networking: [ICMP replies](nat-icmp-reply-matching.md), [UDP replies](nat-udp-reply-translation.md), and [socket-close stalls](nat-socket-close.md)
 
 ## Working on it
 

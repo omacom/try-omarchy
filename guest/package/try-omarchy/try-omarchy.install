@@ -1,10 +1,11 @@
 # Units are enabled through presets on first install; later upgrades keep the
 # administrator's choices. systemd and udev reload through their own pacman hooks.
 _units='try-omarchy-host-config.service try-omarchy-grow-root.service try-omarchy-ssh-access.service try-omarchy-guest-status.service
-try-omarchy-package-install.service omarchy-native-battery-bridge.service omarchy-native-mac-share.service
+try-omarchy-package-install.service omarchy-native-battery-bridge.service omarchy-native-fido-bridge.service omarchy-native-mac-share.service
 try-omarchy-locale.service try-omarchy-timezone.service try-omarchy-clock-recovery.timer'
 _user_units='omarchy-native-audio-bridge.service omarchy-native-camera-bridge.service
-omarchy-native-clipboard-bridge.service omarchy-native-mac-share-link.service try-omarchy-session.service'
+omarchy-native-clipboard-bridge.service omarchy-native-mac-share-link.service try-omarchy-session.service
+try-omarchy-stay-awake.service'
 
 # logind rereads its drop-ins (the power-key policy) on SIGHUP.
 _reload_logind() {
@@ -17,16 +18,20 @@ _enable_ntp() {
   systemctl enable --now systemd-timesyncd.service >/dev/null 2>&1 || true
 }
 
-# The kernel command line is built into Limine's boot image, so a drop-in
-# added by an upgrade (arm64.nosme) waits for the next rebuild. Rebuild once
-# where the running kernel still shows SME; it takes effect at the next boot.
-_hide_sme() {
-  local cpuinfo=${1:-/proc/cpuinfo} cmdline=${2:-/proc/cmdline} limine=${3:-/boot/limine.conf}
-  grep -qw sme "$cpuinfo" 2>/dev/null || return 0
-  ! grep -qw arm64.nosme "$cmdline" 2>/dev/null || return 0
+# Limine's boot image contains the kernel command line and initramfs, so boot
+# configuration added by an upgrade takes effect after one rebuild and a reboot.
+_rebuild_limine() {
+  local limine=${1:-/boot/limine.conf}
   # Containers (the package tests) have no Limine boot partition.
   [ -f "$limine" ] && command -v limine-update >/dev/null 2>&1 || return 0
   limine-update >/dev/null 2>&1 || true
+}
+
+# VMs set up with an earlier package still boot the factory build's entry
+# first (factory-boot-entry); later ones drop it after first-boot setup.
+_remove_factory_boot_entry() {
+  [ -x /usr/lib/try-omarchy/factory-boot-entry ] || return 0
+  /usr/lib/try-omarchy/factory-boot-entry || true
 }
 
 post_install() {
@@ -40,6 +45,15 @@ post_install() {
 pre_remove() {
   systemctl disable $_units >/dev/null 2>&1 || true
   systemctl --global disable $_user_units >/dev/null 2>&1 || true
+}
+
+pre_upgrade() {
+  if [ -f /usr/lib/systemd/system/omarchy-native-fido-bridge.service ]; then
+    mkdir -p /run/try-omarchy
+    touch /run/try-omarchy/fido-unit-present
+  else
+    rm -f /run/try-omarchy/fido-unit-present
+  fi
 }
 
 post_upgrade() {
@@ -57,13 +71,31 @@ post_upgrade() {
   if [ "$(vercmp "$2" 0.1.0-13)" -lt 0 ]; then
     _enable_ntp
   fi
-  if [ "$(vercmp "$2" 0.1.0-27)" -lt 0 ]; then
-    _hide_sme
+  if [ "$(vercmp "$2" 0.1.0-40)" -lt 0 ]; then
+    _rebuild_limine
   fi
+  if [ "$(vercmp "$2" 0.1.0-42)" -lt 0 ]; then
+    _remove_factory_boot_entry
+  fi
+  if [ "$(vercmp "$2" 0.1.0-49)" -lt 0 ]; then
+    systemctl --global preset try-omarchy-stay-awake.service >/dev/null 2>&1 || true
+  fi
+  if [ "$(vercmp "$2" 0.1.0-51)" -lt 0 ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ ! -e /run/try-omarchy/fido-unit-present ]; then
+      systemctl preset omarchy-native-fido-bridge.service >/dev/null 2>&1 || true
+    fi
+    if [ "$(systemctl is-enabled omarchy-native-fido-bridge.service 2>/dev/null)" = enabled ]; then
+      systemctl restart --no-block omarchy-native-fido-bridge.service >/dev/null 2>&1 || true
+    else
+      systemctl stop --no-block omarchy-native-fido-bridge.service >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f /run/try-omarchy/fido-unit-present
   # The app upgrades the package at boot, after the old host-config ran, and
   # before the desktop starts: run the new one so this boot already has the
-  # camera cutouts it writes.
-  if [ "$(vercmp "$2" 0.1.0-28)" -lt 0 ]; then
+  # camera cutouts, the display layout and the panel's output it writes.
+  if [ "$(vercmp "$2" 0.1.0-39)" -lt 0 ]; then
     systemctl try-restart try-omarchy-host-config.service >/dev/null 2>&1 || true
   fi
   _reload_logind

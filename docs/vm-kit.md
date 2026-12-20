@@ -12,11 +12,11 @@ The full app and the run mode run the VM through the same session (`VMRunSession
 
 ## The kit
 
-`make kit` builds a production app, ad-hoc signed, and derives the kit from it (`macos/build-kit.sh`) in `dist/kit.noindex/`. `make package` and `make release` build the kit from the release app, sign and notarize it ([releasing](releasing.md#the-kit)). `make publish` uploads `TryOmarchyKit.zip` and `TryOmarchyKit.zip.sha256` with the DMG and the image parts.
+`make kit` builds a production app, ad-hoc signed, and derives the kit from it (`macos/build-kit.sh`) in `dist/kit.noindex/`. `make package` and `make release` build the kit from the release app, sign and notarize it ([releasing](releasing.md#the-kit)). `make publish KIT=1` uploads `TryOmarchyKit.zip`, `TryOmarchyKit.zip.sha256` and `TryOmarchyKit.json` with the DMG and the image parts; `make publish` leaves them out until installers fetch kits from releases.
 
 The kit carries the helper, the QEMU runtime, the firmware, the launch scripts, the `try-omarchy` package and the image's download manifest. It does not carry the image: its first start downloads the parts from the release the kit came from. Releases are never deleted, because installers pinned to an old kit need its parts.
 
-CI builds a kit on macOS 15 and 26 from the runtime and a stand-in for the guest, and `make test-kit` checks it: the archive and its digest, the signature of every Mach-O, that the kit has no identity, QEMU starting with its libraries, `kit.json`, the bridged-networking runtime and its pins, the launcher's self-check, and the run mode of the kit's own helper. `make kit` runs the same check.
+CI builds a kit on macOS 15, 26 and 27 from the runtime and a stand-in for the guest, and `make test-kit` checks it: the archive and its digest, the signature of every Mach-O, that the kit has no identity, QEMU starting with its libraries, `kit.json`, the bridged-networking runtime and its pins, the launcher's self-check, and the run mode of the kit's own helper. `make kit` runs the same check.
 
 ### Layout
 
@@ -66,7 +66,7 @@ Every kit carries a manifest, `Contents/Resources/kit.json`, and each release al
 - `capabilities` names what the kit can do beyond its protocol version, so an app asks only for what the kit knows. A kit without the key has none. `native-exports` means the configuration may ask for `nativeExports`.
 - Readers ignore keys they do not know. `format` changes only when a known key changes meaning.
 
-Releases compare by their numbers (`TryOmarchyKitVersion`). A development kit compares newer than every release, so an app built with one keeps it rather than replacing it with a fetched kit. For that reason an installer refuses a fetched kit whose version is `development`, and an installer's release build refuses to embed one; `TryOmarchyKitVersion.isDevelopment` checks it. An app never runs a kit older than the one it embeds. A kit without a manifest predates it, so it is older than any kit that has one.
+Releases compare by their numbers (`TryOmarchyKitVersion`). A development kit compares newer than every release, so an app built with one keeps it rather than replacing it with a fetched kit. For that reason an installer refuses a fetched kit whose version is `development`, and an installer's release build refuses to embed one; `TryOmarchyKitVersion.isDevelopment` checks it. An app never runs a kit older than the one it embeds, and takes its client from that kit's release: a newer client can name a bridge that an older kit refuses. A kit without a manifest predates it, so it is older than any kit that has one.
 
 `make release` checks that the kit's manifest names the release's tag.
 
@@ -95,7 +95,7 @@ The run mode boots the VM in the folder its configuration names, and starts it w
 - **the VM folder:** the configuration's `storageRoot`. The run mode then ignores the folder chosen in the launcher, so a VM moved in Try Omarchy, or a choice that cannot be read, never changes which VM it boots. Without a `storageRoot`, it is the folder chosen in the launcher, else the default folder; a chosen folder that is missing, or a choice that cannot be read, stops the run with `storage-unavailable`, and it never falls back to another VM.
 - **memory and CPUs** (and the disk's maximum size): the stored resources, then the configuration's `memoryMiB` and `cpus`, then the launcher's automatic choice.
 - **networking:** the stored mode, then the configuration's `network`. Bridged networking from the configuration uses the first interface the Networking settings list, which they select until someone picks one; a Mac with none fails with `bridged-network-unavailable`. When bridged networking cannot start ([bridged networking](#bridged-networking)), a configuration that asks for it fails with `bridged-network-unavailable`, and a stored bridged choice starts with shared networking and a notice instead, so Try is never stuck.
-- **port forwarding, the shared folder, the USB device, Immersive Mode and the camera notch:** stored only. A port that is in use fails with `launch-failed`.
+- **port forwarding, the shared folder, the USB device, Immersive Mode, the camera notch and the Keyboard setting:** stored only. A port that is in use fails with `launch-failed`.
 
 Audio follows the Mac's default devices. The development overrides (`OMARCHY_QEMU_GPU_STATE_ROOT`, `OMARCHY_QEMU_GPU_PORT_FORWARDS` and the like) still win, and `VMRunClient` never passes them on.
 

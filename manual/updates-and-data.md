@@ -6,11 +6,33 @@ Three things update separately, and none of them needs a new VM.
 
 | What | How |
 | --- | --- |
-| Omarchy | Inside Omarchy: **Update → Omarchy**, or `omarchy update`. It takes a snapshot first, so you can roll back from the boot menu |
+| Omarchy | Inside Omarchy: **Update → Omarchy**, or `omarchy update`. It takes a snapshot first, so you can [roll back](#roll-back-an-update) |
 | The app | The launcher checks for new releases once a day, or use **Check for Updates…**. To update, quit the app and replace it with the new download. Your VM stays as it is |
 | The Mac integrations | Each app release brings a newer `try-omarchy` package. Omarchy installs it automatically at its next boot |
 
 Omarchy publishes for ARM on its `edge` channel only, so that's the channel Try Omarchy uses. Once Omarchy releases its Mac image on `stable`, Try Omarchy will move to `stable` too.
+
+## Roll back an update
+
+Each `omarchy update` takes a snapshot first. To start Omarchy from the snapshot before an update:
+
+1. Restart Omarchy, or start it from the launcher.
+2. As soon as the window appears, click into it and tap the down arrow key a few times. Omarchy's boot menu shows only if you press a key within its first second.
+3. Under **Snapshots**, pick the one from before the update.
+
+That starts Omarchy as it was before the update. To go back to the updated system, restart without opening the menu.
+
+A snapshot holds the system only:
+
+| In the snapshot | Not in the snapshot |
+| --- | --- |
+| Installed packages, `/etc`, `/usr` and the rest of the system | Your home folder, including your files and the settings in `~/.config` |
+| | Logs in `/var/log`, so you can read an update's boot from its snapshot |
+| | Downloaded packages in `/var/cache/pacman/pkg` |
+
+So a rollback never touches your files, and a change you made to them after the update stays.
+
+Avoid `snapper rollback` from a shell: in the VM it can leave Omarchy unable to boot.
 
 ## Where your VM lives
 
@@ -55,3 +77,20 @@ Exports are kept in `~/Library/Application Support/Try Omarchy/Exports`.
 ## VMs from older versions
 
 Versions of the app before 1.0 used a different kind of VM, which this version can't launch. Your old VM's files stay where they were, and the new VM can read them. To copy your files and packages over, choose **Setup → Import Previous VM** in the Omarchy menu, or run `try-omarchy-import-previous --dry-run` to see what would be copied.
+
+### Removing the old VM
+
+Once you have everything you need, delete the old VM to free its disk space. Until then, the new VM keeps attaching it read-only.
+
+1. In the new VM, check that your files are there. The import copies your home folder's files and a few settings, but not the rest of `~/.config` or anything outside your home. Run `try-omarchy-import-previous --open` to browse the old VM and copy anything else you need, then `--close`. `try-omarchy-import-previous --packages --dry-run` lists any packages the old VM had that you haven't installed yet.
+2. Shut down Omarchy.
+3. In Finder, choose **Go → Go to Folder…** and open the VM folder: `~/Library/Application Support/Try Omarchy/VM/v1`, or the folder shown in **Manage…**. Move the `disks`, `boot` and `locks` folders to the Trash. They belong only to the old VM. Leave everything else alone: `shell`, `shell-factory` and `settings.json` are your new VM.
+4. Empty the Trash to free the space. Until then, you can put the folders back.
+
+To delete them permanently from the Terminal instead, for the default folder:
+
+```sh
+rm -rf ~/Library/"Application Support/Try Omarchy/VM/v1"/{disks,boot,locks}
+```
+
+To see how much space they use first, run `du -sh ~/Library/"Application Support/Try Omarchy/VM/v1"/{disks,boot,locks}`.
