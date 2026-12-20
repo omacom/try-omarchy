@@ -2,6 +2,18 @@
 
 set -euo pipefail
 
+# Hyprland starts this with every descriptor it holds, among them the write end
+# of any pipe its Lua configuration opened with io.popen, such as Superwhisper's
+# shortcut bridge. While this holds one, the bridge never sees its input end. A
+# config reload then waits for the bridge while this waits on hyprctl, and
+# Hyprland stops drawing. Keep only standard input, output and error.
+for fd in /dev/fd/*; do
+  fd=${fd##*/}
+  if [[ $fd =~ ^[0-9]+$ ]] && ((fd > 2)); then
+    eval "exec $fd>&-"
+  fi
+done
+
 drm_root=${OMARCHY_DISPLAY_SYNC_DRM_ROOT:-/sys/class/drm}
 monitor_config=${OMARCHY_DISPLAY_SYNC_MONITOR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hypr/monitors.lua}
 notch_refresh=${OMARCHY_DISPLAY_SYNC_NOTCH_REFRESH:-/usr/lib/try-omarchy/notch-refresh}

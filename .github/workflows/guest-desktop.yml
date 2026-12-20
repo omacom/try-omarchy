@@ -22,7 +22,7 @@ concurrency:
 jobs:
   desktop:
     name: New factory on a virtual display
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ github.repository_owner == 'omacom' && 'namespace-profile-arm64-linux-apple-12x32;container.privileged=true' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 90
 
     steps:
@@ -33,7 +33,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/builder-image.tar.zst
-          key: guest-builder-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
+          key: guest-builder-${{ runner.environment }}-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
 
       - name: Build the factory disk
         env:
