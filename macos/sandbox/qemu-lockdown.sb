@@ -1,0 +1,116 @@
+;;; Try Omarchy Lockdown Mode sandbox for QEMU.
+;;; Default-deny: zero access to user files, zero direct IP networking,
+;;; zero microphone/camera, zero subprocess execution.
+(version 1)
+(deny default)
+(import "system.sb")
+
+;;; Allow QEMU to exec itself (and product-bundle symlink) and nothing else.
+(allow process-exec
+  (literal (param "QEMU_BIN"))
+  (literal (param "QEMU_EXEC")))
+
+;;; Read-only access to the app/kit bundle and firmware; no writes.
+(allow file-read* file-test-existence
+  (subpath (param "APP_BUNDLE"))
+  (literal (param "FIRMWARE_PATH")))
+(allow file-map-executable
+  (subpath (param "RUNTIME_DIR")))
+
+;;; Read/write strictly limited to this VM's shell directory and private run dir.
+(allow file-read* file-write* file-test-existence
+  (subpath (param "VM_DIR"))
+  (subpath (param "WORK_DIR")))
+
+;;; Minimal system paths required by Cocoa, OpenGL, Metal, ColorSync, and Fonts.
+(allow file-read-metadata file-test-existence)
+(allow file-read* file-test-existence
+  (subpath "/Library/ColorSync/Profiles")
+  (subpath "/Library/Fonts")
+  (subpath "/Library/GPUBundles")
+  (subpath "/Library/Keyboards")
+  (subpath "/Library/Keyboard Layouts")
+  (subpath "/Library/Preferences/Logging")
+  (literal "/Library/Preferences/.GlobalPreferences.plist")
+  (literal "/Library/Preferences/com.apple.HIToolbox.plist")
+  (literal "/Library/Preferences/com.apple.ViewBridge.plist")
+  (literal "/Library/Preferences/com.apple.CoreGraphics.plist")
+  (literal "/Library/Preferences/com.apple.opengl.plist")
+  (subpath "/private/var/db/CVMS")
+  (subpath "/private/var/db/timezone")
+  (literal "/dev/urandom")
+  (literal "/dev/random"))
+
+;;; Explicitly deny user home directory, Keychains, microphone, and camera.
+(deny device-microphone)
+(deny device-camera)
+
+;;; Apple Hypervisor Framework (HVF).
+(allow iokit-open-user-client
+  (iokit-user-client-class "AppleHVClient")
+  (iokit-user-client-class "IOHIDParamUserClient")
+  (iokit-user-client-class "IOSurfaceRootUserClient")
+  (iokit-user-client-class "IOSurfaceSendRight")
+  (iokit-user-client-class "IOFramebufferSharedUserClient"))
+(allow iokit-open-service
+  (iokit-registry-entry-class "IOAccelerator")
+  (iokit-registry-entry-class "IOSurfaceRoot")
+  (iokit-registry-entry-class "IOFramebuffer"))
+(allow iokit-get-properties)
+
+;;; VirGL / OpenGL / Metal / WindowServer display services.
+(system-graphics)
+(allow mach-lookup
+  (global-name "com.apple.CARenderServer")
+  (global-name "com.apple.CoreDisplay.master")
+  (global-name "com.apple.CoreDisplay.Notification")
+  (global-name "com.apple.FontObjectsServer")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.cvmsServ")
+  (global-name "com.apple.distributed_notifications@Uv3")
+  (global-name "com.apple.dock.fullscreen")
+  (global-name "com.apple.dock.server")
+  (global-name "com.apple.fonts")
+  (global-name "com.apple.iohideventsystem")
+  (global-name "com.apple.lsd.mapdb")
+  (global-name "com.apple.runningboard")
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.tsm.uiserver")
+  (global-name "com.apple.windowmanager.server")
+  (global-name "com.apple.windowserver.active")
+  (global-name "com.apple.window_proxies"))
+
+;;; Shared memory needed by WindowServer, ColorSync, and libnotify.
+(allow ipc-posix-shm-read*
+  (ipc-posix-name "apple.shm.notification_center")
+  (ipc-posix-name-prefix "/tmp/com.apple.csseed.")
+  (ipc-posix-name-prefix "ls."))
+(allow ipc-posix-shm*
+  (ipc-posix-name-prefix "com.apple.ColorSync.")
+  (ipc-posix-name-prefix "com.apple.cs."))
+
+;;; Basic runtime introspection and self-signaling.
+(allow sysctl-read)
+(allow signal (target self))
+(allow process-info-pidinfo (target self))
+(allow process-info-setcontrol (target self))
+(allow user-preference-read
+  (preference-domain "kCFPreferencesAnyApplication")
+  (preference-domain "com.apple.CoreGraphics")
+  (preference-domain "com.apple.HIToolbox")
+  (preference-domain "com.apple.universalaccess"))
+
+;;; Network: default-deny all IP/TCP/UDP/mDNS/Unix sockets.
+;;; Allow ONLY QEMU's local QMP socket, in-process display socket, and
+;;; (when Isolated Internet is enabled) the single isolated-net Unix socket.
+(allow network-bind network-inbound
+  (literal (param "QMP_SOCKET"))
+  (literal (param "DISPLAY_SOCKET")))
+(allow network-outbound
+  (literal (param "DISPLAY_SOCKET")))
+(if (string=? (param "ALLOW_ISOLATED_NET") "1")
+  (allow network-outbound
+    (literal (param "ISOLATED_NET_SOCKET"))))

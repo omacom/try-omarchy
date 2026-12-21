@@ -44,6 +44,7 @@ class ICMPPatchTests(unittest.TestCase):
             ("slirp_patch_sha256", "libslirp-darwin-icmp-matching.patch"),
             ("udp_patch_sha256", "libslirp-ipv4-udp-translation.patch"),
             ("close_patch_sha256", "libslirp-darwin-async-close.patch"),
+            ("egress_filter_patch_sha256", "libslirp-egress-filter.patch"),
         ):
             with self.subTest(patch=filename):
                 patch = NATIVE / "patches" / filename
