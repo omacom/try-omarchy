@@ -770,8 +770,16 @@ void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
         }
         bool total_expired = now_ns >= entry->created_ns &&
                              now_ns - entry->created_ns >= DNS_PROXY_TIMEOUT_NS;
-        bool attempt_expired = now_ns >= entry->attempt_ns &&
-                               now_ns - entry->attempt_ns >= DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+        uint64_t timeout = DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+        if (!total_expired && entry->resolver_index < proxy->resolver_count &&
+            entry->attempt_ns >= entry->created_ns && entry->attempt_ns <= now_ns) {
+            uint64_t remaining = DNS_PROXY_TIMEOUT_NS - (entry->attempt_ns - entry->created_ns);
+            uint64_t share = remaining / (proxy->resolver_count - entry->resolver_index);
+            if (share < timeout) {
+                timeout = share;
+            }
+        }
+        bool attempt_expired = now_ns >= entry->attempt_ns && now_ns - entry->attempt_ns >= timeout;
         if (!total_expired && !attempt_expired) {
             continue;
         }

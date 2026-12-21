@@ -270,10 +270,12 @@ static int next_timer_timeout_ms(const struct helper_state *st, uint64_t now_ns,
 }
 
 static bool read_from_qemu(struct helper_state *st, uint64_t now_ns) {
-    for (;;) {
+    size_t budget = sizeof(st->rx_buf);
+    while (budget > 0) {
         if (st->rx_len < sizeof(st->rx_buf)) {
+            size_t space = sizeof(st->rx_buf) - st->rx_len;
             ssize_t n = recv(st->client_fd, st->rx_buf + st->rx_len,
-                             sizeof(st->rx_buf) - st->rx_len, MSG_DONTWAIT);
+                             space < budget ? space : budget, MSG_DONTWAIT);
             if (n < 0 && errno == EINTR) {
                 continue;
             }
@@ -284,6 +286,7 @@ static bool read_from_qemu(struct helper_state *st, uint64_t now_ns) {
                 return false;
             }
             st->rx_len += (size_t)n;
+            budget -= (size_t)n;
         }
 
         size_t consumed = 0;

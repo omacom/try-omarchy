@@ -85,7 +85,7 @@ void egress_host_nets_init(struct egress_host_nets *nets) {
 }
 
 bool egress_host_nets_add_v4(struct egress_host_nets *nets, uint32_t addr_be, uint32_t mask_be) {
-    if (!nets || nets->v4_count >= EGRESS_MAX_HOST_NETS) {
+    if (!nets) {
         return false;
     }
     uint32_t addr_host = ntohl(addr_be);
@@ -100,6 +100,10 @@ bool egress_host_nets_add_v4(struct egress_host_nets *nets, uint32_t addr_be, ui
             return true;
         }
     }
+    if (nets->v4_count >= EGRESS_MAX_HOST_NETS) {
+        nets->valid = false;
+        return false;
+    }
     nets->v4[nets->v4_count].addr_host = network;
     nets->v4[nets->v4_count].mask_host = mask_host;
     nets->v4_count++;
@@ -107,7 +111,7 @@ bool egress_host_nets_add_v4(struct egress_host_nets *nets, uint32_t addr_be, ui
 }
 
 bool egress_host_nets_add_v6(struct egress_host_nets *nets, const uint8_t addr[16], uint8_t prefix_len) {
-    if (!nets || !addr || nets->v6_count >= EGRESS_MAX_HOST_NETS) {
+    if (!nets || !addr) {
         return false;
     }
     uint8_t normalized[16];
@@ -121,6 +125,10 @@ bool egress_host_nets_add_v6(struct egress_host_nets *nets, const uint8_t addr[1
             ipv6_prefix_matches(normalized, nets->v6[i].addr, prefix_len)) {
             return true;
         }
+    }
+    if (nets->v6_count >= EGRESS_MAX_HOST_NETS) {
+        nets->valid = false;
+        return false;
     }
     memcpy(nets->v6[nets->v6_count].addr, normalized, 16);
     nets->v6[nets->v6_count].prefix_len = prefix_len;
@@ -180,11 +188,14 @@ bool egress_host_nets_refresh(struct egress_host_nets *nets) {
         }
     }
     freeifaddrs(list);
+    if (!fresh.valid) {
+        nets->valid = false;
+        return false;
+    }
 
     uint64_t previous_refresh = nets->last_refresh_ns;
     *nets = fresh;
     nets->last_refresh_ns = previous_refresh;
-    nets->valid = true;
     return true;
 }
 
