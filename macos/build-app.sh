@@ -115,6 +115,7 @@ fi
 contents="$app/Contents"
 sparkle="$contents/Frameworks/Sparkle.framework"
 bundled_qemu="$contents/Resources/runtime/bin/Try Omarchy"
+bundled_qemu_lockdown="$contents/Resources/runtime/bin/Try Omarchy Lockdown"
 module_cache="$macos_dir/.build/module-cache"
 runtime_source="$macos_dir/.build/qemu-gpu-runtime"
 guest_dir=${guest_dir:-"$repo_dir/dist/guest"}
@@ -284,6 +285,9 @@ install -m 0644 "$macos_dir/qemu-port-forwarding.sh" \
   "$contents/Resources/scripts/qemu-port-forwarding.sh"
 install -m 0644 "$macos_dir/qemu-networking.sh" "$contents/Resources/scripts/qemu-networking.sh"
 install -m 0644 "$macos_dir/network-identity.py" "$contents/Resources/scripts/network-identity.py"
+mkdir -p "$contents/Resources/sandbox"
+install -m 0644 "$macos_dir/sandbox/qemu-lockdown.sb" "$contents/Resources/sandbox/qemu-lockdown.sb"
+install -m 0644 "$macos_dir/sandbox/isolated-net.sb" "$contents/Resources/sandbox/isolated-net.sb"
 compressed_name=$(/usr/bin/plutil -extract compressed.path raw -o - "$guest_dir/factory.json")
 guest_resources=(factory.json packages.txt SHA256SUMS)
 if [[ -n $factory_download_url ]]; then
@@ -319,6 +323,8 @@ install -m 0644 "$firmware_source/edk2-aarch64-code.fd" "$firmware_source/edk2-l
   "$contents/Resources/firmware/"
 
 mv "$contents/Resources/runtime/bin/qemu-system-aarch64" "$bundled_qemu"
+cp "$bundled_qemu" "$bundled_qemu_lockdown"
+chmod 0755 "$bundled_qemu_lockdown"
 "$dependency_bundler" --verify-only "$contents/Resources/runtime"
 
 sign_options=(--force --sign "$sign_identity")
@@ -339,12 +345,16 @@ for library in "$contents/Resources/runtime/lib"/*.dylib; do
   codesign "${sign_options[@]}" "$library"
 done
 codesign "${sign_options[@]}" "$contents/Resources/runtime/bin/zstd"
+codesign "${sign_options[@]}" "$contents/Resources/runtime/bin/omarchy-isolated-net"
 for network_binary in socket_vmnet omarchy-network-supervisor omarchy-network-client; do
   codesign "${sign_options[@]}" "$contents/Resources/network/$network_binary"
 done
 codesign "${qemu_sign_options[@]}" \
   --entitlements "$macos_dir/qemu-hvf.entitlements" \
   "$bundled_qemu"
+codesign "${qemu_sign_options[@]}" \
+  --entitlements "$macos_dir/qemu-hvf-lockdown.entitlements" \
+  "$bundled_qemu_lockdown"
 
 # Sign Sparkle inside out, as its documentation lists for non-Xcode builds.
 codesign "${sign_options[@]}" "$sparkle/Versions/B/Autoupdate"

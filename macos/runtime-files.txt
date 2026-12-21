@@ -1,3 +1,4 @@
+bin/omarchy-isolated-net
 bin/qemu-system-aarch64
 bin/zstd
 lib/libEGL.dylib

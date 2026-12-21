@@ -62,6 +62,8 @@ class KitSignatureTests(unittest.TestCase):
         }))
         shutil.copy2(self.tool, contents / "MacOS/omarchy-vm-helper")
         shutil.copy2(self.tool, runtime / "bin/Try Omarchy")
+        shutil.copy2(self.tool, runtime / "bin/Try Omarchy Lockdown")
+        shutil.copy2(self.tool, runtime / "bin/omarchy-isolated-net")
         shutil.copy2(self.tool, runtime / "bin/zstd")
         shutil.copy2(self.library, runtime / "lib/libfixture.dylib")
         shutil.copy2(self.daemon, contents / "MacOS/omarchy-network-daemon")
@@ -108,12 +110,14 @@ class KitSignatureTests(unittest.TestCase):
         names = [path.relative_to(self.kit).as_posix() for path in kit_signature.code_files(self.layout)]
         self.assertEqual(names, [
             "Contents/Resources/runtime/lib/libfixture.dylib",
+            "Contents/Resources/runtime/bin/omarchy-isolated-net",
             "Contents/Resources/runtime/bin/zstd",
             "Contents/Resources/network/omarchy-network-client",
             "Contents/Resources/network/omarchy-network-supervisor",
             "Contents/Resources/network/socket_vmnet",
             "Contents/MacOS/omarchy-network-daemon",
             "Contents/Resources/runtime/bin/Try Omarchy",
+            "Contents/Resources/runtime/bin/Try Omarchy Lockdown",
             "Contents/MacOS/omarchy-vm-helper",
         ])
 
@@ -143,6 +147,10 @@ class KitSignatureTests(unittest.TestCase):
         self.assertEqual(kit_signature.verify(self.kit, TEAM, notarized=True), [])
         self.assertEqual(kit_signature.signed_entitlements(self.layout.qemu),
                          plistlib.loads(kit_signature.QEMU_ENTITLEMENTS.read_bytes()))
+        self.assertEqual(kit_signature.signed_entitlements(self.layout.qemu_lockdown),
+                         plistlib.loads(kit_signature.QEMU_LOCKDOWN_ENTITLEMENTS.read_bytes()))
+        self.assertNotIn("com.apple.security.device.audio-input",
+                         kit_signature.signed_entitlements(self.layout.qemu_lockdown))
         self.assertEqual(kit_signature.signed_entitlements(self.layout.helper),
                          plistlib.loads(kit_signature.HELPER_ENTITLEMENTS.read_bytes()))
 
@@ -201,6 +209,8 @@ class KitSignatureTests(unittest.TestCase):
         self.assertEqual([finding.split(" (")[0] for finding in findings], [
             "Contents/MacOS/omarchy-vm-helper is not notarized",
             "Contents/Resources/runtime/bin/Try Omarchy is not notarized",
+            "Contents/Resources/runtime/bin/Try Omarchy Lockdown is not notarized",
+            "Contents/Resources/runtime/bin/omarchy-isolated-net is not notarized",
             "Contents/MacOS/omarchy-network-daemon is not notarized",
             "TryOmarchyKit.bundle has no valid stapled ticket",
         ])

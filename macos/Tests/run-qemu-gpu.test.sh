@@ -35,9 +35,10 @@ app="$test_root/Try Omarchy.app"
 resources="$app/Contents/Resources"
 shims="$test_root/bin"
 mkdir -p "$app/Contents/MacOS" "$resources/guest" "$resources/guest-packages" "$resources/firmware" \
-  "$resources/runtime/bin" "$resources/scripts" "$shims"
+  "$resources/runtime/bin" "$resources/sandbox" "$resources/scripts" "$shims"
 cp "$macos_dir/run-qemu-gpu.sh" "$macos_dir/qemu-port-forwarding.sh" "$macos_dir/qemu-networking.sh" \
   "$macos_dir/network-identity.py" "$resources/scripts/"
+cp "$macos_dir/sandbox/qemu-lockdown.sb" "$macos_dir/sandbox/isolated-net.sb" "$resources/sandbox/"
 chmod 755 "$resources/scripts/run-qemu-gpu.sh"
 
 cat >"$app/Contents/MacOS/omarchy-vm-helper" <<'SH'
@@ -82,8 +83,12 @@ fi
 exit 1
 SH
   chmod 755 "$resources/runtime/bin/Try Omarchy"
+  cp "$resources/runtime/bin/Try Omarchy" "$resources/runtime/bin/Try Omarchy Lockdown"
+  chmod 755 "$resources/runtime/bin/Try Omarchy Lockdown"
 }
 write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+printf '#!/bin/sh\nexit 0\n' >"$resources/runtime/bin/omarchy-isolated-net"
+chmod 755 "$resources/runtime/bin/omarchy-isolated-net"
 # The fake factory is stored uncompressed; "decompressing" copies it.
 cat >"$resources/runtime/bin/zstd" <<'SH'
 #!/bin/bash
@@ -700,6 +705,67 @@ launch_env=(OMARCHY_QEMU_GPU_TEST_FREE_BYTES=1024 OMARCHY_QEMU_GPU_STATE_ROOT="$
 output=$(launch) && fail "a launch without free space was accepted"
 assert_contains "$output" "not enough free space"
 [[ ! -e $test_root/full/shell/disk.img ]] || fail "a VM was created without free space"
+
+# --- Lockdown Mode (offline and isolated internet) ---------------------------------------
+mkdir -p "$test_root/Secret Share"
+mkdir -p "$state/disks/current"
+printf 'old vm' >"$state/disks/current/rootfs.ext4"
+launch_env=(
+  OMARCHY_QEMU_GPU_LOCKDOWN=1
+  OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=offline
+  OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/Secret Share"
+  OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:2222:22
+  OMARCHY_NETWORK_MODE=bridged
+  OMARCHY_NETWORK_INTERFACE=en0
+  OMARCHY_NETWORK_BRIDGED_SSH=1
+  OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x05ac,productid=0x12a8,hostbus=1,hostport=2.1
+  OMARCHY_QEMU_GPU_BRIDGES='clipboard authentication camera battery timezone stay-awake settings'
+  OMARCHY_QEMU_GPU_HVF_TRACE_LOG="$test_root/hvf.log"
+)
+output=$(launch)
+assert_contains "$output" "/usr/bin/sandbox-exec -f $resources/sandbox/qemu-lockdown.sb"
+assert_contains "$output" "ALLOW_ISOLATED_NET=0"
+assert_contains "$output" "Try Omarchy Lockdown"
+assert_contains "$output" "-nic none"
+assert_contains "$output" "[qemu-gpu] lockdown: offline"
+for forbidden in virtio-9p-pci mount_tag=mac tryomarchy-packages tryomarchy.package \
+  omarchy.shared_folder_name virtio-net-pci hostfwd= tryomarchy.ssh_access \
+  intel-hda hda-micro -audiodev dev.tryomarchy.audio dev.tryomarchy.clipboard \
+  dev.tryomarchy.authentication dev.tryomarchy.camera dev.tryomarchy.guest \
+  dev.tryomarchy.settings dev.tryomarchy.battery dev.tryomarchy.timezone \
+  dev.tryomarchy.awake dev.tryomarchy.fido.v2 usb-host omarchy-previous -trace; do
+  assert_not_contains "$output" "$forbidden"
+done
+# Isolated internet lockdown attaches only the Unix stream socket to omarchy-isolated-net.
+launch_env=(
+  OMARCHY_QEMU_GPU_LOCKDOWN=1
+  OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=isolated
+  OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/Secret Share"
+  OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:2222:22
+)
+output=$(launch)
+assert_contains "$output" "/usr/bin/sandbox-exec -f $resources/sandbox/qemu-lockdown.sb"
+assert_contains "$output" "ALLOW_ISOLATED_NET=1"
+assert_contains "$output" "stream,id=omarchy-net,server=off,addr.type=unix,addr.path=/private/tmp/omarchy-qemu-gpu."
+assert_contains "$output" "/net/isolated-net.sock"
+assert_contains "$output" "-device virtio-net-pci,id=omarchy-nic,netdev=omarchy-net,mac=52:54:00:12:34:56,romfile="
+assert_contains "$output" "[qemu-gpu] lockdown: isolated"
+assert_not_contains "$output" " -nic none"
+assert_not_contains "$output" "virtio-9p-pci"
+assert_not_contains "$output" "hostfwd="
+assert_not_contains "$output" "dev.tryomarchy.clipboard"
+assert_not_contains "$output" "hda-micro"
+# Invalid lockdown settings fail before touching storage.
+for bad in OMARCHY_QEMU_GPU_LOCKDOWN=2 OMARCHY_QEMU_GPU_LOCKDOWN=yes \
+  OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=nat OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=bridged; do
+  launch_env=("$bad" OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+  output=$(launch) && fail "$bad was accepted"
+  assert_contains "$output" "run-qemu-gpu:"
+  [[ ! -e $test_root/untouched ]] || fail "$bad touched storage"
+done
+rm -rf "$state/disks"
+launch_env=()
 
 # --- the app's error mapping and the Cocoa keyboard env -------------------------------------
 grep -q '^export TRYOMARCHY_KEYBOARD=\$keyboard$' "$resources/scripts/run-qemu-gpu.sh" ||
