@@ -519,6 +519,30 @@ struct AccessibilityLaunchDecisionTests {
         #expect(decision.warning?.contains("later launch") == true)
     }
 
+    @Test("a per-app-only grant warns and still launches Omarchy")
+    func perAppOnlyStillLaunches() {
+        let macOS27_3 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let decision = AccessibilityLaunchDecision.make(for: .perAppOnly, osVersion: macOS27_3)
+        #expect(decision.allowsLaunch)
+        #expect(decision.warning?.contains("System & App Protection Override") == true)
+        #expect(decision.warning?.contains("selected apps") == true)
+        #expect(decision.warning?.contains("control all apps") == true)
+    }
+
+    @Test("launch warnings name the OS-specific permission pane")
+    func versionSpecificWarningNames() {
+        let macOS15 = OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
+        let macOS27_1 = OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 0)
+        let macOS27_3 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+
+        #expect(AccessibilityLaunchDecision.make(for: .unavailable, osVersion: macOS15)
+            .warning?.hasPrefix("Accessibility ") == true)
+        #expect(AccessibilityLaunchDecision.make(for: .unavailable, osVersion: macOS27_1)
+            .warning?.hasPrefix("Device Control and Data Access ") == true)
+        #expect(AccessibilityLaunchDecision.make(for: .unavailable, osVersion: macOS27_3)
+            .warning?.hasPrefix("System & App Protection Override ") == true)
+    }
+
     @Test("authorization launches without a warning")
     func authorizedHasNoWarning() {
         let decision = AccessibilityLaunchDecision.make(for: .authorized)

@@ -4,7 +4,8 @@
 
 | Problem | What to do |
 | --- | --- |
-| Command-Space and similar shortcuts go to macOS | Grant Accessibility in the launcher |
+| Command-Space and similar shortcuts go to macOS | Grant Accessibility in the launcher (**Device Control and Data Access** on macOS 27.0–27.2; **System & App Protection Override** on macOS 27.3 and newer). On macOS 27.3+, **Choose Apps** is not enough: choose **Override System Protections** (**Control Your Entire Mac and All Apps**) |
+| On macOS 27.3+, the permission sheet only lets you click **Undo** (no **Allow** button) | Open **System Settings → Privacy & Security → System & App Protection Override** (not **Accessibility**), select Try Omarchy, choose **Override System Protections** (**Control Your Entire Mac and All Apps**), and confirm each row in the sheet so **Allow** becomes clickable |
 | The camera or microphone doesn't work | Grant the permission in the launcher, or in **System Settings → Privacy & Security** |
 | Something broke after `omarchy update` | [Roll back to the snapshot from before the update](updates-and-data.md#roll-back-an-update) |
 | The desktop stays black after `omarchy update` | See [black desktop after an update](#black-desktop-after-an-update) |

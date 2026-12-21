@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Foundation
 import TryOmarchyKitClient
 
@@ -231,16 +230,14 @@ final class VMRunSettingsWindow {
             return StorageLocationMenuState.make(preference: preference, metrics: nil, homeDirectory: homeDirectory)
         }
         let window = StartMenuWindow(
-            accessibilityStatus: { AXIsProcessTrusted() },
+            accessibilityStatus: { AccessibilityTrust.state() },
             microphoneStatus: { MicrophonePreflight.authorizationState() },
             cameraStatus: { CameraPreflight.authorizationState() },
             requestAccessibility: {
-                guard !AXIsProcessTrusted() else { return }
-                let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-                _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-                guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { NSWorkspace.shared.open(url) }
+                guard !AccessibilityTrust.isTrustedForAllApplications() else { return }
+                _ = AccessibilityTrust.promptForAllApplications()
+                let settingsURL = AccessibilityTrust.settingsURL
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { NSWorkspace.shared.open(settingsURL) }
             },
             requestMicrophone: { MicrophonePreflight.requestAccess(completion: $0) },
             requestCamera: { CameraPreflight.requestAccess(completion: $0) },

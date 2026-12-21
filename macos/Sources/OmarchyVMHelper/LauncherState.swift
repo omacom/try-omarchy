@@ -76,6 +76,8 @@ final class LauncherState {
 
     // MARK: Settings
 
+    var accessibilityTitle = AccessibilityPermissionCopy.paneName()
+    var permissionsFooter = StartMenuPresentation.permissionsFooter()
     var accessibility = StartMenuPermissionPresentation(detail: "", isGranted: false, actionTitle: nil, action: nil)
     var microphone = StartMenuPermissionPresentation(detail: "", isGranted: false, actionTitle: nil, action: nil)
     var camera = StartMenuPermissionPresentation(detail: "", isGranted: false, actionTitle: nil, action: nil)

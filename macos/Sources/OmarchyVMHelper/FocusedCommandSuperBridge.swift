@@ -369,7 +369,9 @@ final class FocusedCommandSuperBridge {
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            throw HelperError.io("cannot create focused keyboard event tap; Accessibility permission is required")
+            throw HelperError.io(
+                "cannot create focused keyboard event tap; \(AccessibilityPermissionCopy.paneName()) permission is required"
+            )
         }
         tap = eventTap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
