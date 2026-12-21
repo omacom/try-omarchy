@@ -2056,9 +2056,13 @@ class Ghostty(unittest.TestCase):
         environment = (FILES / "usr/lib/environment.d/90-try-omarchy.conf").read_text()
         self.assertNotIn("\nPATH=", environment)
         self.assertIn("XDG_DATA_DIRS=/usr/share/try-omarchy/xdg:", environment)
-        profile = FILES / "etc/profile.d/try-omarchy.sh"
-        twice = subprocess.run(["/bin/sh", "-c", f". {profile}; . {profile}; echo $PATH"], capture_output=True,
-                               text=True, check=True, env={**os.environ, "PATH": "/usr/bin:/bin"})
+        with tempfile.TemporaryDirectory(prefix="try-omarchy profile ") as directory:
+            profile = Path(directory) / "try-omarchy.sh"
+            shutil.copyfile(FILES / "etc/profile.d/try-omarchy.sh", profile)
+            twice = subprocess.run(
+                ["/bin/sh", "-c", '. "$1" && . "$1" && printf "%s\\n" "$PATH"', "sh", str(profile)],
+                capture_output=True, text=True, check=True, env={**os.environ, "PATH": "/usr/bin:/bin"},
+            )
         self.assertEqual(twice.stdout.strip(), "/usr/lib/try-omarchy/bin:/usr/bin:/bin")
         entry = configparser.ConfigParser(interpolation=None, strict=False)
         entry.optionxform = str
