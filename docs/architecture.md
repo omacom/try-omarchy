@@ -77,6 +77,8 @@ Omarchy's own aarch64 Hyprland package unpatched.
 
 Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`). Turning on the Beta **Video Acceleration** setting sets `OMARCHY_QEMU_GPU_VIDEO=1` and starts `virtio-gpu-gl-pci` with `video=on`. Guest Mesa VA-API (`virtio_gpu_drv_video.so`) then forwards H.264 and HEVC decoding and encoding through `virglrenderer` to macOS VideoToolbox.
 
+Vulkan is disabled by default (`OMARCHY_QEMU_GPU_VULKAN=0`). Turning on the Beta **Vulkan GPU** setting on macOS 26 or newer sets `OMARCHY_QEMU_GPU_VULKAN=1`, starts `virtio-gpu-gl-pci` with `venus=true,blob=true,hostmem=<size>`, and points `VK_DRIVER_FILES` at the bundled Mesa KosmicKrisp Vulkan-on-Metal 4 driver. Hyprland and desktop OpenGL stay on VirGL while guest Vulkan graphics and compute apps forward through Venus to Apple Silicon. See [Vulkan GPU acceleration](vulkan-venus.md).
+
 Storage, networking, audio, and input use their matching
 QEMU virtual devices and host backends.
 The edk2 firmware has no virtio keyboard driver, so the VM also has a USB keyboard on an xHCI controller for the firmware and Limine's menu. QEMU sends keys to the USB keyboard until Linux starts its virtio keyboard driver, and to the virtio keyboard after that. Each reset hands the keys back to the USB keyboard.

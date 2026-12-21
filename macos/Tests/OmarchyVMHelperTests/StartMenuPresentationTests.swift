@@ -260,4 +260,16 @@ struct StartMenuPresentationTests {
             == "Video decoding and encoding use the CPU.")
     }
 
+    @Test("Vulkan GPU guidance distinguishes enabled, disabled, and unsupported hosts")
+    func vulkanAccelerationGuidance() {
+        #expect(StartMenuPresentation.vulkanAccelerationDetail(isEnabled: true)
+            == "Forwards Vulkan graphics and GPU compute to Apple Silicon via KosmicKrisp.")
+        #expect(StartMenuPresentation.vulkanAccelerationDetail(isEnabled: false)
+            == "Vulkan apps and local GPU compute use the CPU.")
+        #expect(StartMenuPresentation.vulkanAccelerationDetail(
+            isEnabled: true,
+            unavailableReason: "Requires macOS 26 or newer."
+        ) == "Requires macOS 26 or newer. Vulkan apps and local GPU compute use the CPU.")
+    }
+
 }

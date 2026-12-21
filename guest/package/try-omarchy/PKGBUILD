@@ -8,7 +8,7 @@
 
 pkgname=try-omarchy
 pkgver=0.1.0
-pkgrel=58
+pkgrel=59
 pkgdesc='Mac host integration for Omarchy running in Try Omarchy'
 arch=('aarch64')
 url='https://github.com/omacom/try-omarchy'
@@ -35,6 +35,7 @@ depends=(
   'v4l2loopback-dkms'
 )
 optdepends=(
+  'vulkan-virtio: Vulkan graphics and GPU compute acceleration over virtio-gpu (Venus)'
   'wf-recorder: screen recording, where gpu-screen-recorder refuses VirGL'
 )
 backup=(
