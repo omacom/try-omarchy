@@ -11,8 +11,10 @@
 #define DNS_PROXY_MAX_PENDING 64
 #define DNS_PROXY_MAX_RESOLVERS 4
 #define DNS_PROXY_MAX_UDP_PAYLOAD 1450
+#define DNS_PROXY_MAX_TCP_PAYLOAD 16384
+#define DNS_PROXY_MAX_TCP_SESSIONS 16
 #define DNS_PROXY_ATTEMPT_TIMEOUT_NS (1500ULL * 1000000ULL)
-#define DNS_PROXY_TIMEOUT_NS (3ULL * 1000000000ULL)
+#define DNS_PROXY_TIMEOUT_NS (DNS_PROXY_MAX_RESOLVERS * DNS_PROXY_ATTEMPT_TIMEOUT_NS + 500ULL * 1000000ULL)
 
 enum dns_query_verdict {
     DNS_QUERY_DROP = 0,
@@ -27,6 +29,7 @@ struct dns_parsed_query {
     size_t question_end;
     uint16_t qtype;
     uint16_t qclass;
+    uint16_t edns_udp_size;
     char qname[256];
 };
 
@@ -49,10 +52,49 @@ struct dns_pending {
     uint8_t guest_ip[16];
     uint8_t server_ip[16];
     uint16_t guest_port;
+    uint16_t guest_udp_cap;
     uint8_t query_copy[DNS_PROXY_MAX_UDP_PAYLOAD];
     size_t query_len;
     size_t question_end;
     struct dns_resolver upstream;
+};
+
+enum dns_tcp_state {
+    DNS_TCP_INACTIVE = 0,
+    DNS_TCP_READ_GUEST = 1,
+    DNS_TCP_UPSTREAM_IO = 2,
+    DNS_TCP_WRITE_GUEST = 3,
+};
+
+struct dns_tcp_session {
+    enum dns_tcp_state state;
+    bool udp_upgrade;
+    int guest_fd;
+    int upstream_fd;
+    uint64_t created_ns;
+    uint64_t attempt_ns;
+    size_t resolver_index;
+    uint16_t guest_txid;
+    uint16_t upstream_txid;
+    uint8_t query_buf[2 + DNS_PROXY_MAX_UDP_PAYLOAD];
+    size_t query_got;
+    size_t query_need;
+    size_t query_sent;
+    size_t question_end;
+    uint8_t resp_buf[2 + DNS_PROXY_MAX_TCP_PAYLOAD];
+    size_t resp_got;
+    size_t resp_need;
+    size_t resp_sent;
+    /* UDP metadata used only when udp_upgrade == true */
+    uint8_t guest_mac[6];
+    uint8_t server_mac[6];
+    int ip_family;
+    uint8_t guest_ip[16];
+    uint8_t server_ip[16];
+    uint16_t guest_port;
+    uint16_t guest_udp_cap;
+    uint8_t fallback_tc_reply[DNS_PROXY_MAX_UDP_PAYLOAD];
+    size_t fallback_tc_len;
 };
 
 struct dns_proxy {
@@ -60,6 +102,7 @@ struct dns_proxy {
     size_t resolver_count;
     uint64_t resolvers_loaded_ns;
     struct dns_pending pending[DNS_PROXY_MAX_PENDING];
+    struct dns_tcp_session tcp_sessions[DNS_PROXY_MAX_TCP_SESSIONS];
 };
 
 typedef void (*dns_send_frame_cb)(const uint8_t *frame, size_t len, void *opaque);
@@ -96,6 +139,14 @@ void dns_proxy_handle_readable(struct dns_proxy *proxy, size_t slot,
                                uint64_t now_ns,
                                const struct egress_host_nets *host_nets,
                                dns_send_frame_cb send_cb, void *opaque);
+bool dns_proxy_accept_tcp(struct dns_proxy *proxy, int guest_fd, uint64_t now_ns);
+void dns_proxy_tcp_handle_guest(struct dns_proxy *proxy, size_t slot,
+                                uint64_t now_ns,
+                                const struct egress_host_nets *host_nets);
+void dns_proxy_tcp_handle_upstream(struct dns_proxy *proxy, size_t slot,
+                                   uint64_t now_ns,
+                                   const struct egress_host_nets *host_nets,
+                                   dns_send_frame_cb send_cb, void *opaque);
 void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
                     dns_send_frame_cb send_cb, void *opaque);
 void dns_proxy_expire(struct dns_proxy *proxy, uint64_t now_ns);

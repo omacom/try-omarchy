@@ -261,15 +261,22 @@ enum dns_query_verdict dns_validate_query(const uint8_t *packet, size_t len,
     offset += 4;
     size_t question_end = offset;
 
+    uint16_t edns_udp_size = 512;
     if (arcount == 1) {
         /* Only a single well-formed EDNS0 OPT record (root name + type 41) is allowed. */
         if (offset + 11 > len || packet[offset] != 0) {
             return DNS_QUERY_DROP;
         }
         uint16_t rtype = read_be16(packet + offset + 1);
+        uint16_t advertised = read_be16(packet + offset + 3);
         uint16_t rdlen = read_be16(packet + offset + 9);
         if (rtype != 41 || offset + 11 + rdlen != len) {
             return DNS_QUERY_DROP;
+        }
+        if (advertised > edns_udp_size) {
+            edns_udp_size = advertised > DNS_PROXY_MAX_UDP_PAYLOAD
+                ? DNS_PROXY_MAX_UDP_PAYLOAD
+                : advertised;
         }
     } else if (offset != len) {
         return DNS_QUERY_DROP;
@@ -281,6 +288,7 @@ enum dns_query_verdict dns_validate_query(const uint8_t *packet, size_t len,
         out->question_end = question_end;
         out->qtype = qtype;
         out->qclass = qclass;
+        out->edns_udp_size = edns_udp_size;
         strlcpy(out->qname, qname, sizeof(out->qname));
     }
 
@@ -341,7 +349,7 @@ static bool svcb_rdata_is_allowed(const uint8_t *rdata, size_t rdlen,
 bool dns_response_is_allowed(const uint8_t *packet, size_t len,
                              const uint8_t *expected_query, size_t expected_question_end,
                              const struct egress_host_nets *host_nets) {
-    if (!packet || len < 12 || len > DNS_PROXY_MAX_UDP_PAYLOAD) {
+    if (!packet || len < 12 || len > DNS_PROXY_MAX_TCP_PAYLOAD) {
         return false;
     }
     uint16_t flags = read_be16(packet + 2);
@@ -657,7 +665,24 @@ void dns_proxy_init(struct dns_proxy *proxy) {
     for (size_t i = 0; i < DNS_PROXY_MAX_PENDING; ++i) {
         proxy->pending[i].fd = -1;
     }
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        proxy->tcp_sessions[i].guest_fd = -1;
+        proxy->tcp_sessions[i].upstream_fd = -1;
+    }
     dns_proxy_load_resolvers_from_file(proxy, "/private/var/run/resolv.conf");
+}
+
+static void free_tcp_session(struct dns_tcp_session *s) {
+    if (s->guest_fd >= 0) {
+        close(s->guest_fd);
+        s->guest_fd = -1;
+    }
+    if (s->upstream_fd >= 0) {
+        close(s->upstream_fd);
+        s->upstream_fd = -1;
+    }
+    s->state = DNS_TCP_INACTIVE;
+    s->udp_upgrade = false;
 }
 
 void dns_proxy_cleanup(struct dns_proxy *proxy) {
@@ -667,6 +692,9 @@ void dns_proxy_cleanup(struct dns_proxy *proxy) {
         }
         proxy->pending[i].active = false;
         proxy->pending[i].fd = -1;
+    }
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        free_tcp_session(&proxy->tcp_sessions[i]);
     }
 }
 
@@ -709,6 +737,374 @@ static void send_pending_error(const struct dns_pending *entry, uint8_t rcode,
     if (flen > 0) {
         send_cb(reply_frame, flen, opaque);
     }
+}
+
+static int set_sock_nonblock_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    return 0;
+}
+
+static bool tcp_connect_resolver(struct dns_proxy *proxy, struct dns_tcp_session *s,
+                                 size_t start_index, uint64_t now_ns) {
+    if (s->upstream_fd >= 0) {
+        close(s->upstream_fd);
+        s->upstream_fd = -1;
+    }
+    if (s->query_need < 14 || s->query_need > sizeof(s->query_buf)) {
+        return false;
+    }
+    uint16_t upstream_txid = (uint16_t)(arc4random() & 0xffffU);
+    write_be16(s->query_buf + 2, upstream_txid);
+
+    for (size_t r = start_index; r < proxy->resolver_count; ++r) {
+        struct dns_resolver resolver = proxy->resolvers[r];
+        int fd = socket(resolver.addr.ss_family, SOCK_STREAM, 0);
+        if (fd < 0) {
+            continue;
+        }
+        if (set_sock_nonblock_cloexec(fd) < 0) {
+            close(fd);
+            continue;
+        }
+        int rc = connect(fd, (const struct sockaddr *)&resolver.addr, resolver.addrlen);
+        if (rc == 0 || (rc < 0 && errno == EINPROGRESS)) {
+            s->upstream_fd = fd;
+            s->resolver_index = r;
+            s->attempt_ns = now_ns;
+            s->upstream_txid = upstream_txid;
+            s->query_sent = 0;
+            s->resp_got = 0;
+            s->resp_need = 0;
+            s->state = DNS_TCP_UPSTREAM_IO;
+            return true;
+        }
+        close(fd);
+    }
+    return false;
+}
+
+static void tcp_flush_guest(struct dns_tcp_session *s) {
+    while (s->guest_fd >= 0 && s->resp_sent < s->resp_need) {
+        ssize_t n = send(s->guest_fd, s->resp_buf + s->resp_sent,
+                         s->resp_need - s->resp_sent, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        }
+        if (n <= 0) {
+            free_tcp_session(s);
+            return;
+        }
+        s->resp_sent += (size_t)n;
+    }
+    if (s->resp_sent >= s->resp_need) {
+        free_tcp_session(s);
+    }
+}
+
+static void tcp_deliver_reply(struct dns_tcp_session *s,
+                              const uint8_t *dns_payload, size_t dns_len,
+                              bool allow_tc_fallback,
+                              dns_send_frame_cb send_cb, void *opaque) {
+    if (s->udp_upgrade) {
+        if (send_cb) {
+            const uint8_t *out_dns = NULL;
+            size_t out_len = 0;
+            if (dns_len > 0 && dns_len <= s->guest_udp_cap) {
+                out_dns = dns_payload;
+                out_len = dns_len;
+            } else if (allow_tc_fallback && s->fallback_tc_len > 0) {
+                out_dns = s->fallback_tc_reply;
+                out_len = s->fallback_tc_len;
+            }
+            if (out_dns && out_len > 0) {
+                uint8_t frame[1600];
+                size_t flen = dns_wrap_udp_reply_frame(s->ip_family,
+                                                       s->guest_mac, s->server_mac,
+                                                       s->guest_ip, s->server_ip,
+                                                       s->guest_port,
+                                                       out_dns, out_len,
+                                                       frame, sizeof(frame));
+                if (flen > 0) {
+                    send_cb(frame, flen, opaque);
+                }
+            }
+        }
+        free_tcp_session(s);
+        return;
+    }
+
+    if (s->upstream_fd >= 0) {
+        close(s->upstream_fd);
+        s->upstream_fd = -1;
+    }
+    if (!dns_payload || dns_len == 0 || dns_len > DNS_PROXY_MAX_TCP_PAYLOAD) {
+        free_tcp_session(s);
+        return;
+    }
+    write_be16(s->resp_buf, (uint16_t)dns_len);
+    if (dns_payload != s->resp_buf + 2) {
+        memmove(s->resp_buf + 2, dns_payload, dns_len);
+    }
+    s->resp_need = 2 + dns_len;
+    s->resp_sent = 0;
+    s->state = DNS_TCP_WRITE_GUEST;
+    tcp_flush_guest(s);
+}
+
+static void tcp_deliver_error(struct dns_tcp_session *s, uint8_t rcode,
+                              dns_send_frame_cb send_cb, void *opaque) {
+    uint8_t err_dns[DNS_PROXY_MAX_UDP_PAYLOAD];
+    size_t elen = dns_build_error_reply(s->query_buf + 2, s->question_end,
+                                        s->guest_txid, rcode,
+                                        err_dns, sizeof(err_dns));
+    tcp_deliver_reply(s, err_dns, elen, false, send_cb, opaque);
+}
+
+static void tcp_fail_or_retry_upstream(struct dns_proxy *proxy, struct dns_tcp_session *s,
+                                       uint64_t now_ns,
+                                       dns_send_frame_cb send_cb, void *opaque) {
+    bool total_expired = now_ns >= s->created_ns &&
+                         now_ns - s->created_ns >= DNS_PROXY_TIMEOUT_NS;
+    if (!total_expired && s->resolver_index + 1 < proxy->resolver_count &&
+        tcp_connect_resolver(proxy, s, s->resolver_index + 1, now_ns)) {
+        return;
+    }
+    tcp_deliver_error(s, 2 /* SERVFAIL */, send_cb, opaque);
+}
+
+static bool start_udp_tc_upgrade(struct dns_proxy *proxy, const struct dns_pending *entry,
+                                 const uint8_t *tc_reply, size_t tc_len, uint64_t now_ns) {
+    size_t slot = DNS_PROXY_MAX_TCP_SESSIONS;
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        if (proxy->tcp_sessions[i].state == DNS_TCP_INACTIVE) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == DNS_PROXY_MAX_TCP_SESSIONS || entry->query_len == 0 ||
+        entry->query_len > DNS_PROXY_MAX_UDP_PAYLOAD || tc_len > DNS_PROXY_MAX_UDP_PAYLOAD) {
+        return false;
+    }
+
+    struct dns_tcp_session *s = &proxy->tcp_sessions[slot];
+    memset(s, 0, sizeof(*s));
+    s->guest_fd = -1;
+    s->upstream_fd = -1;
+    s->udp_upgrade = true;
+    s->created_ns = now_ns;
+    s->attempt_ns = now_ns;
+    s->guest_txid = entry->guest_txid;
+    s->question_end = entry->question_end;
+    write_be16(s->query_buf, (uint16_t)entry->query_len);
+    memcpy(s->query_buf + 2, entry->query_copy, entry->query_len);
+    s->query_got = 2 + entry->query_len;
+    s->query_need = 2 + entry->query_len;
+    memcpy(s->guest_mac, entry->guest_mac, 6);
+    memcpy(s->server_mac, entry->server_mac, 6);
+    s->ip_family = entry->ip_family;
+    memcpy(s->guest_ip, entry->guest_ip, 16);
+    memcpy(s->server_ip, entry->server_ip, 16);
+    s->guest_port = entry->guest_port;
+    s->guest_udp_cap = entry->guest_udp_cap ? entry->guest_udp_cap : 512;
+    memcpy(s->fallback_tc_reply, tc_reply, tc_len);
+    s->fallback_tc_len = tc_len;
+
+    if (!tcp_connect_resolver(proxy, s, entry->resolver_index, now_ns)) {
+        free_tcp_session(s);
+        return false;
+    }
+    return true;
+}
+
+bool dns_proxy_accept_tcp(struct dns_proxy *proxy, int guest_fd, uint64_t now_ns) {
+    if (!proxy || guest_fd < 0) {
+        return false;
+    }
+    if (set_sock_nonblock_cloexec(guest_fd) < 0) {
+        return false;
+    }
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        if (proxy->tcp_sessions[i].state == DNS_TCP_INACTIVE) {
+            struct dns_tcp_session *s = &proxy->tcp_sessions[i];
+            memset(s, 0, sizeof(*s));
+            s->state = DNS_TCP_READ_GUEST;
+            s->udp_upgrade = false;
+            s->guest_fd = guest_fd;
+            s->upstream_fd = -1;
+            s->created_ns = now_ns;
+            s->attempt_ns = now_ns;
+            return true;
+        }
+    }
+    return false;
+}
+
+void dns_proxy_tcp_handle_guest(struct dns_proxy *proxy, size_t slot,
+                                uint64_t now_ns,
+                                const struct egress_host_nets *host_nets) {
+    if (!proxy || slot >= DNS_PROXY_MAX_TCP_SESSIONS) {
+        return;
+    }
+    struct dns_tcp_session *s = &proxy->tcp_sessions[slot];
+    if (s->state == DNS_TCP_WRITE_GUEST) {
+        tcp_flush_guest(s);
+        return;
+    }
+    if (s->state != DNS_TCP_READ_GUEST || s->guest_fd < 0) {
+        return;
+    }
+
+    for (;;) {
+        size_t want = (s->query_got < 2) ? (2 - s->query_got) : (s->query_need - s->query_got);
+        if (want == 0) {
+            break;
+        }
+        ssize_t n = recv(s->guest_fd, s->query_buf + s->query_got, want, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        }
+        if (n <= 0) {
+            free_tcp_session(s);
+            return;
+        }
+        s->query_got += (size_t)n;
+        if (s->query_got == 2 && s->query_need == 0) {
+            uint16_t msg_len = read_be16(s->query_buf);
+            if (msg_len < 12 || msg_len > DNS_PROXY_MAX_UDP_PAYLOAD) {
+                free_tcp_session(s);
+                return;
+            }
+            s->query_need = 2 + (size_t)msg_len;
+        }
+        if (s->query_need > 0 && s->query_got >= s->query_need) {
+            break;
+        }
+    }
+
+    if (s->query_need == 0 || s->query_got < s->query_need) {
+        return;
+    }
+
+    const uint8_t *dns_payload = s->query_buf + 2;
+    size_t dns_len = s->query_need - 2;
+    struct dns_parsed_query parsed;
+    enum dns_query_verdict verdict = dns_validate_query(dns_payload, dns_len, host_nets, &parsed);
+    if (verdict == DNS_QUERY_DROP) {
+        free_tcp_session(s);
+        return;
+    }
+    s->guest_txid = parsed.txid;
+    s->question_end = parsed.question_end;
+
+    if (verdict == DNS_QUERY_NXDOMAIN || verdict == DNS_QUERY_REFUSED) {
+        uint8_t rcode = (verdict == DNS_QUERY_NXDOMAIN) ? 3 : 5;
+        tcp_deliver_error(s, rcode, NULL, NULL);
+        return;
+    }
+
+    dns_proxy_maybe_reload_resolvers(proxy, now_ns);
+    if (proxy->resolver_count == 0 || !tcp_connect_resolver(proxy, s, 0, now_ns)) {
+        tcp_deliver_error(s, 2 /* SERVFAIL */, NULL, NULL);
+    }
+}
+
+void dns_proxy_tcp_handle_upstream(struct dns_proxy *proxy, size_t slot,
+                                   uint64_t now_ns,
+                                   const struct egress_host_nets *host_nets,
+                                   dns_send_frame_cb send_cb, void *opaque) {
+    if (!proxy || slot >= DNS_PROXY_MAX_TCP_SESSIONS) {
+        return;
+    }
+    struct dns_tcp_session *s = &proxy->tcp_sessions[slot];
+    if (s->state != DNS_TCP_UPSTREAM_IO || s->upstream_fd < 0) {
+        return;
+    }
+
+    if (s->query_sent == 0) {
+        int so_err = 0;
+        socklen_t err_len = sizeof(so_err);
+        if (getsockopt(s->upstream_fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 || so_err != 0) {
+            tcp_fail_or_retry_upstream(proxy, s, now_ns, send_cb, opaque);
+            return;
+        }
+    }
+
+    while (s->query_sent < s->query_need) {
+        ssize_t n = send(s->upstream_fd, s->query_buf + s->query_sent,
+                         s->query_need - s->query_sent, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        }
+        if (n <= 0) {
+            tcp_fail_or_retry_upstream(proxy, s, now_ns, send_cb, opaque);
+            return;
+        }
+        s->query_sent += (size_t)n;
+    }
+
+    for (;;) {
+        size_t want = (s->resp_got < 2) ? (2 - s->resp_got) : (s->resp_need - s->resp_got);
+        if (want == 0) {
+            break;
+        }
+        ssize_t n = recv(s->upstream_fd, s->resp_buf + s->resp_got, want, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        }
+        if (n <= 0) {
+            tcp_fail_or_retry_upstream(proxy, s, now_ns, send_cb, opaque);
+            return;
+        }
+        s->resp_got += (size_t)n;
+        if (s->resp_got == 2 && s->resp_need == 0) {
+            uint16_t resp_len = read_be16(s->resp_buf);
+            if (resp_len < 12 || resp_len > DNS_PROXY_MAX_TCP_PAYLOAD) {
+                tcp_deliver_error(s, 5 /* REFUSED */, send_cb, opaque);
+                return;
+            }
+            s->resp_need = 2 + (size_t)resp_len;
+        }
+        if (s->resp_need > 0 && s->resp_got >= s->resp_need) {
+            break;
+        }
+    }
+
+    if (s->resp_need == 0 || s->resp_got < s->resp_need) {
+        return;
+    }
+
+    uint8_t *dns = s->resp_buf + 2;
+    size_t dns_len = s->resp_need - 2;
+    if (read_be16(dns) != s->upstream_txid) {
+        tcp_fail_or_retry_upstream(proxy, s, now_ns, send_cb, opaque);
+        return;
+    }
+    write_be16(dns, s->guest_txid);
+    if (!dns_response_is_allowed(dns, dns_len, s->query_buf + 2, s->question_end, host_nets)) {
+        tcp_deliver_error(s, 5 /* REFUSED */, send_cb, opaque);
+        return;
+    }
+    tcp_deliver_reply(s, dns, dns_len, true, send_cb, opaque);
 }
 
 static bool send_pending_to_resolver(struct dns_proxy *proxy, struct dns_pending *entry,
@@ -770,16 +1166,8 @@ void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
         }
         bool total_expired = now_ns >= entry->created_ns &&
                              now_ns - entry->created_ns >= DNS_PROXY_TIMEOUT_NS;
-        uint64_t timeout = DNS_PROXY_ATTEMPT_TIMEOUT_NS;
-        if (!total_expired && entry->resolver_index < proxy->resolver_count &&
-            entry->attempt_ns >= entry->created_ns && entry->attempt_ns <= now_ns) {
-            uint64_t remaining = DNS_PROXY_TIMEOUT_NS - (entry->attempt_ns - entry->created_ns);
-            uint64_t share = remaining / (proxy->resolver_count - entry->resolver_index);
-            if (share < timeout) {
-                timeout = share;
-            }
-        }
-        bool attempt_expired = now_ns >= entry->attempt_ns && now_ns - entry->attempt_ns >= timeout;
+        bool attempt_expired = now_ns >= entry->attempt_ns &&
+                               now_ns - entry->attempt_ns >= DNS_PROXY_ATTEMPT_TIMEOUT_NS;
         if (!total_expired && !attempt_expired) {
             continue;
         }
@@ -789,6 +1177,23 @@ void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
         }
         send_pending_error(entry, 2 /* SERVFAIL */, send_cb, opaque);
         free_pending(entry);
+    }
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        struct dns_tcp_session *s = &proxy->tcp_sessions[i];
+        if (s->state == DNS_TCP_INACTIVE) {
+            continue;
+        }
+        bool total_expired = now_ns >= s->created_ns &&
+                             now_ns - s->created_ns >= DNS_PROXY_TIMEOUT_NS;
+        bool attempt_expired = now_ns >= s->attempt_ns &&
+                               now_ns - s->attempt_ns >= DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+        if (s->state == DNS_TCP_UPSTREAM_IO) {
+            if (total_expired || attempt_expired) {
+                tcp_fail_or_retry_upstream(proxy, s, now_ns, send_cb, opaque);
+            }
+        } else if (total_expired || attempt_expired) {
+            free_tcp_session(s);
+        }
     }
 }
 
@@ -897,6 +1302,7 @@ void dns_proxy_handle_guest_frame(struct dns_proxy *proxy,
     entry->created_ns = now_ns;
     entry->attempt_ns = now_ns;
     entry->guest_txid = parsed.txid;
+    entry->guest_udp_cap = parsed.edns_udp_size;
     memcpy(entry->guest_mac, frame + 6, 6);
     memcpy(entry->server_mac, frame, 6);
     entry->ip_family = ip_family;
@@ -972,6 +1378,12 @@ void dns_proxy_handle_readable(struct dns_proxy *proxy, size_t slot,
                                         entry->guest_txid, 5 /* REFUSED */,
                                         filtered, sizeof(filtered));
         final_dns = filtered;
+    } else if ((read_be16(buf + 2) & 0x0200U) != 0) {
+        /* Truncated (TC=1): transparently upgrade upstream over TCP and scrub the full reply. */
+        if (start_udp_tc_upgrade(proxy, entry, buf, dns_len, now_ns)) {
+            free_pending(entry);
+            return;
+        }
     }
 
     if (dns_len > 0) {

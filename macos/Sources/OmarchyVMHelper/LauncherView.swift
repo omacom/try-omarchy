@@ -279,7 +279,7 @@ private struct HomePane: View {
                 SettingRow(
                     icon: SettingIcon("lock.shield.fill", .orange),
                     title: "Lockdown Mode",
-                    detail: [StartMenuPresentation.lockdownDetail(preferences: state.lockdown)]
+                    detail: [StartMenuPresentation.lockdownCompactDetail(preferences: state.lockdown)]
                 ) {
                     if state.lockdown.isEnabled {
                         Button("Security…") { state.selectedPane = .security }

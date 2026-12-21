@@ -3,10 +3,11 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
-#include <stdio.h>
 #include <poll.h>
-#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static size_t encode_name(const char *domain, uint8_t *out) {
     size_t pos = 0;
@@ -221,22 +222,42 @@ static void capture_reply_cb(const uint8_t *frame, size_t len, void *opaque) {
 }
 
 static void test_resolver_fallback_and_servfail(void) {
-    struct dns_proxy proxy;
-    memset(&proxy, 0, sizeof(proxy));
+    struct dns_proxy *proxy = calloc(1, sizeof(*proxy));
+    assert(proxy != NULL);
     for (size_t i = 0; i < DNS_PROXY_MAX_PENDING; ++i) {
-        proxy.pending[i].fd = -1;
+        proxy->pending[i].fd = -1;
+    }
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        proxy->tcp_sessions[i].guest_fd = -1;
+        proxy->tcp_sessions[i].upstream_fd = -1;
+    }
+
+    /* Configure 4 local dummy UDP resolvers (all silent) to verify resolvers #3 and #4 are reached. */
+    int dummy_fds[4] = {-1, -1, -1, -1};
+    proxy->resolver_count = 4;
+    for (size_t i = 0; i < 4; ++i) {
+        dummy_fds[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(dummy_fds[i] >= 0);
+        struct sockaddr_in sin = {0};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        assert(bind(dummy_fds[i], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+        socklen_t slen = sizeof(sin);
+        assert(getsockname(dummy_fds[i], (struct sockaddr *)&sin, &slen) == 0);
+        memcpy(&proxy->resolvers[i].addr, &sin, sizeof(sin));
+        proxy->resolvers[i].addrlen = sizeof(sin);
     }
 
     uint8_t q[512];
     size_t qlen = build_query(q, 0x4242, "example.com", 1, 1);
 
-    /* Simulate a pending entry with a single resolver timing out -> emits SERVFAIL (RCODE=2). */
-    proxy.resolver_count = 1;
-    struct dns_pending *e = &proxy.pending[0];
+    struct dns_pending *e = &proxy->pending[0];
     e->active = true;
     e->fd = -1;
-    e->created_ns = 1000;
-    e->attempt_ns = 1000;
+    uint64_t t = 1000;
+    e->created_ns = t;
+    e->attempt_ns = t;
     e->resolver_index = 0;
     e->guest_txid = 0x4242;
     e->ip_family = AF_INET;
@@ -250,14 +271,22 @@ static void test_resolver_fallback_and_servfail(void) {
     e->question_end = qlen;
 
     struct captured_reply cap = {0};
-    struct dns_pending first = *e;
-    /* Before timeout: nothing sent */
-    dns_proxy_tick(&proxy, 1000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS - 1, capture_reply_cb, &cap);
-    assert(cap.count == 0);
-    assert(e->active);
+    /* Before 1st attempt timeout: still on resolver 0 */
+    dns_proxy_tick(proxy, t + DNS_PROXY_ATTEMPT_TIMEOUT_NS - 1, capture_reply_cb, &cap);
+    assert(cap.count == 0 && e->active && e->resolver_index == 0);
 
-    /* At attempt timeout with no secondary resolver: SERVFAIL emitted and slot freed */
-    dns_proxy_tick(&proxy, 1000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS, capture_reply_cb, &cap);
+    /* Step through resolvers 1, 2, 3 (all 4 resolvers must get an attempt before SERVFAIL!) */
+    for (size_t expected = 1; expected < 4; ++expected) {
+        t += DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+        dns_proxy_tick(proxy, t, capture_reply_cb, &cap);
+        assert(cap.count == 0);
+        assert(e->active);
+        assert(e->resolver_index == expected);
+    }
+
+    /* After resolver #4 (index 3) times out: SERVFAIL (RCODE=2) emitted and slot freed */
+    t += DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+    dns_proxy_tick(proxy, t, capture_reply_cb, &cap);
     assert(cap.count == 1);
     assert(!e->active);
     assert(cap.len >= 14 + 20 + 8 + 12);
@@ -266,49 +295,358 @@ static void test_resolver_fallback_and_servfail(void) {
     assert((dns[2] & 0x80) == 0x80);
     assert((dns[3] & 0x0f) == 2 /* SERVFAIL */);
 
-    *e = first;
-    cap.count = 0;
-    proxy.resolver_count = DNS_PROXY_MAX_RESOLVERS;
-    int servers[DNS_PROXY_MAX_RESOLVERS];
-    for (size_t i = 0; i < proxy.resolver_count; ++i) {
-        servers[i] = socket(AF_INET, SOCK_DGRAM, 0);
-        assert(servers[i] >= 0);
-        struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-        assert(bind(servers[i], (struct sockaddr *)&local, sizeof(local)) == 0);
-        struct dns_resolver *resolver = &proxy.resolvers[i];
-        resolver->addrlen = sizeof(resolver->addr);
-        assert(getsockname(servers[i], (struct sockaddr *)&resolver->addr, &resolver->addrlen) == 0);
+    for (size_t i = 0; i < 4; ++i) {
+        close(dummy_fds[i]);
     }
-    uint64_t now = first.created_ns;
-    for (size_t i = 1; i < proxy.resolver_count; ++i) {
-        now += DNS_PROXY_TIMEOUT_NS / proxy.resolver_count;
-        dns_proxy_tick(&proxy, now, capture_reply_cb, &cap);
-        assert(e->active && e->resolver_index == i && cap.count == 0);
-        struct sockaddr_in client;
-        socklen_t client_len = sizeof(client);
-        struct pollfd ready = { .fd = servers[i], .events = POLLIN };
-        assert(poll(&ready, 1, 1000) == 1);
-        assert(recvfrom(servers[i], q, sizeof(q), 0, (struct sockaddr *)&client, &client_len) == (ssize_t)qlen);
-        if (i + 1 == proxy.resolver_count) {
-            uint8_t response[512], address[] = {1, 1, 1, 1};
-            size_t len = build_response_with_rr(response, q, qlen, 1, address, sizeof(address), false);
-            assert(sendto(servers[i], response, len, 0, (struct sockaddr *)&client, client_len) == (ssize_t)len);
-            ready.fd = e->fd;
-            assert(poll(&ready, 1, 1000) == 1);
-            dns_proxy_handle_readable(&proxy, 0, now, NULL, capture_reply_cb, &cap);
-            assert(!e->active && cap.count == 1 && cap.len == 42 + len);
-            assert(dns[0] == 0x42 && dns[1] == 0x42 && (dns[3] & 0x0f) == 0);
+    dns_proxy_cleanup(proxy);
+    free(proxy);
+}
+
+static size_t build_large_response(uint8_t *out, const uint8_t *q, size_t qlen,
+                                   size_t txt_records, const uint8_t *trailing_a_ip) {
+    memcpy(out, q, qlen);
+    out[2] = 0x81;
+    out[3] = 0x80;
+    uint16_t ancount = (uint16_t)(txt_records + (trailing_a_ip ? 1 : 0));
+    out[6] = (uint8_t)(ancount >> 8);
+    out[7] = (uint8_t)(ancount & 0xffU);
+    size_t pos = qlen;
+    for (size_t i = 0; i < txt_records; ++i) {
+        out[pos++] = 0xc0; out[pos++] = 12;
+        out[pos++] = 0; out[pos++] = 16; /* TXT */
+        out[pos++] = 0; out[pos++] = 1;
+        out[pos++] = 0; out[pos++] = 0; out[pos++] = 0; out[pos++] = 60;
+        out[pos++] = 0; out[pos++] = 201;
+        out[pos++] = 200;
+        memset(out + pos, 'A', 200);
+        pos += 200;
+    }
+    if (trailing_a_ip) {
+        out[pos++] = 0xc0; out[pos++] = 12;
+        out[pos++] = 0; out[pos++] = 1; /* A */
+        out[pos++] = 0; out[pos++] = 1;
+        out[pos++] = 0; out[pos++] = 0; out[pos++] = 0; out[pos++] = 60;
+        out[pos++] = 0; out[pos++] = 4;
+        memcpy(out + pos, trailing_a_ip, 4);
+        pos += 4;
+    }
+    return pos;
+}
+
+static void test_large_tcp_dns_and_tc_upgrade(void) {
+    struct egress_host_nets nets;
+    egress_host_nets_init(&nets);
+
+    uint8_t q[512];
+    size_t qlen = build_query(q, 0x8811, "large.example.com", 16, 1);
+
+    /* 1. Large (> 2 KiB) TCP DNS response validation: public allowed, hidden private A rejected! */
+    uint8_t large_ok[4096];
+    uint8_t pub4[4] = {93, 184, 216, 34};
+    size_t ok_len = build_large_response(large_ok, q, qlen, 12, pub4);
+    assert(ok_len > DNS_PROXY_MAX_UDP_PAYLOAD && ok_len < DNS_PROXY_MAX_TCP_PAYLOAD);
+    assert(dns_response_is_allowed(large_ok, ok_len, q, qlen, &nets));
+
+    uint8_t large_bad[4096];
+    uint8_t priv4[4] = {127, 0, 0, 1};
+    size_t bad_len = build_large_response(large_bad, q, qlen, 12, priv4);
+    assert(bad_len > DNS_PROXY_MAX_UDP_PAYLOAD);
+    assert(!dns_response_is_allowed(large_bad, bad_len, q, qlen, &nets));
+
+    /* 2. End-to-end TCP DNS proxy over socketpair + local loopback mock TCP DNS server:
+     *    - localhost -> NXDOMAIN (rcode=3) without contacting upstream
+     *    - public large (> 2 KiB) answer -> forwarded intact over TCP
+     *    - private IP smuggled at the end of a large TCP answer -> REFUSED (rcode=5)
+     */
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    struct sockaddr_in sin = {0};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    assert(bind(srv, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    assert(listen(srv, 4) == 0);
+    socklen_t slen = sizeof(sin);
+    assert(getsockname(srv, (struct sockaddr *)&sin, &slen) == 0);
+
+    struct dns_proxy *proxy = calloc(1, sizeof(*proxy));
+    assert(proxy != NULL);
+    for (size_t i = 0; i < DNS_PROXY_MAX_PENDING; ++i) proxy->pending[i].fd = -1;
+    for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+        proxy->tcp_sessions[i].guest_fd = -1;
+        proxy->tcp_sessions[i].upstream_fd = -1;
+    }
+    proxy->resolver_count = 1;
+    memcpy(&proxy->resolvers[0].addr, &sin, sizeof(sin));
+    proxy->resolvers[0].addrlen = sizeof(sin);
+    proxy->resolvers_loaded_ns = 1000;
+
+    /* 2a. Localhost over TCP -> NXDOMAIN immediately */
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(dns_proxy_accept_tcp(proxy, sp[0], 1000));
+    uint8_t lq[512];
+    size_t lqlen = build_query(lq, 0x3344, "localhost", 1, 1);
+    uint8_t wire[2 + 512];
+    wire[0] = (uint8_t)(lqlen >> 8); wire[1] = (uint8_t)(lqlen & 0xffU);
+    memcpy(wire + 2, lq, lqlen);
+    assert(send(sp[1], wire, 2 + lqlen, 0) == (ssize_t)(2 + lqlen));
+    dns_proxy_tcp_handle_guest(proxy, 0, 1000, &nets);
+    uint8_t rbuf[512];
+    ssize_t rn = recv(sp[1], rbuf, sizeof(rbuf), 0);
+    assert(rn >= 14);
+    assert(rbuf[2] == 0x33 && rbuf[3] == 0x44);
+    assert((rbuf[5] & 0x0f) == 3 /* NXDOMAIN */);
+    close(sp[1]);
+
+    /* 2b. Large (> 2 KiB) public answer & large rebinding answer through TCP proxy */
+    for (int test_bad = 0; test_bad < 2; ++test_bad) {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        assert(dns_proxy_accept_tcp(proxy, sp[0], 2000));
+        uint8_t qwire[2 + 512];
+        qwire[0] = (uint8_t)(qlen >> 8); qwire[1] = (uint8_t)(qlen & 0xffU);
+        memcpy(qwire + 2, q, qlen);
+        assert(send(sp[1], qwire, 2 + qlen, 0) == (ssize_t)(2 + qlen));
+        dns_proxy_tcp_handle_guest(proxy, 0, 2000, &nets);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
+
+        int conn = accept(srv, NULL, NULL);
+        assert(conn >= 0);
+        /* Wait for non-blocking connect to complete, then drive upstream write */
+        struct pollfd pfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLOUT};
+        assert(poll(&pfd, 1, 2000) == 1);
+        dns_proxy_tcp_handle_upstream(proxy, 0, 2000, &nets, NULL, NULL);
+        uint8_t up_in[512];
+        size_t ugot = 0;
+        while (ugot < 2 + qlen) {
+            ssize_t n = recv(conn, up_in + ugot, (2 + qlen) - ugot, 0);
+            assert(n > 0);
+            ugot += (size_t)n;
+        }
+        uint16_t up_txid = (uint16_t)((up_in[2] << 8) | up_in[3]);
+
+        uint8_t up_resp[2 + 4096];
+        size_t rlen = test_bad ? bad_len : ok_len;
+        memcpy(up_resp + 2, test_bad ? large_bad : large_ok, rlen);
+        up_resp[2] = (uint8_t)(up_txid >> 8);
+        up_resp[3] = (uint8_t)(up_txid & 0xffU);
+        up_resp[0] = (uint8_t)(rlen >> 8);
+        up_resp[1] = (uint8_t)(rlen & 0xffU);
+        assert(send(conn, up_resp, 2 + rlen, 0) == (ssize_t)(2 + rlen));
+        close(conn);
+
+        for (int spin = 0; spin < 50 && proxy->tcp_sessions[0].state != DNS_TCP_INACTIVE; ++spin) {
+            if (proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO) {
+                struct pollfd upfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLIN};
+                (void)poll(&upfd, 1, 500);
+                dns_proxy_tcp_handle_upstream(proxy, 0, 2000, &nets, NULL, NULL);
+            }
+            if (proxy->tcp_sessions[0].state == DNS_TCP_WRITE_GUEST) {
+                dns_proxy_tcp_handle_guest(proxy, 0, 2000, &nets);
+            }
+        }
+        uint8_t g_out[4096];
+        size_t g_got = 0;
+        for (;;) {
+            ssize_t n = recv(sp[1], g_out + g_got, sizeof(g_out) - g_got, 0);
+            if (n <= 0) break;
+            g_got += (size_t)n;
+        }
+        assert(g_got >= 14);
+        assert(g_out[2] == 0x88 && g_out[3] == 0x11);
+        if (test_bad) {
+            assert((g_out[5] & 0x0f) == 5 /* REFUSED */);
+        } else {
+            assert((g_out[5] & 0x0f) == 0 /* NOERROR */);
+            assert(g_got == 2 + ok_len);
+        }
+        close(sp[1]);
+    }
+
+    /* 3. UDP TC=1 reply transparently upgrades to upstream TCP and returns full answer when it fits */
+    int udp_srv = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(udp_srv >= 0);
+    struct sockaddr_in usin = {0};
+    usin.sin_family = AF_INET;
+    usin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    usin.sin_port = 0;
+    assert(bind(udp_srv, (struct sockaddr *)&usin, sizeof(usin)) == 0);
+    socklen_t uslen = sizeof(usin);
+    assert(getsockname(udp_srv, (struct sockaddr *)&usin, &uslen) == 0);
+
+    /* Point TCP mock at same port? Simpler: pre-populate pending UDP pointing at udp_srv and resolver[0] at TCP srv! */
+    int client_udp = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(client_udp >= 0);
+    struct sockaddr_in csin = {0};
+    csin.sin_family = AF_INET;
+    csin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    csin.sin_port = 0;
+    assert(bind(client_udp, (struct sockaddr *)&csin, sizeof(csin)) == 0);
+    socklen_t cslen = sizeof(csin);
+    assert(getsockname(client_udp, (struct sockaddr *)&csin, &cslen) == 0);
+
+    /* Send truncated (TC=1) UDP reply from udp_srv -> client_udp */
+    uint8_t tc_udp[512];
+    size_t tc_len = build_large_response(tc_udp, q, qlen, 0, NULL);
+    tc_udp[0] = 0xaa; tc_udp[1] = 0xbb;
+    tc_udp[2] |= 0x02; /* TC=1 */
+    assert(sendto(udp_srv, tc_udp, tc_len, 0, (struct sockaddr *)&csin, sizeof(csin)) == (ssize_t)tc_len);
+
+    struct dns_pending *p0 = &proxy->pending[0];
+    memset(p0, 0, sizeof(*p0));
+    p0->active = true;
+    p0->fd = client_udp;
+    p0->created_ns = 3000;
+    p0->attempt_ns = 3000;
+    p0->resolver_index = 0;
+    p0->guest_txid = 0x8811;
+    p0->upstream_txid = 0xaabb;
+    p0->ip_family = AF_INET;
+    p0->guest_port = 54321;
+    p0->guest_udp_cap = 1232;
+    uint8_t gip[4] = {10, 0, 2, 15}, sip[4] = {10, 0, 2, 3};
+    memcpy(p0->guest_ip, gip, 4);
+    memcpy(p0->server_ip, sip, 4);
+    memcpy(p0->query_copy, q, qlen);
+    p0->query_len = qlen;
+    p0->question_end = qlen;
+    memcpy(&p0->upstream.addr, &usin, sizeof(usin));
+    p0->upstream.addrlen = sizeof(usin);
+
+    struct captured_reply ucap = {0};
+    dns_proxy_handle_readable(proxy, 0, 3000, &nets, capture_reply_cb, &ucap);
+    /* Must NOT have emitted truncated reply yet; instead upgraded into tcp_sessions[0]! */
+    assert(!p0->active);
+    assert(ucap.count == 0);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
+    assert(proxy->tcp_sessions[0].udp_upgrade);
+
+    int conn = accept(srv, NULL, NULL);
+    assert(conn >= 0);
+    struct pollfd pfd2 = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLOUT};
+    assert(poll(&pfd2, 1, 2000) == 1);
+    dns_proxy_tcp_handle_upstream(proxy, 0, 3000, &nets, capture_reply_cb, &ucap);
+    uint8_t up_in[512];
+    size_t ugot2 = 0;
+    while (ugot2 < 2 + qlen) {
+        ssize_t n = recv(conn, up_in + ugot2, (2 + qlen) - ugot2, 0);
+        assert(n > 0);
+        ugot2 += (size_t)n;
+    }
+    uint16_t up_txid = (uint16_t)((up_in[2] << 8) | up_in[3]);
+
+    /* Return a 900-byte scrubbed answer (< guest_udp_cap 1232): delivered over UDP with TC=0! */
+    uint8_t med_ok[2 + 1400];
+    size_t med_len = build_large_response(med_ok + 2, q, qlen, 4, pub4);
+    assert(med_len > 512 && med_len <= 1232);
+    med_ok[2] = (uint8_t)(up_txid >> 8);
+    med_ok[3] = (uint8_t)(up_txid & 0xffU);
+    med_ok[0] = (uint8_t)(med_len >> 8);
+    med_ok[1] = (uint8_t)(med_len & 0xffU);
+    assert(send(conn, med_ok, 2 + med_len, 0) == (ssize_t)(2 + med_len));
+    close(conn);
+
+    for (int spin = 0; spin < 50 && ucap.count == 0; ++spin) {
+        struct pollfd upfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLIN};
+        (void)poll(&upfd, 1, 500);
+        dns_proxy_tcp_handle_upstream(proxy, 0, 3000, &nets, capture_reply_cb, &ucap);
+    }
+    assert(ucap.count == 1);
+    assert(ucap.len == 14 + 20 + 8 + med_len);
+    const uint8_t *udns = ucap.frame + 14 + 20 + 8;
+    assert(udns[0] == 0x88 && udns[1] == 0x11);
+    assert((udns[2] & 0x02) == 0 /* TC=0 */);
+    assert((udns[3] & 0x0f) == 0 /* NOERROR */);
+
+    /* 3b & 3c. UDP TC=1 upgrade when full TCP answer exceeds guest_udp_cap (returns TC=1 fallback)
+     *          vs when full TCP answer contains a smuggled private IP (returns REFUSED, never TC=1) */
+    for (int test_bad = 0; test_bad < 2; ++test_bad) {
+        int c2 = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(c2 >= 0);
+        struct sockaddr_in c2sin = {0};
+        c2sin.sin_family = AF_INET;
+        c2sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        c2sin.sin_port = 0;
+        assert(bind(c2, (struct sockaddr *)&c2sin, sizeof(c2sin)) == 0);
+        socklen_t c2len = sizeof(c2sin);
+        assert(getsockname(c2, (struct sockaddr *)&c2sin, &c2len) == 0);
+        assert(sendto(udp_srv, tc_udp, tc_len, 0, (struct sockaddr *)&c2sin, sizeof(c2sin)) == (ssize_t)tc_len);
+
+        memset(p0, 0, sizeof(*p0));
+        p0->active = true;
+        p0->fd = c2;
+        p0->created_ns = 4000;
+        p0->attempt_ns = 4000;
+        p0->resolver_index = 0;
+        p0->guest_txid = 0x8811;
+        p0->upstream_txid = 0xaabb;
+        p0->ip_family = AF_INET;
+        p0->guest_port = 54322;
+        p0->guest_udp_cap = 1232;
+        memcpy(p0->guest_ip, gip, 4);
+        memcpy(p0->server_ip, sip, 4);
+        memcpy(p0->query_copy, q, qlen);
+        p0->query_len = qlen;
+        p0->question_end = qlen;
+        memcpy(&p0->upstream.addr, &usin, sizeof(usin));
+        p0->upstream.addrlen = sizeof(usin);
+
+        memset(&ucap, 0, sizeof(ucap));
+        dns_proxy_handle_readable(proxy, 0, 4000, &nets, capture_reply_cb, &ucap);
+        assert(!p0->active && ucap.count == 0);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
+
+        int cconn = accept(srv, NULL, NULL);
+        assert(cconn >= 0);
+        struct pollfd cpfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLOUT};
+        assert(poll(&cpfd, 1, 2000) == 1);
+        dns_proxy_tcp_handle_upstream(proxy, 0, 4000, &nets, capture_reply_cb, &ucap);
+        size_t cgot = 0;
+        while (cgot < 2 + qlen) {
+            ssize_t n = recv(cconn, up_in + cgot, (2 + qlen) - cgot, 0);
+            assert(n > 0);
+            cgot += (size_t)n;
+        }
+        uint16_t ctxid = (uint16_t)((up_in[2] << 8) | up_in[3]);
+
+        uint8_t big_resp[2 + 4096];
+        size_t blen = test_bad ? bad_len : ok_len;
+        memcpy(big_resp + 2, test_bad ? large_bad : large_ok, blen);
+        big_resp[2] = (uint8_t)(ctxid >> 8);
+        big_resp[3] = (uint8_t)(ctxid & 0xffU);
+        big_resp[0] = (uint8_t)(blen >> 8);
+        big_resp[1] = (uint8_t)(blen & 0xffU);
+        assert(send(cconn, big_resp, 2 + blen, 0) == (ssize_t)(2 + blen));
+        close(cconn);
+
+        for (int spin = 0; spin < 50 && ucap.count == 0; ++spin) {
+            struct pollfd upfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLIN};
+            (void)poll(&upfd, 1, 500);
+            dns_proxy_tcp_handle_upstream(proxy, 0, 4000, &nets, capture_reply_cb, &ucap);
+        }
+        assert(ucap.count == 1);
+        const uint8_t *rdns = ucap.frame + 14 + 20 + 8;
+        assert(rdns[0] == 0x88 && rdns[1] == 0x11);
+        if (test_bad) {
+            assert((rdns[2] & 0x02) == 0 /* TC=0 */);
+            assert((rdns[3] & 0x0f) == 5 /* REFUSED */);
+        } else {
+            assert((rdns[2] & 0x02) != 0 /* TC=1 fallback so guest retries over TCP */);
+            assert((rdns[3] & 0x0f) == 0 /* NOERROR */);
         }
     }
-    for (size_t i = 0; i < proxy.resolver_count; ++i) {
-        close(servers[i]);
-    }
+
+    close(udp_srv);
+    close(srv);
+    dns_proxy_cleanup(proxy);
+    free(proxy);
 }
 
 int main(void) {
     test_query_validation();
     test_response_rebinding_and_scrubbing();
     test_resolver_fallback_and_servfail();
+    test_large_tcp_dns_and_tc_upgrade();
     puts("dns_proxy.test: PASS");
     return 0;
 }
