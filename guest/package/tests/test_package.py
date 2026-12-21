@@ -105,6 +105,22 @@ class PackageLayout(unittest.TestCase):
                 self.assertTrue((FILES / program.lstrip("/")).is_file(), f"{unit.name}: {program}")
 
 
+class ClipboardWatcher(unittest.TestCase):
+    def test_draining_consumes_the_input_and_keeps_the_same_limit(self):
+        bridge = load(FILES / "usr/bin/omarchy-native-clipboard-bridge", "clipboard_bridge")
+        payload = b"x" * (65536 + 1)
+        with tempfile.TemporaryFile() as source:
+            source.write(payload)
+            for discard in (False, True):
+                with self.subTest(discard=discard):
+                    source.seek(0)
+                    result = bridge.read_bounded(source.fileno(), len(payload), 5, discard=discard)
+                    self.assertEqual(result, b"" if discard else payload)
+                    self.assertEqual(source.tell(), len(payload))
+                    source.seek(0)
+                    self.assertIsNone(bridge.read_bounded(source.fileno(), len(payload) - 1, 5, discard=discard))
+
+
 class GraphicalBridges(unittest.TestCase):
     def test_desktop_bridges_start_and_stop_with_the_graphical_session(self):
         for bridge in ("audio", "camera", "clipboard"):

@@ -137,11 +137,11 @@ class ClipboardSync:
         return True
 
 
-def read_bounded(descriptor: int, limit: int, timeout: float) -> bytes | None:
+def read_bounded(descriptor: int, limit: int, timeout: float, *, discard: bool = False) -> bytes | None:
     """Read a pipe until EOF in bounded chunks.
 
     Returns None once more than `limit` bytes arrive or `timeout` seconds
-    pass, so an enormous selection is never held in memory in full.
+    pass. In discard mode, reaching EOF returns empty bytes.
     """
     chunks: list[bytes] = []
     total = 0
@@ -159,7 +159,8 @@ def read_bounded(descriptor: int, limit: int, timeout: float) -> bytes | None:
         total += len(chunk)
         if total > limit:
             return None
-        chunks.append(chunk)
+        if not discard:
+            chunks.append(chunk)
 
 
 def wl_paste_selection() -> tuple[str, bytes] | None:
@@ -218,7 +219,7 @@ def emit_selection() -> int:
     # The watcher supplies the selection on stdin. Drain it before asking the
     # owner for its types/content again: an unread large selection can fill
     # the pipe and block the owner, including our second request to that owner.
-    if read_bounded(sys.stdin.fileno(), MAX_PAYLOAD_BYTES, 15) is None:
+    if read_bounded(sys.stdin.fileno(), MAX_PAYLOAD_BYTES, 15, discard=True) is None:
         log("watcher selection is too large or too slow; skipping")
         return 0
     selection = wl_paste_selection()
