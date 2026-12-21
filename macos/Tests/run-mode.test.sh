@@ -285,6 +285,7 @@ expected = {
     "OMARCHY_QEMU_GPU_IMMERSIVE": "1",
     "OMARCHY_QEMU_GPU_DISPLAYS": "0",
     "OMARCHY_QEMU_GPU_VIDEO": "0",
+    "OMARCHY_QEMU_GPU_LOCKDOWN": "0",
 }
 for key, value in expected.items():
     if environment.get(key) != value:
@@ -319,6 +320,40 @@ if entries[0]["environment"].get("OMARCHY_QEMU_GPU_VIDEO") != "1":
     fail("the stored Video Acceleration setting did not reach the launcher")
 if {"qmp": "system_powerdown"} not in entries:
     fail(f"the end of input did not reach QMP: {entries}")
+
+# Stored Lockdown Mode strips all bridges, shares, port forwards, and bridged networking.
+settings.write_text(json.dumps({"schemaVersion": 1, "settings": {
+    "lockdownPreferences": {"schemaVersion": 1, "isEnabled": True, "networkMode": "isolated"},
+    "networkPreferences": {"version": 1, "preferences": {"mode": "bridged", "interface": "en0",
+                                                          "wifiCompatibility": False, "bridgedSSH": True}},
+    "portForwardingMappings": {"schemaVersion": 1, "mappings": [{"protocol": "tcp", "hostPort": 2222, "guestPort": 22}]},
+}}))
+settings.chmod(0o600)
+run = RunMode(configuration)
+run.until("ready")
+run.send("shutdown")
+if run.next()["event"] != "stopping":
+    fail(f"Lockdown Mode shutdown did not report stopping; {run.diagnostics()}")
+run.finish(0)
+lockdown_env = launcher_log()[0]["environment"]
+if lockdown_env.get("OMARCHY_QEMU_GPU_LOCKDOWN") != "1" or lockdown_env.get("OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK") != "isolated":
+    fail(f"stored Lockdown Mode did not reach the launcher: {lockdown_env}")
+if lockdown_env.get("OMARCHY_QEMU_GPU_BRIDGES") != "":
+    fail(f"Lockdown Mode kept host bridges: {lockdown_env}")
+for forbidden in ("OMARCHY_NETWORK_MODE", "OMARCHY_QEMU_GPU_PORT_FORWARDS", "OMARCHY_QEMU_GPU_SHARED_FOLDER"):
+    if forbidden in lockdown_env:
+        fail(f"Lockdown Mode leaked {forbidden}: {lockdown_env}")
+
+# Unreadable or unsupported stored Lockdown Mode settings fail closed (refuse launch).
+settings.write_text(json.dumps({"schemaVersion": 1, "settings": {
+    "lockdownPreferences": {"schemaVersion": 99, "isEnabled": False, "networkMode": "offline"},
+}}))
+settings.chmod(0o600)
+run = RunMode(configuration)
+first = run.next()
+if first["event"] != "error" or first.get("code") != "invalid-configuration":
+    fail(f"invalid Lockdown Mode config did not fail closed: {first}")
+run.finish(1)
 
 # A stored bridged choice that cannot start says so in a notice, then starts
 # with shared networking. A kit asks the daemon its embedding app registered,
