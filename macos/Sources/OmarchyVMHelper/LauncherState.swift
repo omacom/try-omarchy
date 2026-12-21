@@ -106,6 +106,7 @@ final class LauncherState {
     var notchAvailable = false
     var usesNotch = true
     var usesAllDisplays = false
+    var displaysHaveSeparateSpaces = true
     var startAutomatically = false
 
     var productName = ProductName.defaultName

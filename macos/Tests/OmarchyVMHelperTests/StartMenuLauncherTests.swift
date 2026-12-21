@@ -212,6 +212,7 @@ struct StartMenuLauncherTests {
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
         #expect(!menu.state.usesAllDisplays)
+        #expect(menu.state.displaysHaveSeparateSpaces)
         menu.actions.setUsesAllDisplays(true)
         #expect(usesAllDisplays)
         #expect(menu.state.usesAllDisplays)
@@ -247,15 +248,30 @@ struct StartMenuLauncherTests {
         )
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
+        #expect(!menu.state.displaysHaveSeparateSpaces)
         menu.actions.setUsesAllDisplays(true)
         #expect(shown == ["Turn on separate Spaces for your displays"])
         #expect(usesAllDisplays == confirmed)
         #expect(menu.state.usesAllDisplays == confirmed)
+        #expect(!menu.state.displaysHaveSeparateSpaces)
         #expect(settingsOpened == (confirmed ? 1 : 0))
 
         menu.actions.setUsesAllDisplays(false)
         #expect(shown.count == 1)
         #expect(!usesAllDisplays)
+    }
+
+    @Test("saved all displays reflects when separate Spaces is off")
+    func savedAllDisplaysWithoutSeparateSpaces() {
+        _ = NSApplication.shared
+        let menu = makeMenu(
+            usesAllDisplays: { true },
+            displaysHaveSeparateSpaces: { false }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.usesAllDisplays)
+        #expect(!menu.state.displaysHaveSeparateSpaces)
     }
 
     @Test("returning to the launcher keeps its view and skips storage probes")

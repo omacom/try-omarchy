@@ -257,7 +257,10 @@ private struct HomePane: View {
                     SettingRow(
                         icon: SettingIcon("display.2", .blue),
                         title: "All Displays",
-                        detail: [StartMenuPresentation.displaysDetail(isEnabled: state.usesAllDisplays)]
+                        detail: [StartMenuPresentation.displaysDetail(
+                            isEnabled: state.usesAllDisplays,
+                            displaysHaveSeparateSpaces: state.displaysHaveSeparateSpaces
+                        )]
                     ) {
                         LauncherSwitch("All Displays", isOn: state.usesAllDisplays, set: actions.setUsesAllDisplays)
                     }
@@ -607,7 +610,11 @@ private struct WhatsNewSheet: View {
     }
 
     private func detail(for item: WhatsNew.Item) -> String {
-        guard item.setting == .allDisplays, !state.immersive else { return item.detail }
+        guard item.setting == .allDisplays else { return item.detail }
+        if state.immersive, state.usesAllDisplays, !state.displaysHaveSeparateSpaces {
+            return StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: false)
+        }
+        guard !state.immersive else { return item.detail }
         return item.detail + " Turning it on also turns on Immersive Mode."
     }
 }
@@ -807,7 +814,10 @@ private struct StartupSection: View {
                 SettingRow(
                     icon: SettingIcon("display.2", .blue),
                     title: "All Displays",
-                    detail: [StartMenuPresentation.displaysDetail(isEnabled: state.usesAllDisplays)]
+                    detail: [StartMenuPresentation.displaysDetail(
+                        isEnabled: state.usesAllDisplays,
+                        displaysHaveSeparateSpaces: state.displaysHaveSeparateSpaces
+                    )]
                 ) {
                     LauncherSwitch("All Displays", isOn: state.usesAllDisplays, set: actions.setUsesAllDisplays)
                 }

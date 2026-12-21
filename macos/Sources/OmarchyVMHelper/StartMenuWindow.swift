@@ -600,6 +600,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         state.notchAvailable = notchAvailable()
         state.usesNotch = usesNotch()
         state.usesAllDisplays = usesAllDisplays()
+        state.displaysHaveSeparateSpaces = displaysHaveSeparateSpaces()
         state.startAutomatically = startAutomatically()
         state.appReleaseActionTitle = appReleaseActionTitle()
     }
@@ -894,11 +895,15 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         }
         setUsesAllDisplays(isEnabled)
         state.usesAllDisplays = isEnabled
+        state.displaysHaveSeparateSpaces = displaysHaveSeparateSpaces()
         NSAccessibility.post(
             element: NSApplication.shared,
             notification: .announcementRequested,
             userInfo: [
-                .announcement: StartMenuPresentation.displaysDetail(isEnabled: isEnabled),
+                .announcement: StartMenuPresentation.displaysDetail(
+                    isEnabled: isEnabled,
+                    displaysHaveSeparateSpaces: state.displaysHaveSeparateSpaces
+                ),
                 .priority: NSAccessibilityPriorityLevel.medium.rawValue,
             ]
         )
