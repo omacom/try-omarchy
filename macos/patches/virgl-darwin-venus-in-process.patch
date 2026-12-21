@@ -1,0 +1,16 @@
+diff --git a/src/proxy/proxy_renderer.c b/src/proxy/proxy_renderer.c
+index 2c2d04b..24784ae 100644
+--- a/src/proxy/proxy_renderer.c
++++ b/src/proxy/proxy_renderer.c
+@@ -16,6 +16,11 @@ int
+ proxy_renderer_init(const struct proxy_renderer_cbs *cbs, uint32_t flags)
+ {
+    bool in_process = !(flags & VIRGL_RENDERER_RENDER_SERVER);
++#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
++   /* Metal heaps are process-local: run the Venus render server as a thread of
++    * QEMU's process so exported blobs can be mapped into the guest. */
++   in_process = true;
++#endif
+ 
+    assert(flags & VIRGL_RENDERER_NO_VIRGL);
+ 

@@ -1,0 +1,240 @@
+--- a/src/venus/venus-protocol/vn_protocol_renderer_info.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_info.h
+@@ -40,7 +40,6 @@ struct vn_info_extension_table {
+          bool EXT_extended_dynamic_state3;
+          bool EXT_external_memory_acquire_unmodified;
+          bool EXT_external_memory_dma_buf;
+-         bool EXT_external_memory_metal;
+          bool EXT_filter_cubic;
+          bool EXT_fragment_shader_interlock;
+          bool EXT_global_priority;
+--- a/src/venus/venus-protocol/vn_protocol_renderer_util.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_util.h
+@@ -1045,12 +1045,11 @@ vn_util_init_device_proc_table(VkDevice dev,
+    proc_table->GetMemoryFdPropertiesKHR =
+       ext_table->KHR_external_memory_fd ? VN_GDPA(dev, vkGetMemoryFdPropertiesKHR) :
+       NULL;
+-   proc_table->GetMemoryMetalHandleEXT =
+-      ext_table->EXT_external_memory_metal ? VN_GDPA(dev, vkGetMemoryMetalHandleEXT) :
+-      NULL;
++   /* VK_EXT_external_memory_metal is enabled by vkr itself rather than listed
++    * in _vn_info_extensions; resolve the entry points directly. */
++   proc_table->GetMemoryMetalHandleEXT = VN_GDPA(dev, vkGetMemoryMetalHandleEXT);
+    proc_table->GetMemoryMetalHandlePropertiesEXT =
+-      ext_table->EXT_external_memory_metal ? VN_GDPA(dev, vkGetMemoryMetalHandlePropertiesEXT) :
+-      NULL;
++      VN_GDPA(dev, vkGetMemoryMetalHandlePropertiesEXT);
+    proc_table->GetPipelineCacheData = VN_GDPA(dev, vkGetPipelineCacheData);
+    proc_table->GetPrivateData =
+       api_version >= VK_API_VERSION_1_3 ? VN_GDPA(dev, vkGetPrivateData) :
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -387,8 +387,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;
+       } else if (physical_dev->is_metal_export_supported) {
+          assert(physical_dev->is_dma_buf_emulated);
+-         /* Align to 4KiB, which is what Linux expects */
+-         alloc_info->allocationSize = align(alloc_info->allocationSize, 0x1000);
++         /* Align to the host page (16 KiB on Apple Silicon) so every exported
++          * blob owns whole host pages for HVF mapping. */
++         alloc_info->allocationSize =
++            align(alloc_info->allocationSize, getpagesize());
+          if (!export_info) {
+             local_export_info = (const VkExportMemoryAllocateInfo){
+                .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+@@ -403,6 +405,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    if (export_info) {
+       if (physical_dev->is_dma_buf_emulated && physical_dev->is_metal_export_supported) {
+          export_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         export_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+          export_info->handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+       }
+       if (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+@@ -510,6 +513,11 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+          .pNext = NULL,
+          .memoryTypeBits = 0,
+       };
++      if (!vk->GetMemoryMetalHandlePropertiesEXT) {
++         vkr_log("metal import failed: driver lacks vkGetMemoryMetalHandlePropertiesEXT");
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
+       args->ret =
+          vk->GetMemoryMetalHandlePropertiesEXT(args->device, handle_type, res->u.metal_heap, &mem_metal_props);
+       if (args->ret != VK_SUCCESS)
+@@ -610,7 +618,7 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    } else if (can_export_opaque || can_export_metal) {
+       /* prefer opaque for performance? */
+-      if (can_export_opaque) {
++      if (can_export_opaque && !can_export_metal) {
+          fd_type = VIRGL_RESOURCE_FD_OPAQUE;
+          handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+       } else {
+@@ -657,9 +665,13 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+          .memory = mem->base.handle.device_memory,
+          .handleType = handle_type,
+       };
++      if (!vk->GetMemoryMetalHandleEXT) {
++         vkr_log("metal export failed: driver lacks vkGetMemoryMetalHandleEXT");
++         return false;
++      }
+       VkResult ret = vk->GetMemoryMetalHandleEXT(mem->device->base.handle.device, &metal_info, &metal_heap);
+-      if (ret != VK_SUCCESS) {
+-         vkr_log("metal export failed (vk ret %d)", ret);
++      if (ret != VK_SUCCESS || !metal_heap) {
++         vkr_log("metal export failed (vk ret %d, heap %p)", ret, (void *)metal_heap);
+          return false;
+       }
+    } else {
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -51,6 +51,17 @@ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysic
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ 
++VkImageUsageFlags
++vkr_physical_device_linear_usage(struct vkr_physical_device *physical_dev,
++                                 VkFormat format,
++                                 VkImageUsageFlags usage);
++
++bool
++vkr_physical_device_linear_input_ok(struct vkr_physical_device *physical_dev,
++                                    VkFormat format,
++                                    VkImageTiling tiling,
++                                    VkImageUsageFlags usage);
++
+ void
+ vkr_physical_device_destroy(struct vkr_context *ctx,
+                             struct vkr_physical_device *physical_dev);
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "vkr_physical_device.h"
++
++/* Guests mmap blobs through Linux at guest page granularity (4 KiB minimum). */
++#define VKR_GUEST_MAP_ALIGNMENT 4096
+ 
+ #include "venus-protocol/vn_protocol_renderer_device.h"
+ 
+@@ -365,6 +368,11 @@ vkr_physical_device_init_properties(struct vkr_physical_device *physical_dev)
+ 
+    VkPhysicalDeviceProperties *props = &physical_dev->properties;
+    props->apiVersion = vkr_api_version_cap_minor(props->apiVersion, VKR_MAX_API_VERSION);
++   /* KosmicKrisp reports 16 KiB (the Mac page size), but a 4 KiB Linux guest
++    * mmaps device memory at 4 KiB boundaries. Clamp so guest allocators such
++    * as ggml/llama.cpp do not assume 16 KiB pointer alignment. */
++   if (props->limits.minMemoryMapAlignment > VKR_GUEST_MAP_ALIGNMENT)
++      props->limits.minMemoryMapAlignment = VKR_GUEST_MAP_ALIGNMENT;
+ }
+ 
+ static inline void
+@@ -395,6 +404,36 @@ vkr_physical_device_init_queue_family_properties(struct vkr_physical_device *phy
+    physical_dev->queue_family_properties = props;
+ }
+ 
++VkImageUsageFlags
++vkr_physical_device_linear_usage(struct vkr_physical_device *physical_dev,
++                                 VkFormat format,
++                                 VkImageUsageFlags usage)
++{
++   if (!(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
++      return usage;
++   VkFormatProperties props = { 0 };
++   physical_dev->proc_table.GetPhysicalDeviceFormatProperties(
++      physical_dev->base.handle.physical_device, format, &props);
++   if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
++      usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++   return usage;
++}
++
++bool
++vkr_physical_device_linear_input_ok(struct vkr_physical_device *physical_dev,
++                                    VkFormat format,
++                                    VkImageTiling tiling,
++                                    VkImageUsageFlags usage)
++{
++   if (tiling != VK_IMAGE_TILING_LINEAR || !(usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
++      return true;
++   VkFormatProperties props = { 0 };
++   physical_dev->proc_table.GetPhysicalDeviceFormatProperties(
++      physical_dev->base.handle.physical_device, format, &props);
++   return props.linearTilingFeatures & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++                                        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
++}
++
+ static void
+ vkr_physical_device_emulate_drm_props(VkDrmFormatModifierPropertiesListEXT *drm_props_list)
+ {
+@@ -673,6 +711,13 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties(
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++
++   if (!vkr_physical_device_linear_input_ok(physical_dev, args->format, args->tiling,
++                                            args->usage)) {
++      memset(args->pImageFormatProperties, 0, sizeof(*args->pImageFormatProperties));
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties(
+@@ -718,6 +764,10 @@ vkr_dispatch_vkGetPhysicalDeviceProperties2(
+ 
+    vn_replace_vkGetPhysicalDeviceProperties2_args_handle(args);
+    vk->GetPhysicalDeviceProperties2(args->physicalDevice, args->pProperties);
++
++   VkPhysicalDeviceLimits *lim = &args->pProperties->properties.limits;
++   if (lim->minMemoryMapAlignment > VKR_GUEST_MAP_ALIGNMENT)
++      lim->minMemoryMapAlignment = VKR_GUEST_MAP_ALIGNMENT;
+ }
+ 
+ static void
+@@ -801,14 +851,23 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+             prev_struct->pNext = drm_format_mod->pNext;
+             vkr_log("emulating DRM_FORMAT_MOD_LINEAR with VK_IMAGE_TILING_LINEAR");
+             pImageFormatInfo->tiling = VK_IMAGE_TILING_LINEAR;
+-            pImageFormatInfo->usage &=
+-               ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
++            pImageFormatInfo->usage = vkr_physical_device_linear_usage(
++               physical_dev, pImageFormatInfo->format, pImageFormatInfo->usage);
+          } else {
+             vkr_log("only DRM_FORMAT_MOD_LINEAR is supported");
+             args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
+             return;
+          }
+       }
++   }
++
++   if (!vkr_physical_device_linear_input_ok(physical_dev, args->pImageFormatInfo->format,
++                                            args->pImageFormatInfo->tiling,
++                                            args->pImageFormatInfo->usage)) {
++      memset(&args->pImageFormatProperties->imageFormatProperties, 0,
++             sizeof(args->pImageFormatProperties->imageFormatProperties));
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
+    }
+ 
+    /* emulate handle for dmabuf */
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -84,6 +84,16 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+       }
+    }
+ 
++   /* KosmicKrisp creates 2D array textures for INPUT_ATTACHMENT, which Metal
++    * aborts on when bound to linear memory. Refuse before calling the driver. */
++   if (!vkr_physical_device_linear_input_ok(dev->physical_device,
++                                            args->pCreateInfo->format,
++                                            args->pCreateInfo->tiling,
++                                            args->pCreateInfo->usage)) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
++
+    /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
+     * good.  If it is not chained, we might still bind an external memory to
+     * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE

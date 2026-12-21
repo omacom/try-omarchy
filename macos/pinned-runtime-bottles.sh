@@ -20,6 +20,16 @@ readonly PINNED_PCRE2_ROOT=pcre2/10.47_1
 readonly PINNED_ZSTD_ROOT=zstd/1.5.7_1
 readonly PINNED_LZ4_ROOT=lz4/1.10.0
 readonly PINNED_XZ_ROOT=xz/5.8.3
+readonly PINNED_VULKAN_LOADER_ROOT=vulkan-loader/1.4.370.0
+
+# Build-time-only toolchain bottles for Mesa's KosmicKrisp compiler (mesa_clc).
+# None of these libraries are staged into the shipped runtime.
+readonly PINNED_KK_LLVM_ROOT=llvm/23.1.8
+readonly PINNED_KK_SPIRV_LLVM_ROOT=spirv-llvm-translator/23.1.4
+readonly PINNED_KK_SPIRV_TOOLS_ROOT=spirv-tools/1.4.370.0
+readonly PINNED_KK_BISON_ROOT=bison/3.8.2
+readonly PINNED_KK_Z3_ROOT=z3/5.5.0
+readonly PINNED_KK_ZSTD_ROOT=zstd/1.6.0
 
 readonly PINNED_GLIB_ARCHIVE=glib--2.88.3.arm64_sequoia.bottle.1.tar.gz
 readonly PINNED_PIXMAN_ARCHIVE=pixman--0.46.4.arm64_sequoia.bottle.1.tar.gz
@@ -32,6 +42,14 @@ readonly PINNED_PCRE2_ARCHIVE=pcre2--10.47_1.arm64_sequoia.bottle.tar.gz
 readonly PINNED_ZSTD_ARCHIVE=zstd--1.5.7_1.arm64_sequoia.bottle.tar.gz
 readonly PINNED_LZ4_ARCHIVE=lz4--1.10.0.arm64_sequoia.bottle.1.tar.gz
 readonly PINNED_XZ_ARCHIVE=xz--5.8.3.arm64_sequoia.bottle.tar.gz
+readonly PINNED_VULKAN_LOADER_ARCHIVE=vulkan-loader--1.4.370.0.arm64_sequoia.bottle.tar.gz
+
+readonly PINNED_KK_LLVM_ARCHIVE=llvm--23.1.8.arm64_sequoia.bottle.tar.gz
+readonly PINNED_KK_SPIRV_LLVM_ARCHIVE=spirv-llvm-translator--23.1.4.arm64_sequoia.bottle.tar.gz
+readonly PINNED_KK_SPIRV_TOOLS_ARCHIVE=spirv-tools--1.4.370.0.arm64_sequoia.bottle.tar.gz
+readonly PINNED_KK_BISON_ARCHIVE=bison--3.8.2.arm64_sequoia.bottle.tar.gz
+readonly PINNED_KK_Z3_ARCHIVE=z3--5.5.0.arm64_sequoia.bottle.tar.gz
+readonly PINNED_KK_ZSTD_ARCHIVE=zstd--1.6.0.arm64_sequoia.bottle.tar.gz
 
 pinned_core_bottle_manifest() {
   cat <<EOF
@@ -46,6 +64,18 @@ pcre2	10.47_1	$PINNED_PCRE2_ARCHIVE	$PINNED_PCRE2_ROOT	bef2e718b92e5e819a5172315
 zstd	1.5.7_1	$PINNED_ZSTD_ARCHIVE	$PINNED_ZSTD_ROOT	d72adf48460a8384b256f88061cd7b9df4977df7fa2e0794051d427db754a565
 lz4	1.10.0	$PINNED_LZ4_ARCHIVE	$PINNED_LZ4_ROOT	5bd143b7b784989e549637ea4e484af85ba481e640dde69bc35f3843ae25abc6
 xz	5.8.3	$PINNED_XZ_ARCHIVE	$PINNED_XZ_ROOT	c4be907ac8459f8b3e764c06287cc88b79c1d5c16a2db1c0335e1facf4fd4dbe
+vulkan-loader	1.4.370.0	$PINNED_VULKAN_LOADER_ARCHIVE	$PINNED_VULKAN_LOADER_ROOT	59d44afe10ba6287295d2f1f678fa3625a685c1965e18bd2b81b25d631a32934
+EOF
+}
+
+pinned_kosmickrisp_build_bottle_manifest() {
+  cat <<EOF
+llvm	23.1.8	$PINNED_KK_LLVM_ARCHIVE	$PINNED_KK_LLVM_ROOT	a5ff1288cd2bcfbc23d809ff2622aaf34f4ed73fbf9f9d433d128cc50732a164
+spirv-llvm-translator	23.1.4	$PINNED_KK_SPIRV_LLVM_ARCHIVE	$PINNED_KK_SPIRV_LLVM_ROOT	a53a4771b179f1ddec63266286959ac6eb48f314563fd9f327e54e38115ee9b1
+spirv-tools	1.4.370.0	$PINNED_KK_SPIRV_TOOLS_ARCHIVE	$PINNED_KK_SPIRV_TOOLS_ROOT	0e75973d0d4c58585e857ebd2038889a65e09719eaef4a0e18e6a7ceb79728a1
+bison	3.8.2	$PINNED_KK_BISON_ARCHIVE	$PINNED_KK_BISON_ROOT	d45a8c193646a25d281a6d3fd62d6f756d4e392cc2948e605a62f3d88ccbf188
+z3	5.5.0	$PINNED_KK_Z3_ARCHIVE	$PINNED_KK_Z3_ROOT	9d81b4530fdd9a5c98cd0874f992f960fecc1408c2f367784b6ac513706d2326
+zstd	1.6.0	$PINNED_KK_ZSTD_ARCHIVE	$PINNED_KK_ZSTD_ROOT	7c49194de54641895c5c965446472552d4619e30170eb8fd9d10eef223919730
 EOF
 }
 
@@ -64,6 +94,7 @@ $PINNED_ZSTD_ARCHIVE	$PINNED_ZSTD_ROOT/bin/zstd	bin/zstd
 $PINNED_ZSTD_ARCHIVE	$PINNED_ZSTD_ROOT/lib/libzstd.1.5.7.dylib	lib/libzstd.1.dylib
 $PINNED_LZ4_ARCHIVE	$PINNED_LZ4_ROOT/lib/liblz4.1.10.0.dylib	lib/liblz4.1.dylib
 $PINNED_XZ_ARCHIVE	$PINNED_XZ_ROOT/lib/liblzma.5.dylib	lib/liblzma.5.dylib
+$PINNED_VULKAN_LOADER_ARCHIVE	$PINNED_VULKAN_LOADER_ROOT/lib/libvulkan.1.4.370.dylib	lib/libvulkan.1.dylib
 EOF
 }
 
@@ -168,13 +199,14 @@ pinned_bottle_validate_archive() {
   local label=$1
   local archive=$2
   local expected_root=$3
+  local ignored_symlink=${4:-}
 
-  python3 - "$label" "$archive" "$expected_root" <<'PY'
+  python3 - "$label" "$archive" "$expected_root" "$ignored_symlink" <<'PY'
 import posixpath
 import sys
 import tarfile
 
-label, archive, expected_root = sys.argv[1:]
+label, archive, expected_root, ignored_symlink = sys.argv[1:]
 
 
 def fail(message: str) -> None:
@@ -213,6 +245,8 @@ with source:
         if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
             fail(f"unsupported special archive member: {name}")
         if member.issym():
+            if ignored_symlink and name == ignored_symlink:
+                continue
             target = normalized(posixpath.join(posixpath.dirname(name), member.linkname))
             if target != expected_root and not target.startswith(expected_root + "/"):
                 fail(f"symlink escapes {expected_root}: {name} -> {member.linkname}")

@@ -1,0 +1,93 @@
+diff --git a/src/virgl_util.c b/src/virgl_util.c
+index f11bf3f..6e100de 100644
+--- a/src/virgl_util.c
++++ b/src/virgl_util.c
+@@ -33,6 +33,12 @@
+ #include <sys/eventfd.h>
+ #endif
+ #include <unistd.h>
++#if !defined(HAVE_EVENTFD_H) && defined(__APPLE__)
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#endif
+ 
+ #include "util/os_misc.h"
+ #include "util/u_pointer.h"
+@@ -88,7 +94,7 @@ bool equal_func(const void *key1, const void *key2)
+ 
+ bool has_eventfd(void)
+ {
+-#ifdef HAVE_EVENTFD_H
++#if defined(HAVE_EVENTFD_H) || defined(__APPLE__)
+    return true;
+ #else
+    return false;
+@@ -99,6 +105,27 @@ int create_eventfd(unsigned int initval)
+ {
+ #ifdef HAVE_EVENTFD_H
+    return eventfd(initval, EFD_CLOEXEC | EFD_NONBLOCK);
++#elif defined(__APPLE__)
++   /* macOS has no eventfd; an unlinked FIFO opened O_RDWR gives one fd that
++    * can be signaled and drained across threads and SCM_RIGHTS transfers. */
++   const char *dir = getenv("TMPDIR");
++   char path[1024];
++   int fd = -1;
++
++   for (int i = 0; i < 100 && fd < 0; i++) {
++      snprintf(path, sizeof(path), "%s/virgl-eventfd-%d-%08x",
++               dir && *dir ? dir : "/tmp", (int)getpid(), (unsigned)arc4random());
++      if (mkfifo(path, 0600)) {
++         if (errno == EEXIST)
++            continue;
++         return -1;
++      }
++      fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++      unlink(path);
++   }
++   if (fd >= 0 && initval)
++      write_eventfd(fd, initval);
++   return fd;
+ #else
+    (void)initval;
+    return -1;
+@@ -107,6 +134,15 @@ int create_eventfd(unsigned int initval)
+ 
+ int write_eventfd(int fd, uint64_t val)
+ {
++#if !defined(HAVE_EVENTFD_H) && defined(__APPLE__)
++   const char one = 1;
++   ssize_t r;
++   (void)val;
++   do {
++      r = write(fd, &one, 1);
++   } while (r < 0 && errno == EINTR);
++   return (r == 1 || (r < 0 && errno == EAGAIN)) ? 0 : -1;
++#else
+    const char *buf = (const char *)&val;
+    size_t count = sizeof(val);
+    ssize_t ret = 0;
+@@ -123,15 +159,22 @@ int write_eventfd(int fd, uint64_t val)
+    }
+ 
+    return count ? -1 : 0;
++#endif
+ }
+ 
+ void flush_eventfd(int fd)
+ {
+     ssize_t len;
+     uint64_t value;
++#if !defined(HAVE_EVENTFD_H) && defined(__APPLE__)
++    do {
++       len = read(fd, &value, sizeof(value));
++    } while ((len == -1 && errno == EINTR) || len > 0);
++#else
+     do {
+        len = read(fd, &value, sizeof(value));
+     } while ((len == -1 && errno == EINTR) || len == sizeof(value));
++#endif
+ }
+ 
+ const struct log_levels_lut {

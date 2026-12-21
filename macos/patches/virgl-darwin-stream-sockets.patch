@@ -1,0 +1,112 @@
+diff --git a/server/render_socket.c b/server/render_socket.c
+index 3201da6..0563a5a 100644
+--- a/server/render_socket.c
++++ b/server/render_socket.c
+@@ -53,7 +53,8 @@ bool
+ render_socket_pair(int out_fds[static 2])
+ {
+ #ifdef __APPLE__
+-   int type = SOCK_SEQPACKET;
++   /* macOS has no SOCK_SEQPACKET for AF_UNIX; use framed SOCK_STREAM. */
++   int type = SOCK_STREAM;
+ #else
+    int type = SOCK_SEQPACKET;
+ #endif
+@@ -167,18 +168,26 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
+          return false;
+       }
+ 
++      bool bad = _msg.msg_flags & MSG_CTRUNC;
++      if (socket->is_seqpacket)
++         bad = bad || (_msg.msg_flags & MSG_TRUNC) ||
++               _msg.msg_iov[0].iov_len != (size_t)s;
++      else
++         bad = bad || (s == 0 && _msg.msg_iov[0].iov_len > 0);
++
+       if (state == SOCKET_STATE_FIRST_MSG) {
+          _msg_controllen = _msg.msg_controllen;
+          state = socket->is_seqpacket ? SOCKET_STATE_DATA : SOCKET_STATE_HEADER;
++         if (!bad && !socket->is_seqpacket) {
++            _msg.msg_control = NULL;
++            _msg.msg_controllen = 0;
++         }
+       } else {
+          /* retain the cmsg from first message */
+          assert(_msg.msg_controllen == 0);
+       }
+ 
+-      if (unlikely(_msg.msg_flags & MSG_CTRUNC ||
+-                   (socket->is_seqpacket &&
+-                     (_msg.msg_flags & MSG_TRUNC) ||
+-                      _msg.msg_iov[0].iov_len != (size_t)s))) {
++      if (unlikely(bad)) {
+          render_log("failed to receive message: truncated or incomplete");
+ 
+          int fd_count;
+@@ -201,6 +211,10 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
+ 
+       if (!want && state == SOCKET_STATE_HEADER) {
+          want = ntohl(hdr.length);
++         if (unlikely((size_t)want > msg->msg_iov[0].iov_len)) {
++            render_log("failed to receive message: %zd bytes do not fit", want);
++            return false;
++         }
+          _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
+          _msg.msg_iov[0].iov_len = want;
+          state = SOCKET_STATE_DATA;
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+index 0875e20..e4d4a80 100644
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -43,7 +43,8 @@ bool
+ proxy_socket_pair(int out_fds[static 2])
+ {
+ #ifdef __APPLE__
+-   int type = SOCK_SEQPACKET;
++   /* macOS has no SOCK_SEQPACKET for AF_UNIX; use framed SOCK_STREAM. */
++   int type = SOCK_STREAM;
+ #else
+    int type = SOCK_SEQPACKET;
+ #endif
+@@ -176,18 +177,26 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
+          return false;
+       }
+ 
++      bool bad = _msg.msg_flags & MSG_CTRUNC;
++      if (socket->is_seqpacket)
++         bad = bad || (_msg.msg_flags & MSG_TRUNC) ||
++               _msg.msg_iov[0].iov_len != (size_t)s;
++      else
++         bad = bad || (s == 0 && _msg.msg_iov[0].iov_len > 0);
++
+       if (state == SOCKET_STATE_FIRST_MSG) {
+          _msg_controllen = _msg.msg_controllen;
+          state = socket->is_seqpacket ? SOCKET_STATE_DATA : SOCKET_STATE_HEADER;
++         if (!bad && !socket->is_seqpacket) {
++            _msg.msg_control = NULL;
++            _msg.msg_controllen = 0;
++         }
+       } else {
+          /* retain the cmsg from first message */
+          assert(_msg.msg_controllen == 0);
+       }
+ 
+-      if (unlikely(_msg.msg_flags & MSG_CTRUNC ||
+-                   (socket->is_seqpacket &&
+-                     (_msg.msg_flags & MSG_TRUNC) ||
+-                      _msg.msg_iov[0].iov_len != (size_t)s))) {
++      if (unlikely(bad)) {
+          proxy_log("failed to receive message: truncated or incomplete");
+ 
+          int fd_count;
+@@ -210,6 +220,10 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
+ 
+       if (!want && state == SOCKET_STATE_HEADER) {
+          want = ntohl(hdr.length);
++         if (unlikely((size_t)want > msg->msg_iov[0].iov_len)) {
++            proxy_log("failed to receive message: %zd bytes do not fit", want);
++            return false;
++         }
+          _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
+          _msg.msg_iov[0].iov_len = want;
+          state = SOCKET_STATE_DATA;

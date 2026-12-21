@@ -1,0 +1,356 @@
+--- a/src/vrend/vrend_metal.h
++++ b/src/vrend/vrend_metal.h
+@@ -36,4 +36,19 @@ bool virgl_metal_create_texture_from_heap(MTLHeap_id heap,
+ 
+ void virgl_metal_release_texture(MTLTexture_id tex);
+ 
++/* Reads a validated subrange of a Venus placement Metal heap into host memory
++ * so native macOS OpenGL (CGL without EGL) can display Vulkan Wayland windows
++ * instead of failing PIPE_RESOURCE_SET_TYPE and killing the compositor context. */
++struct virgl_metal_heap_reader;
++
++struct virgl_metal_heap_reader *
++virgl_metal_heap_reader_create(MTLHeap_id heap, uint64_t offset, uint64_t length,
++                               const char **why);
++
++const void *virgl_metal_heap_reader_read(struct virgl_metal_heap_reader *reader);
++
++bool virgl_metal_heap_reader_copies(const struct virgl_metal_heap_reader *reader);
++
++void virgl_metal_heap_reader_destroy(struct virgl_metal_heap_reader *reader);
++
+ #endif
+--- a/src/vrend/vrend_metal.m
++++ b/src/vrend/vrend_metal.m
+@@ -10,6 +10,7 @@
+ #include "pipe/p_state.h"
+ #include "util/u_math.h"
+ #include <Metal/Metal.h>
++#include <stdlib.h>
+ 
+ struct metal_format_conversion {
+    uint32_t virgl_format;
+@@ -200,3 +201,123 @@ void virgl_metal_release_texture(MTLTexture_id tex)
+ 
+    [mtl_texture release];
+ }
++
++#define VIRGL_METAL_HEAP_READER_MAX_STAGING_BYTES (128u << 20)
++
++struct virgl_metal_heap_reader {
++   id<MTLBuffer> buffer;
++   id<MTLBuffer> staging;
++   id<MTLCommandQueue> queue;
++   NSUInteger delta;
++   NSUInteger length;
++};
++
++struct virgl_metal_heap_reader *
++virgl_metal_heap_reader_create(MTLHeap_id heap, uint64_t offset, uint64_t length,
++                               const char **why)
++{
++   id<MTLHeap> mtl_heap = (id<MTLHeap>)heap;
++   id<MTLDevice> mtl_device = mtl_heap ? mtl_heap.device : nil;
++
++   if (!mtl_heap || !mtl_device) {
++      *why = "missing Metal heap or device";
++      return NULL;
++   }
++   if (!length) {
++      *why = "nothing to read";
++      return NULL;
++   }
++   if (mtl_heap.type != MTLHeapTypePlacement) {
++      *why = "the Metal heap is not a placement heap";
++      return NULL;
++   }
++
++   NSUInteger heap_size = mtl_heap.size;
++   if (offset > heap_size || length > heap_size - offset) {
++      *why = "the image lies past the end of its memory";
++      return NULL;
++   }
++
++   MTLSizeAndAlign sa = [mtl_device heapBufferSizeAndAlignWithLength:(NSUInteger)length
++                                                             options:mtl_heap.resourceOptions];
++   NSUInteger align = sa.align ? sa.align : 1;
++   NSUInteger aligned = (NSUInteger)offset - (NSUInteger)offset % align;
++   NSUInteger delta = (NSUInteger)offset - aligned;
++   if (delta > heap_size - aligned || (NSUInteger)length > heap_size - aligned - delta) {
++      *why = "aligned image range exceeds heap size";
++      return NULL;
++   }
++
++   struct virgl_metal_heap_reader *reader = calloc(1, sizeof(*reader));
++   if (!reader) {
++      *why = "out of memory";
++      return NULL;
++   }
++   reader->delta = delta;
++   reader->length = (NSUInteger)length;
++   reader->buffer = [mtl_heap newBufferWithLength:delta + reader->length
++                                          options:mtl_heap.resourceOptions
++                                           offset:aligned];
++   if (!reader->buffer) {
++      free(reader);
++      *why = "Metal made no buffer over the heap";
++      return NULL;
++   }
++
++   if (mtl_heap.storageMode == MTLStorageModePrivate || !reader->buffer.contents) {
++      if (length > VIRGL_METAL_HEAP_READER_MAX_STAGING_BYTES) {
++         virgl_metal_heap_reader_destroy(reader);
++         *why = "staging buffer exceeds safety limit";
++         return NULL;
++      }
++      reader->staging = [mtl_device newBufferWithLength:reader->length
++                                                options:MTLResourceStorageModeShared |
++                                                        MTLResourceCPUCacheModeDefaultCache];
++      reader->queue = [mtl_device newCommandQueue];
++      if (!reader->staging || !reader->queue) {
++         virgl_metal_heap_reader_destroy(reader);
++         *why = "Metal made no copy buffer";
++         return NULL;
++      }
++   }
++   return reader;
++}
++
++bool virgl_metal_heap_reader_copies(const struct virgl_metal_heap_reader *reader)
++{
++   return reader && reader->staging != nil;
++}
++
++const void *virgl_metal_heap_reader_read(struct virgl_metal_heap_reader *reader)
++{
++   if (!reader)
++      return NULL;
++   if (!reader->staging)
++      return (const char *)reader->buffer.contents + reader->delta;
++
++   @autoreleasepool {
++      id<MTLCommandBuffer> cmd = [reader->queue commandBuffer];
++      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++      [blit copyFromBuffer:reader->buffer
++              sourceOffset:reader->delta
++                  toBuffer:reader->staging
++         destinationOffset:0
++                      size:reader->length];
++      [blit endEncoding];
++      [cmd commit];
++      [cmd waitUntilCompleted];
++      if (cmd.status != MTLCommandBufferStatusCompleted)
++         return NULL;
++   }
++   return reader->staging.contents;
++}
++
++void virgl_metal_heap_reader_destroy(struct virgl_metal_heap_reader *reader)
++{
++   if (!reader)
++      return;
++   [reader->buffer release];
++   [reader->staging release];
++   [reader->queue release];
++   free(reader);
++}
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -122,6 +122,11 @@ struct vrend_resource {
+    struct list_head head;
+    bool is_imported;
+    bool bgra_swizzled;
++#ifdef ENABLE_METAL
++   struct virgl_metal_heap_reader *heap_reader;
++   uint32_t heap_stride;
++   uint64_t heap_serial;
++#endif
+ };
+ 
+ #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
+@@ -435,6 +440,8 @@ void vrend_renderer_flush_ctx0_upload(void);
+ 
+ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags);
+ void vrend_renderer_fini(void);
++
++void vrend_renderer_submit_begin(void);
+ 
+ struct vrend_context *vrend_renderer_context_create(uint32_t handle,
+                                                     uint32_t nlen,
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2065,6 +2065,8 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
+    struct vrend_decode_ctx *gdctx = (struct vrend_decode_ctx *)ctx;
+    bool bret;
+    int ret;
++
++   vrend_renderer_submit_begin();
+ 
+ #define TRANSFER_HEADER_SIZE 4096
+ 
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -127,7 +127,14 @@
+    enum virgl_errors last_error;
+ };
+ 
++static uint64_t vrend_submit_serial = 1;
++
++void vrend_renderer_submit_begin(void)
++{
++   vrend_submit_serial++;
++}
++
+ enum features_id
+ {
+    feat_arb_or_gles_ext_texture_buffer,
+    feat_arb_robustness,
+@@ -5351,6 +5358,48 @@ static void vrend_draw_bind_vertex_binding(struct vrend_context *ctx,
+    }
+ }
+ 
++#ifdef ENABLE_METAL
++static void vrend_resource_heap_refresh(struct vrend_resource *res)
++{
++   if (res->heap_serial == vrend_submit_serial)
++      return;
++   res->heap_serial = vrend_submit_serial;
++
++   const void *data = virgl_metal_heap_reader_read(res->heap_reader);
++   if (!data)
++      return;
++
++   const enum virgl_formats format = res->base.format;
++   if (!tex_conv_table[format].glformat)
++      return;
++
++   GLint bound = 0, unpack_buffer = 0, row_length = 0, alignment = 4, skip_rows = 0, skip_pixels = 0;
++   glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++   glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
++   glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
++   glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
++   glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
++   glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
++
++   if (unpack_buffer)
++      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++   glPixelStorei(GL_UNPACK_ROW_LENGTH, res->heap_stride / util_format_get_blocksize(format));
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++   glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++   glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++   glBindTexture(GL_TEXTURE_2D, res->gl_id);
++   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, res->base.width0, res->base.height0,
++                   tex_conv_table[format].glformat, tex_conv_table[format].gltype, data);
++   glBindTexture(GL_TEXTURE_2D, bound);
++   glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
++   glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
++   glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
++   if (unpack_buffer)
++      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buffer);
++}
++#endif
++
+ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+                                               int shader_type,
+                                               GLuint next_sampler_id)
+@@ -5362,6 +5410,14 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+    uint32_t dirty = shader_view->dirty_mask;
+    uint32_t mask = sprog->samplers_used_mask[shader_type];
+ 
++#ifdef ENABLE_METAL
++   for (uint32_t m = mask; m;) {
++      struct vrend_sampler_view *tview = shader_view->views[u_bit_scan(&m)];
++      if (tview && tview->texture && tview->texture->heap_reader)
++         vrend_resource_heap_refresh(tview->texture);
++   }
++#endif
++
+    while (mask) {
+       int i = u_bit_scan(&mask);
+       struct vrend_sampler_view *tview = shader_view->views[i];
+@@ -9181,6 +9237,7 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ #ifdef ENABLE_METAL
+    if (res->metal_texture)
+       virgl_metal_release_texture(res->metal_texture);
++   virgl_metal_heap_reader_destroy(res->heap_reader);
+ #endif
+    free(res);
+ }
+@@ -14030,6 +14087,64 @@ vrend_renderer_prepare_scanout(struct vrend_texture *tex)
+    }
+ }
+ 
++#ifdef ENABLE_METAL
++static int
++vrend_pipe_resource_set_type_by_copy(struct vrend_context *ctx,
++                                     struct virgl_resource *res,
++                                     struct vrend_resource *gr,
++                                     const struct vrend_renderer_resource_set_type_args *args)
++{
++   static bool told_copy, told_blank;
++   const char *why = "its memory is not a Metal heap";
++   int ret;
++
++   ret = vrend_resource_alloc_texture(gr, args->format, NULL);
++   if (ret) {
++      FREE(gr);
++      return ret;
++   }
++
++   if (res->fd_type == VIRGL_RESOURCE_METAL_HEAP && res->metal_heap) {
++      const uint64_t bpp = util_format_get_blocksize(args->format);
++      const uint64_t row = (uint64_t)args->width * bpp;
++      const uint64_t stride = args->plane_strides[0];
++
++      if (args->plane_count != 1)
++         why = "it has more than one plane";
++      else if (gr->target != GL_TEXTURE_2D || util_format_get_blockwidth(args->format) != 1 ||
++               util_format_get_blockheight(args->format) != 1)
++         why = "its format cannot be copied";
++      else if (!bpp || !args->width || !args->height || stride < row || stride % bpp)
++         why = "its row stride does not fit its width";
++      else if (args->height > 1 && stride > (UINT64_MAX - row) / (args->height - 1))
++         why = "its size overflows";
++      else {
++         const uint64_t length = stride * (args->height - 1) + row;
++         gr->heap_reader = virgl_metal_heap_reader_create(res->metal_heap, args->plane_offsets[0],
++                                                          length, &why);
++         gr->heap_stride = (uint32_t)stride;
++      }
++   }
++
++   if (gr->heap_reader) {
++      if (!told_copy) {
++         told_copy = true;
++         virgl_info("context %d (%s) displays Vulkan windows via %s copy\n",
++                    ctx->ctx_id, ctx->debug_name,
++                    virgl_metal_heap_reader_copies(gr->heap_reader) ? "GPU+CPU" : "CPU");
++      }
++   } else if (!told_blank) {
++      told_blank = true;
++      virgl_warn("context %d (%s): resource %u cannot be imported (%s); keeping blank texture\n",
++                 ctx->ctx_id, ctx->debug_name, res->res_id, why);
++   }
++
++   res->pipe_resource = &gr->base;
++   vrend_ctx_resource_insert(ctx->res_hash, res->res_id, gr);
++   return 0;
++}
++#endif
++
+ int
+ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+                                       uint32_t res_id,
+@@ -14082,6 +14203,11 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+       if (!gr)
+          return ENOMEM;
+ 
++#ifdef ENABLE_METAL
++      if (!egl)
++         return vrend_pipe_resource_set_type_by_copy(ctx, res, gr, args);
++#endif
++
+ #ifdef HAVE_EPOXY_EGL_H
+       if (egl) {
+ #ifdef ENABLE_GBM

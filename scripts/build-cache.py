@@ -44,6 +44,16 @@ def read_runtime_manifest(path: Path) -> frozenset[str]:
 RUNTIME_FILES = read_runtime_manifest(
     Path(__file__).resolve().parents[1] / "macos/runtime-files.txt"
 )
+OPTIONAL_KOSMICKRISP_FILES = frozenset(
+    {
+        "lib/libvulkan_kosmickrisp.dylib",
+        "share/vulkan/icd.d/kosmickrisp_mesa_icd.json",
+        "share/licenses/LICENSE.mesa-kosmickrisp.txt",
+    }
+)
+OPTIONAL_KOSMICKRISP_DIRS = frozenset(
+    {"share", "share/vulkan", "share/vulkan/icd.d", "share/licenses"}
+)
 
 
 class CacheError(RuntimeError):
@@ -199,9 +209,15 @@ def command_output(argv: list[str]) -> str:
     return f"exit={result.returncode}\n{result.stdout.strip()}"
 
 
+def runtime_expected_files(directory: Path) -> frozenset[str]:
+    if (directory / "lib/libvulkan_kosmickrisp.dylib").exists():
+        return RUNTIME_FILES | OPTIONAL_KOSMICKRISP_FILES
+    return RUNTIME_FILES
+
+
 def app_external_files(root: Path) -> list[Path]:
     runtime = root / "macos/.build/qemu-gpu-runtime"
-    return [runtime / relative for relative in sorted(RUNTIME_FILES)]
+    return [runtime / relative for relative in sorted(runtime_expected_files(runtime))]
 
 
 def context(component: str, root: Path | None = None) -> dict[str, str]:
@@ -216,6 +232,7 @@ def context(component: str, root: Path | None = None) -> dict[str, str]:
             {
                 "clang": command_output(["xcrun", "clang", "--version"]),
                 "pkg-config": command_output(["pkg-config", "--version"]),
+                "sdk": command_output(["xcrun", "--sdk", "macosx", "--show-sdk-version"]),
             }
         )
     elif component == "app":
@@ -381,20 +398,28 @@ def validate_guest(root: Path, previous: dict[str, Any] | None) -> dict[str, Any
 
 
 def runtime_snapshot(directory: Path) -> dict[str, str]:
-    return {name: sha256_file(directory / name) for name in sorted(RUNTIME_FILES)}
+    return {
+        name: sha256_file(directory / name)
+        for name in sorted(runtime_expected_files(directory))
+    }
 
 
 def validate_runtime(root: Path, previous: dict[str, Any] | None) -> dict[str, Any]:
     directory = root / "macos/.build/qemu-gpu-runtime"
     if not directory.is_dir() or directory.is_symlink():
         raise CacheError("runtime artifact directory is missing or unsafe")
+    expected_files = runtime_expected_files(directory)
+    has_kosmickrisp = expected_files != RUNTIME_FILES
+    allowed_dirs = (
+        {"bin", "lib"} | OPTIONAL_KOSMICKRISP_DIRS if has_kosmickrisp else {"bin", "lib"}
+    )
     actual: set[str] = set()
     for path in directory.rglob("*"):
         relative = path.relative_to(directory).as_posix()
         if path.is_symlink():
             raise CacheError(f"runtime artifact contains an unsafe symlink: {relative}")
         if path.is_dir():
-            if relative not in {"bin", "lib"}:
+            if relative not in allowed_dirs:
                 raise CacheError(
                     f"runtime artifact contains an unexpected directory: {relative}"
                 )
@@ -402,20 +427,21 @@ def validate_runtime(root: Path, previous: dict[str, Any] | None) -> dict[str, A
             actual.add(relative)
         else:
             raise CacheError(f"runtime artifact contains an unsafe entry: {relative}")
-    if actual != RUNTIME_FILES:
+    if actual != expected_files:
         raise CacheError("runtime artifact directory has a missing or unexpected file")
-    for name in RUNTIME_FILES:
+    for name in sorted(expected_files):
         path = directory / name
         if not path.is_file() or path.is_symlink() or path.stat().st_size <= 0:
             raise CacheError(f"runtime artifact is missing or unsafe: {name}")
-        result = subprocess.run(
-            ["codesign", "--verify", "--strict", str(path)],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if result.returncode != 0:
-            raise CacheError(f"runtime artifact has an invalid code signature: {name}")
+        if name.startswith(("bin/", "lib/")):
+            result = subprocess.run(
+                ["codesign", "--verify", "--strict", str(path)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if result.returncode != 0:
+                raise CacheError(f"runtime artifact has an invalid code signature: {name}")
     for command, label in (
         (
             [

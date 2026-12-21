@@ -188,11 +188,23 @@ class BuildCacheTests(unittest.TestCase):
         manifest = REPOSITORY / "macos/runtime-files.txt"
         expected = frozenset(manifest.read_text(encoding="ascii").splitlines())
         self.assertEqual(expected, build_cache.RUNTIME_FILES)
-        self.assertEqual(17, len(expected))
+        self.assertEqual(18, len(expected))
         self.assertIn("bin/qemu-system-aarch64", expected)
         self.assertIn("bin/zstd", expected)
         self.assertIn("lib/libSDL3.dylib", expected)
         self.assertIn("lib/libusb-1.0.0.dylib", expected)
+        self.assertIn("lib/libvulkan.1.dylib", expected)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertEqual(build_cache.runtime_expected_files(root), build_cache.RUNTIME_FILES)
+            kk = root / "lib/libvulkan_kosmickrisp.dylib"
+            kk.parent.mkdir(parents=True)
+            kk.write_bytes(b"kk")
+            self.assertEqual(
+                build_cache.runtime_expected_files(root),
+                build_cache.RUNTIME_FILES | build_cache.OPTIONAL_KOSMICKRISP_FILES,
+            )
 
         with tempfile.TemporaryDirectory() as temporary:
             invalid = Path(temporary) / "runtime-files.txt"
