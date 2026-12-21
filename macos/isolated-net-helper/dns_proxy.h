@@ -3,6 +3,7 @@
 
 #include "egress_policy.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -16,8 +17,26 @@
 #define DNS_PROXY_TCP_GUEST_BUF 4096
 #define DNS_PROXY_TCP_MAX_QUERIES 64
 #define DNS_PROXY_TCP_IDLE_TIMEOUT_NS (10000ULL * 1000000ULL)
+#define DNS_PROXY_CLOSE_WORKERS 4
+#define DNS_PROXY_CLOSE_QUEUE_CAP 64
 #define DNS_PROXY_ATTEMPT_TIMEOUT_NS (1500ULL * 1000000ULL)
 #define DNS_PROXY_TIMEOUT_NS (3000ULL * 1000000ULL)
+
+typedef int (*dns_close_fn)(int fd);
+
+struct dns_tcp_close_pool {
+    bool initialized;
+    bool stopping;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t workers[DNS_PROXY_CLOSE_WORKERS];
+    size_t worker_count;
+    size_t idle_workers;
+    int queue[DNS_PROXY_CLOSE_QUEUE_CAP];
+    size_t head;
+    size_t count;
+    dns_close_fn close_fn;
+};
 
 enum dns_query_verdict {
     DNS_QUERY_DROP = 0,
@@ -110,6 +129,7 @@ struct dns_proxy {
     uint64_t resolvers_loaded_ns;
     struct dns_pending pending[DNS_PROXY_MAX_PENDING];
     struct dns_tcp_session tcp_sessions[DNS_PROXY_MAX_TCP_SESSIONS];
+    struct dns_tcp_close_pool close_pool;
 };
 
 typedef void (*dns_send_frame_cb)(const uint8_t *frame, size_t len, void *opaque);
@@ -134,6 +154,7 @@ size_t dns_wrap_udp_reply_frame(int ip_family,
                                 uint8_t *out, size_t out_cap);
 
 void dns_proxy_init(struct dns_proxy *proxy);
+void dns_proxy_set_tcp_close_fn(struct dns_proxy *proxy, dns_close_fn fn);
 void dns_proxy_cleanup(struct dns_proxy *proxy);
 void dns_proxy_load_resolvers_from_file(struct dns_proxy *proxy, const char *path);
 void dns_proxy_maybe_reload_resolvers(struct dns_proxy *proxy, uint64_t now_ns);
