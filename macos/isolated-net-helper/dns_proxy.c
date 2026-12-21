@@ -727,7 +727,7 @@ static void tcp_close_upstream_fd(struct dns_proxy *proxy, int fd) {
     size_t tail = (pool->head + pool->count) % DNS_PROXY_CLOSE_QUEUE_CAP;
     pool->queue[tail] = fd;
     pool->count++;
-    if (pool->idle_workers == 0 && pool->worker_count < DNS_PROXY_CLOSE_WORKERS) {
+    if (pool->idle_workers < pool->count && pool->worker_count < DNS_PROXY_CLOSE_WORKERS) {
         pthread_t tid;
         if (pthread_create(&tid, NULL, close_worker_main, pool) == 0) {
             pool->workers[pool->worker_count++] = tid;
