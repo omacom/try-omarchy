@@ -3,7 +3,10 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -826,11 +829,190 @@ static void test_large_tcp_dns_and_tc_upgrade(void) {
     free(proxy);
 }
 
+static pthread_t g_main_tid;
+static pthread_mutex_t g_close_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_close_cv = PTHREAD_COND_INITIALIZER;
+static int g_stalled_fd = -1;
+static bool g_stall_all = false;
+static unsigned g_async_closed = 0;
+
+static int gated_tcp_close(int fd) {
+    assert(!pthread_equal(pthread_self(), g_main_tid));
+    pthread_mutex_lock(&g_close_mu);
+    while (g_stall_all || fd == g_stalled_fd) {
+        pthread_cond_wait(&g_close_cv, &g_close_mu);
+    }
+    int rc = close(fd);
+    assert(rc == 0);
+    g_async_closed++;
+    pthread_cond_broadcast(&g_close_cv);
+    pthread_mutex_unlock(&g_close_mu);
+    return rc;
+}
+
+static void wait_async_closed(unsigned expected) {
+    pthread_mutex_lock(&g_close_mu);
+    for (int i = 0; i < 500 && g_async_closed < expected; ++i) {
+        struct timespec delay = { .tv_nsec = 10 * 1000 * 1000 };
+        pthread_cond_timedwait_relative_np(&g_close_cv, &g_close_mu, &delay);
+    }
+    assert(g_async_closed == expected);
+    pthread_mutex_unlock(&g_close_mu);
+}
+
+static void test_async_tcp_close_does_not_block(void) {
+    g_main_tid = pthread_self();
+    pthread_mutex_lock(&g_close_mu);
+    g_stalled_fd = -1;
+    g_stall_all = false;
+    g_async_closed = 0;
+    pthread_mutex_unlock(&g_close_mu);
+
+    struct egress_host_nets nets;
+    egress_host_nets_init(&nets);
+
+    /* Two mock TCP resolvers: silent_srv (accepts and never replies) and working srv. */
+    int silent_srv = socket(AF_INET, SOCK_STREAM, 0);
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    assert(silent_srv >= 0 && srv >= 0);
+    struct sockaddr_in ssin = {0}, wsin = {0};
+    ssin.sin_family = AF_INET;
+    ssin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    wsin.sin_family = AF_INET;
+    wsin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t slen = sizeof(ssin), wlen = sizeof(wsin);
+    assert(bind(silent_srv, (struct sockaddr *)&ssin, slen) == 0 && listen(silent_srv, 4) == 0);
+    assert(getsockname(silent_srv, (struct sockaddr *)&ssin, &slen) == 0);
+    assert(bind(srv, (struct sockaddr *)&wsin, wlen) == 0 && listen(srv, 4) == 0);
+    assert(getsockname(srv, (struct sockaddr *)&wsin, &wlen) == 0);
+
+    struct dns_proxy *proxy = calloc(1, sizeof(*proxy));
+    assert(proxy != NULL);
+    dns_proxy_init(proxy);
+    dns_proxy_set_tcp_close_fn(proxy, gated_tcp_close);
+    proxy->resolver_count = 2;
+    memcpy(&proxy->resolvers[0].addr, &wsin, sizeof(wsin));
+    proxy->resolvers[0].addrlen = sizeof(wsin);
+    memcpy(&proxy->resolvers[1].addr, &wsin, sizeof(wsin));
+    proxy->resolvers[1].addrlen = sizeof(wsin);
+    proxy->resolvers_loaded_ns = 1000;
+
+    uint8_t q1[512], q2[512], r1[512], r2[512];
+    uint8_t pub4[4] = {93, 184, 216, 34};
+    size_t q1_len = build_query(q1, 0x7101, "example.com", 1, 1);
+    size_t q2_len = build_query(q2, 0x7102, "example.com", 1, 1);
+    size_t r1_len = build_response_with_rr(r1, q1, q1_len, 1, pub4, 4, false);
+    size_t r2_len = build_response_with_rr(r2, q2, q2_len, 1, pub4, 4, false);
+
+    /* 1. Stall close() on query #1's upstream TCP fd; verify event loop returns immediately
+     *    AND query #2 completes and closes on another worker while fd1 is still stalled! */
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(dns_proxy_accept_tcp(proxy, sp[0], 1000));
+    uint8_t wire[2 + 512];
+    wire[0] = (uint8_t)(q1_len >> 8); wire[1] = (uint8_t)(q1_len & 0xffU);
+    memcpy(wire + 2, q1, q1_len);
+    assert(send(sp[1], wire, 2 + q1_len, 0) == (ssize_t)(2 + q1_len));
+    dns_proxy_tcp_handle_guest(proxy, 0, 1000, &nets);
+    int fd1 = proxy->tcp_sessions[0].upstream_fd;
+    assert(fd1 >= 0);
+
+    pthread_mutex_lock(&g_close_mu);
+    g_stalled_fd = fd1;
+    pthread_mutex_unlock(&g_close_mu);
+
+    drive_tcp_upstream_reply(proxy, 0, srv, &nets, 1000, r1, r1_len);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
+    assert(proxy->tcp_sessions[0].upstream_fd == -1);
+    uint8_t gbuf[512];
+    size_t gn = recv_tcp_dns_frame(sp[1], gbuf, sizeof(gbuf));
+    assert(gn == 2 + r1_len && gbuf[2] == 0x71 && gbuf[3] == 0x01);
+
+    /* Query #2 on the same connection completes and closes fd2 on worker #2 while fd1 is stalled */
+    wire[0] = (uint8_t)(q2_len >> 8); wire[1] = (uint8_t)(q2_len & 0xffU);
+    memcpy(wire + 2, q2, q2_len);
+    assert(send(sp[1], wire, 2 + q2_len, 0) == (ssize_t)(2 + q2_len));
+    dns_proxy_tcp_handle_guest(proxy, 0, 1100, &nets);
+    int fd2 = proxy->tcp_sessions[0].upstream_fd;
+    assert(fd2 >= 0 && fd2 != fd1);
+    drive_tcp_upstream_reply(proxy, 0, srv, &nets, 1100, r2, r2_len);
+    gn = recv_tcp_dns_frame(sp[1], gbuf, sizeof(gbuf));
+    assert(gn == 2 + r2_len && gbuf[2] == 0x71 && gbuf[3] == 0x02);
+    wait_async_closed(1);
+    assert(fcntl(fd2, F_GETFD) == -1 && errno == EBADF);
+
+    /* 2. Retry path on resolver timeout also closes old upstream_fd asynchronously without blocking */
+    memcpy(&proxy->resolvers[0].addr, &ssin, sizeof(ssin));
+    proxy->resolvers[0].addrlen = sizeof(ssin);
+    assert(send(sp[1], wire, 2 + q2_len, 0) == (ssize_t)(2 + q2_len));
+    dns_proxy_tcp_handle_guest(proxy, 0, 2000, &nets);
+    int silent_conn = accept(silent_srv, NULL, NULL);
+    assert(silent_conn >= 0);
+    int fd_retry = proxy->tcp_sessions[0].upstream_fd;
+    assert(fd_retry >= 0);
+    dns_proxy_tick(proxy, 2000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS, NULL, NULL);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
+    assert(proxy->tcp_sessions[0].resolver_index == 1);
+    assert(proxy->tcp_sessions[0].upstream_fd != fd_retry);
+    wait_async_closed(2);
+    assert(fcntl(fd_retry, F_GETFD) == -1 && errno == EBADF);
+    drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS, r2, r2_len);
+    gn = recv_tcp_dns_frame(sp[1], gbuf, sizeof(gbuf));
+    assert(gn == 2 + r2_len);
+    wait_async_closed(3);
+    close(silent_conn);
+    close(sp[1]);
+    dns_proxy_tcp_handle_guest(proxy, 0, 3000, &nets);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
+
+    /* 3. Release stalled fd1 and verify dns_proxy_cleanup joins/drains cleanly with zero leaks */
+    pthread_mutex_lock(&g_close_mu);
+    g_stalled_fd = -1;
+    pthread_cond_broadcast(&g_close_cv);
+    pthread_mutex_unlock(&g_close_mu);
+    wait_async_closed(4);
+    assert(fcntl(fd1, F_GETFD) == -1 && errno == EBADF);
+
+    /* 4. Bounded backlog fallback: stalling all workers caps queued fds and falls back synchronously */
+    pthread_mutex_lock(&g_close_mu);
+    g_stall_all = true;
+    pthread_mutex_unlock(&g_close_mu);
+    bool saw_sync_fallback = false;
+    for (size_t i = 0; i < DNS_PROXY_CLOSE_WORKERS + DNS_PROXY_CLOSE_QUEUE_CAP + 4; ++i) {
+        int fds[2];
+        assert(pipe(fds) == 0);
+        close(fds[0]);
+        /* Place fd into an inactive session and trigger cleanup via free_tcp_session path */
+        proxy->tcp_sessions[0].state = DNS_TCP_READ_GUEST;
+        proxy->tcp_sessions[0].guest_fd = -1;
+        proxy->tcp_sessions[0].upstream_fd = fds[1];
+        proxy->tcp_sessions[0].idle_since_ns = 1000;
+        dns_proxy_tick(proxy, 1000 + DNS_PROXY_TCP_IDLE_TIMEOUT_NS, NULL, NULL);
+        if (fcntl(fds[1], F_GETFD) == -1 && errno == EBADF) {
+            saw_sync_fallback = true;
+            break;
+        }
+    }
+    assert(saw_sync_fallback);
+
+    pthread_mutex_lock(&g_close_mu);
+    g_stall_all = false;
+    pthread_cond_broadcast(&g_close_cv);
+    pthread_mutex_unlock(&g_close_mu);
+
+    dns_proxy_cleanup(proxy);
+    assert(!proxy->close_pool.initialized && proxy->close_pool.count == 0);
+    free(proxy);
+    close(silent_srv);
+    close(srv);
+}
+
 int main(void) {
     test_query_validation();
     test_response_rebinding_and_scrubbing();
     test_resolver_fallback_and_servfail();
     test_large_tcp_dns_and_tc_upgrade();
+    test_async_tcp_close_does_not_block();
     puts("dns_proxy.test: PASS");
     return 0;
 }

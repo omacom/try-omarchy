@@ -660,6 +660,104 @@ void dns_proxy_load_resolvers_from_file(struct dns_proxy *proxy, const char *pat
     }
 }
 
+static void *close_worker_main(void *arg) {
+    struct dns_tcp_close_pool *pool = arg;
+    for (;;) {
+        pthread_mutex_lock(&pool->mu);
+        while (pool->count == 0 && !pool->stopping) {
+            pool->idle_workers++;
+            pthread_cond_wait(&pool->cv, &pool->mu);
+            pool->idle_workers--;
+        }
+        if (pool->count == 0 && pool->stopping) {
+            pthread_mutex_unlock(&pool->mu);
+            return NULL;
+        }
+        int fd = pool->queue[pool->head];
+        pool->head = (pool->head + 1) % DNS_PROXY_CLOSE_QUEUE_CAP;
+        pool->count--;
+        dns_close_fn fn = pool->close_fn ? pool->close_fn : close;
+        pthread_mutex_unlock(&pool->mu);
+
+        (void)fn(fd);
+    }
+}
+
+static bool close_pool_ensure_init(struct dns_tcp_close_pool *pool) {
+    if (pool->initialized) {
+        return true;
+    }
+    if (pthread_mutex_init(&pool->mu, NULL) != 0) {
+        return false;
+    }
+    if (pthread_cond_init(&pool->cv, NULL) != 0) {
+        pthread_mutex_destroy(&pool->mu);
+        return false;
+    }
+    pool->stopping = false;
+    pool->worker_count = 0;
+    pool->idle_workers = 0;
+    pool->head = 0;
+    pool->count = 0;
+    if (!pool->close_fn) {
+        pool->close_fn = close;
+    }
+    pool->initialized = true;
+    return true;
+}
+
+static void tcp_close_upstream_fd(struct dns_proxy *proxy, int fd) {
+    if (fd < 0) {
+        return;
+    }
+    int saved_errno = errno;
+    if (!proxy || !close_pool_ensure_init(&proxy->close_pool)) {
+        (void)close(fd);
+        errno = saved_errno;
+        return;
+    }
+    struct dns_tcp_close_pool *pool = &proxy->close_pool;
+    pthread_mutex_lock(&pool->mu);
+    if (pool->stopping || pool->count >= DNS_PROXY_CLOSE_QUEUE_CAP) {
+        pthread_mutex_unlock(&pool->mu);
+        (void)close(fd);
+        errno = saved_errno;
+        return;
+    }
+    size_t tail = (pool->head + pool->count) % DNS_PROXY_CLOSE_QUEUE_CAP;
+    pool->queue[tail] = fd;
+    pool->count++;
+    if (pool->idle_workers == 0 && pool->worker_count < DNS_PROXY_CLOSE_WORKERS) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, close_worker_main, pool) == 0) {
+            pool->workers[pool->worker_count++] = tid;
+        } else if (pool->worker_count == 0) {
+            pool->count--;
+            pthread_mutex_unlock(&pool->mu);
+            (void)close(fd);
+            errno = saved_errno;
+            return;
+        }
+    }
+    pthread_cond_signal(&pool->cv);
+    pthread_mutex_unlock(&pool->mu);
+    errno = saved_errno;
+}
+
+void dns_proxy_set_tcp_close_fn(struct dns_proxy *proxy, dns_close_fn fn) {
+    if (!proxy) {
+        return;
+    }
+    dns_close_fn target = fn ? fn : close;
+    if (proxy->close_pool.initialized) {
+        pthread_mutex_lock(&proxy->close_pool.mu);
+        proxy->close_pool.close_fn = target;
+        pthread_mutex_unlock(&proxy->close_pool.mu);
+    } else {
+        proxy->close_pool.close_fn = target;
+    }
+}
+
 void dns_proxy_init(struct dns_proxy *proxy) {
     memset(proxy, 0, sizeof(*proxy));
     for (size_t i = 0; i < DNS_PROXY_MAX_PENDING; ++i) {
@@ -669,16 +767,17 @@ void dns_proxy_init(struct dns_proxy *proxy) {
         proxy->tcp_sessions[i].guest_fd = -1;
         proxy->tcp_sessions[i].upstream_fd = -1;
     }
+    (void)close_pool_ensure_init(&proxy->close_pool);
     dns_proxy_load_resolvers_from_file(proxy, "/private/var/run/resolv.conf");
 }
 
-static void free_tcp_session(struct dns_tcp_session *s) {
+static void free_tcp_session(struct dns_proxy *proxy, struct dns_tcp_session *s) {
     if (s->guest_fd >= 0) {
         close(s->guest_fd);
         s->guest_fd = -1;
     }
     if (s->upstream_fd >= 0) {
-        close(s->upstream_fd);
+        tcp_close_upstream_fd(proxy, s->upstream_fd);
         s->upstream_fd = -1;
     }
     s->state = DNS_TCP_INACTIVE;
@@ -694,7 +793,33 @@ void dns_proxy_cleanup(struct dns_proxy *proxy) {
         proxy->pending[i].fd = -1;
     }
     for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
-        free_tcp_session(&proxy->tcp_sessions[i]);
+        free_tcp_session(proxy, &proxy->tcp_sessions[i]);
+    }
+    if (proxy->close_pool.initialized) {
+        struct dns_tcp_close_pool *pool = &proxy->close_pool;
+        pthread_mutex_lock(&pool->mu);
+        pool->stopping = true;
+        pthread_cond_broadcast(&pool->cv);
+        size_t nworkers = pool->worker_count;
+        pthread_mutex_unlock(&pool->mu);
+
+        for (size_t i = 0; i < nworkers; ++i) {
+            (void)pthread_join(pool->workers[i], NULL);
+        }
+        while (pool->count > 0) {
+            int fd = pool->queue[pool->head];
+            pool->head = (pool->head + 1) % DNS_PROXY_CLOSE_QUEUE_CAP;
+            pool->count--;
+            (void)close(fd);
+        }
+        pthread_cond_destroy(&pool->cv);
+        pthread_mutex_destroy(&pool->mu);
+        pool->initialized = false;
+        pool->stopping = false;
+        pool->worker_count = 0;
+        pool->idle_workers = 0;
+        pool->head = 0;
+        pool->count = 0;
     }
 }
 
@@ -755,7 +880,7 @@ static int set_sock_nonblock_cloexec(int fd) {
 static bool tcp_connect_resolver(struct dns_proxy *proxy, struct dns_tcp_session *s,
                                  size_t start_index, uint64_t now_ns) {
     if (s->upstream_fd >= 0) {
-        close(s->upstream_fd);
+        tcp_close_upstream_fd(proxy, s->upstream_fd);
         s->upstream_fd = -1;
     }
     if (s->query_need < 14 || s->query_need > sizeof(s->query_buf)) {
@@ -771,7 +896,7 @@ static bool tcp_connect_resolver(struct dns_proxy *proxy, struct dns_tcp_session
             continue;
         }
         if (set_sock_nonblock_cloexec(fd) < 0) {
-            close(fd);
+            tcp_close_upstream_fd(proxy, fd);
             continue;
         }
         int rc = connect(fd, (const struct sockaddr *)&resolver.addr, resolver.addrlen);
@@ -786,12 +911,12 @@ static bool tcp_connect_resolver(struct dns_proxy *proxy, struct dns_tcp_session
             s->state = DNS_TCP_UPSTREAM_IO;
             return true;
         }
-        close(fd);
+        tcp_close_upstream_fd(proxy, fd);
     }
     return false;
 }
 
-static void tcp_flush_guest(struct dns_tcp_session *s, uint64_t now_ns) {
+static void tcp_flush_guest(struct dns_proxy *proxy, struct dns_tcp_session *s, uint64_t now_ns) {
     while (s->guest_fd >= 0 && s->resp_sent < s->resp_need) {
         ssize_t n = send(s->guest_fd, s->resp_buf + s->resp_sent,
                          s->resp_need - s->resp_sent, MSG_DONTWAIT);
@@ -802,7 +927,7 @@ static void tcp_flush_guest(struct dns_tcp_session *s, uint64_t now_ns) {
             return;
         }
         if (n <= 0) {
-            free_tcp_session(s);
+            free_tcp_session(proxy, s);
             return;
         }
         s->resp_sent += (size_t)n;
@@ -810,7 +935,7 @@ static void tcp_flush_guest(struct dns_tcp_session *s, uint64_t now_ns) {
     if (s->resp_sent >= s->resp_need) {
         if (s->queries_served >= DNS_PROXY_TCP_MAX_QUERIES ||
             (s->guest_eof && s->guest_rx_len == 0)) {
-            free_tcp_session(s);
+            free_tcp_session(proxy, s);
             return;
         }
         s->state = DNS_TCP_READ_GUEST;
@@ -824,7 +949,7 @@ static void tcp_flush_guest(struct dns_tcp_session *s, uint64_t now_ns) {
     }
 }
 
-static void tcp_deliver_reply(struct dns_tcp_session *s,
+static void tcp_deliver_reply(struct dns_proxy *proxy, struct dns_tcp_session *s,
                               const uint8_t *dns_payload, size_t dns_len,
                               bool allow_tc_fallback, uint64_t now_ns,
                               dns_send_frame_cb send_cb, void *opaque) {
@@ -852,16 +977,16 @@ static void tcp_deliver_reply(struct dns_tcp_session *s,
                 }
             }
         }
-        free_tcp_session(s);
+        free_tcp_session(proxy, s);
         return;
     }
 
     if (s->upstream_fd >= 0) {
-        close(s->upstream_fd);
+        tcp_close_upstream_fd(proxy, s->upstream_fd);
         s->upstream_fd = -1;
     }
     if (!dns_payload || dns_len == 0 || dns_len > DNS_PROXY_MAX_TCP_PAYLOAD) {
-        free_tcp_session(s);
+        free_tcp_session(proxy, s);
         return;
     }
     write_be16(s->resp_buf, (uint16_t)dns_len);
@@ -872,17 +997,17 @@ static void tcp_deliver_reply(struct dns_tcp_session *s,
     s->resp_sent = 0;
     s->attempt_ns = now_ns;
     s->state = DNS_TCP_WRITE_GUEST;
-    tcp_flush_guest(s, now_ns);
+    tcp_flush_guest(proxy, s, now_ns);
 }
 
-static void tcp_deliver_error(struct dns_tcp_session *s, uint8_t rcode,
+static void tcp_deliver_error(struct dns_proxy *proxy, struct dns_tcp_session *s, uint8_t rcode,
                               uint64_t now_ns,
                               dns_send_frame_cb send_cb, void *opaque) {
     uint8_t err_dns[DNS_PROXY_MAX_UDP_PAYLOAD];
     size_t elen = dns_build_error_reply(s->query_buf + 2, s->question_end,
                                         s->guest_txid, rcode,
                                         err_dns, sizeof(err_dns));
-    tcp_deliver_reply(s, err_dns, elen, false, now_ns, send_cb, opaque);
+    tcp_deliver_reply(proxy, s, err_dns, elen, false, now_ns, send_cb, opaque);
 }
 
 static void tcp_fail_or_retry_upstream(struct dns_proxy *proxy, struct dns_tcp_session *s,
@@ -894,7 +1019,7 @@ static void tcp_fail_or_retry_upstream(struct dns_proxy *proxy, struct dns_tcp_s
         tcp_connect_resolver(proxy, s, s->resolver_index + 1, now_ns)) {
         return;
     }
-    tcp_deliver_error(s, 2 /* SERVFAIL */, now_ns, send_cb, opaque);
+    tcp_deliver_error(proxy, s, 2 /* SERVFAIL */, now_ns, send_cb, opaque);
 }
 
 static bool start_udp_tc_upgrade(struct dns_proxy *proxy, const struct dns_pending *entry,
@@ -934,7 +1059,7 @@ static bool start_udp_tc_upgrade(struct dns_proxy *proxy, const struct dns_pendi
     s->fallback_tc_len = tc_len;
 
     if (!tcp_connect_resolver(proxy, s, entry->resolver_index, now_ns)) {
-        free_tcp_session(s);
+        free_tcp_session(proxy, s);
         return false;
     }
     return true;
@@ -969,24 +1094,24 @@ static void tcp_drive_buffered(struct dns_proxy *proxy, struct dns_tcp_session *
     while (s->state == DNS_TCP_READ_GUEST) {
         if (s->guest_rx_len < 2) {
             if (s->guest_eof) {
-                free_tcp_session(s);
+                free_tcp_session(proxy, s);
             }
             return;
         }
         uint16_t msg_len = read_be16(s->guest_rx_buf);
         if (msg_len < 12 || msg_len > DNS_PROXY_MAX_UDP_PAYLOAD) {
-            free_tcp_session(s);
+            free_tcp_session(proxy, s);
             return;
         }
         size_t frame_len = 2 + (size_t)msg_len;
         if (s->guest_rx_len < frame_len) {
             if (s->guest_eof) {
-                free_tcp_session(s);
+                free_tcp_session(proxy, s);
             }
             return;
         }
         if (s->queries_served >= DNS_PROXY_TCP_MAX_QUERIES) {
-            free_tcp_session(s);
+            free_tcp_session(proxy, s);
             return;
         }
 
@@ -1006,7 +1131,7 @@ static void tcp_drive_buffered(struct dns_proxy *proxy, struct dns_tcp_session *
         enum dns_query_verdict verdict =
             dns_validate_query(s->query_buf + 2, msg_len, host_nets, &parsed);
         if (verdict == DNS_QUERY_DROP) {
-            free_tcp_session(s);
+            free_tcp_session(proxy, s);
             return;
         }
         s->guest_txid = parsed.txid;
@@ -1014,13 +1139,13 @@ static void tcp_drive_buffered(struct dns_proxy *proxy, struct dns_tcp_session *
 
         if (verdict == DNS_QUERY_NXDOMAIN || verdict == DNS_QUERY_REFUSED) {
             uint8_t rcode = (verdict == DNS_QUERY_NXDOMAIN) ? 3 : 5;
-            tcp_deliver_error(s, rcode, now_ns, NULL, NULL);
+            tcp_deliver_error(proxy, s, rcode, now_ns, NULL, NULL);
             continue;
         }
 
         dns_proxy_maybe_reload_resolvers(proxy, now_ns);
         if (proxy->resolver_count == 0 || !tcp_connect_resolver(proxy, s, 0, now_ns)) {
-            tcp_deliver_error(s, 2 /* SERVFAIL */, now_ns, NULL, NULL);
+            tcp_deliver_error(proxy, s, 2 /* SERVFAIL */, now_ns, NULL, NULL);
             continue;
         }
         return;
@@ -1035,7 +1160,7 @@ void dns_proxy_tcp_handle_guest(struct dns_proxy *proxy, size_t slot,
     }
     struct dns_tcp_session *s = &proxy->tcp_sessions[slot];
     if (s->state == DNS_TCP_WRITE_GUEST) {
-        tcp_flush_guest(s, now_ns);
+        tcp_flush_guest(proxy, s, now_ns);
         if (s->state != DNS_TCP_READ_GUEST) {
             return;
         }
@@ -1058,7 +1183,7 @@ void dns_proxy_tcp_handle_guest(struct dns_proxy *proxy, size_t slot,
             break;
         }
         if (n < 0) {
-            free_tcp_session(s);
+            free_tcp_session(proxy, s);
             return;
         }
         s->guest_rx_len += (size_t)n;
@@ -1134,7 +1259,7 @@ void dns_proxy_tcp_handle_upstream(struct dns_proxy *proxy, size_t slot,
         if (s->resp_got == 2 && s->resp_need == 0) {
             uint16_t resp_len = read_be16(s->resp_buf);
             if (resp_len < 12 || resp_len > DNS_PROXY_MAX_TCP_PAYLOAD) {
-                tcp_deliver_error(s, 5 /* REFUSED */, now_ns, send_cb, opaque);
+                tcp_deliver_error(proxy, s, 5 /* REFUSED */, now_ns, send_cb, opaque);
                 if (!s->udp_upgrade && s->state == DNS_TCP_READ_GUEST) {
                     tcp_drive_buffered(proxy, s, now_ns, host_nets);
                 }
@@ -1162,13 +1287,13 @@ void dns_proxy_tcp_handle_upstream(struct dns_proxy *proxy, size_t slot,
     }
     write_be16(dns, s->guest_txid);
     if (!dns_response_is_allowed(dns, dns_len, s->query_buf + 2, s->question_end, host_nets)) {
-        tcp_deliver_error(s, 5 /* REFUSED */, now_ns, send_cb, opaque);
+        tcp_deliver_error(proxy, s, 5 /* REFUSED */, now_ns, send_cb, opaque);
         if (!s->udp_upgrade && s->state == DNS_TCP_READ_GUEST) {
             tcp_drive_buffered(proxy, s, now_ns, host_nets);
         }
         return;
     }
-    tcp_deliver_reply(s, dns, dns_len, true, now_ns, send_cb, opaque);
+    tcp_deliver_reply(proxy, s, dns, dns_len, true, now_ns, send_cb, opaque);
     if (!s->udp_upgrade && s->state == DNS_TCP_READ_GUEST) {
         tcp_drive_buffered(proxy, s, now_ns, host_nets);
     }
@@ -1282,12 +1407,12 @@ void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
         } else if (s->state == DNS_TCP_READ_GUEST) {
             if (now_ns >= s->idle_since_ns &&
                 now_ns - s->idle_since_ns >= DNS_PROXY_TCP_IDLE_TIMEOUT_NS) {
-                free_tcp_session(s);
+                free_tcp_session(proxy, s);
             }
         } else if (s->state == DNS_TCP_WRITE_GUEST) {
             if (now_ns >= s->attempt_ns &&
                 now_ns - s->attempt_ns >= DNS_PROXY_TIMEOUT_NS) {
-                free_tcp_session(s);
+                free_tcp_session(proxy, s);
             }
         }
     }

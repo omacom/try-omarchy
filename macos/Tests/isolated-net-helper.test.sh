@@ -39,12 +39,18 @@ cat >"$scratch/sandbox_probe.c" <<'C'
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+static void *noop_thread(void *arg) {
+    *(int *)arg = 1;
+    return NULL;
+}
 
 static int expect_eperm(const char *label, int rc) {
     if (rc >= 0) {
@@ -173,6 +179,15 @@ int main(int argc, char **argv) {
             strlcpy(un.sun_path, unix_sock, sizeof(un.sun_path));
             failures += expect_eperm("isolated-net connect(unix_sock)", connect(us, (struct sockaddr *)&un, sizeof(un)));
             close(us);
+        }
+
+        /* isolated-net MUST be able to spawn worker threads for async TCP close. */
+        int ran = 0;
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, noop_thread, &ran) != 0 ||
+            pthread_join(tid, NULL) != 0 || ran != 1) {
+            fprintf(stderr, "sandbox-probe FAIL: isolated-net pthread_create failed\n");
+            failures++;
         }
     }
 
