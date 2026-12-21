@@ -23,6 +23,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import queue
 import shutil
@@ -285,6 +286,7 @@ expected = {
     "OMARCHY_QEMU_GPU_IMMERSIVE": "1",
     "OMARCHY_QEMU_GPU_DISPLAYS": "0",
     "OMARCHY_QEMU_GPU_VIDEO": "0",
+    "OMARCHY_QEMU_GPU_VULKAN": "0",
 }
 for key, value in expected.items():
     if environment.get(key) != value:
@@ -302,7 +304,8 @@ if {"qmp": "system_powerdown"} not in entries:
 settings = vm / "settings.json"
 settings.write_text(json.dumps({"schemaVersion": 1, "settings": {
     "fullscreenPreferences": {"schemaVersion": 1, "isImmersive": False, "usesNotch": True},
-    "videoAccelerationPreferences": {"schemaVersion": 1, "isEnabled": True}}}))
+    "videoAccelerationPreferences": {"schemaVersion": 1, "isEnabled": True},
+    "vulkanAccelerationPreferences": {"schemaVersion": 1, "isEnabled": True}}}))
 settings.chmod(0o600)
 run = RunMode(configuration)
 run.until("ready")
@@ -317,8 +320,29 @@ if entries[0]["environment"].get("OMARCHY_QEMU_GPU_IMMERSIVE") != "0":
     fail("the stored Immersive Mode setting did not reach the launcher")
 if entries[0]["environment"].get("OMARCHY_QEMU_GPU_VIDEO") != "1":
     fail("the stored Video Acceleration setting did not reach the launcher")
+if entries[0]["environment"].get("OMARCHY_QEMU_GPU_VULKAN") != "0":
+    fail("Vulkan Acceleration enabled without bundled KosmicKrisp in the kit")
 if {"qmp": "system_powerdown"} not in entries:
     fail(f"the end of input did not reach QMP: {entries}")
+
+# Once the kit carries the KosmicKrisp runtime files, macOS 26+ honors the stored preference.
+for rel in ("Resources/runtime/lib/libvulkan.1.dylib",
+            "Resources/runtime/lib/libvulkan_kosmickrisp.dylib",
+            "Resources/runtime/share/vulkan/icd.d/kosmickrisp_mesa_icd.json"):
+    target = contents / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("fixture\n")
+run = RunMode(configuration)
+run.until("ready")
+run.send("shutdown")
+run.until("exited")
+run.process.wait(timeout=10)
+entries = launcher_log()
+macos_major = int(platform.mac_ver()[0].split(".")[0])
+expected_vulkan = "1" if macos_major >= 26 else "0"
+if entries[0]["environment"].get("OMARCHY_QEMU_GPU_VULKAN") != expected_vulkan:
+    fail(f"Vulkan Acceleration gave {entries[0]['environment'].get('OMARCHY_QEMU_GPU_VULKAN')!r}, expected {expected_vulkan!r}")
+shutil.rmtree(contents / "Resources/runtime")
 
 # A stored bridged choice that cannot start says so in a notice, then starts
 # with shared networking. A kit asks the daemon its embedding app registered,

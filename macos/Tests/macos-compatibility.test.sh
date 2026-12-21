@@ -63,6 +63,23 @@ EOF
 
 "$verifier" "$fixture_root" >/dev/null
 
+# KosmicKrisp is dlopen-only on macOS 26+ (Metal 4), so 26.0 is permitted
+# for libvulkan_kosmickrisp.dylib alone while 26.1 is still rejected.
+# Stamp LC_BUILD_VERSION with vtool so the test works on macOS 15 SDKs too.
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -x c - \
+  -o "$test_root/kosmickrisp-base.dylib" <<'EOF'
+int kosmickrisp_stub(void) { return 0; }
+EOF
+vtool -set-build-version macos 26.0 26.0 -replace \
+  -output "$fixture_root/nested/libvulkan_kosmickrisp.dylib" \
+  "$test_root/kosmickrisp-base.dylib"
+"$verifier" "$fixture_root" >/dev/null
+vtool -set-build-version macos 26.1 26.1 -replace \
+  -output "$fixture_root/nested/libvulkan_kosmickrisp.dylib" \
+  "$test_root/kosmickrisp-base.dylib"
+assert_fails_with 'requires macOS 26.1; the release minimum is 26.0' "$verifier" "$fixture_root"
+rm -f "$fixture_root/nested/libvulkan_kosmickrisp.dylib"
+
 clang -arch arm64 -mmacosx-version-min=15.1 -x c - \
   -o "$fixture_root/nested/too-new" <<'EOF'
 int main(void) { return 0; }

@@ -28,8 +28,11 @@ def run_test(name, implementation):
     link_args = sys.argv[3:]
     if link_args[:1] == ["--"]:
         link_args = link_args[1:]
+    test_source = Path(__file__).with_name(name + ".m")
+    if not test_source.exists():
+        test_source = Path(__file__).with_name(name + ".c")
     subprocess.run([command[0], *flags, "-I" + str(source),
-                    str(Path(__file__).with_name(name + ".c")),
+                    str(test_source),
                     str(build / "src/libvirgl.a"), str(build / "src/gallium/libgallium.a"),
                     str(build / "src/mesa/libmesa.a"), *link_args, "-o", str(binary)],
                    cwd=directory, check=True)
@@ -42,3 +45,5 @@ run_test("test-capability-bits", "vrend_renderer.c")
 run_test("test-videotoolbox-video", "vrend_renderer.c")
 run_test("test-tex-swizzle-writemask", "vrend_shader.c")
 run_test("test-2d-view-array-sampler", "vrend_shader.c")
+run_test("test-venus-darwin", "vrend_metal.m")
+run_test("test-venus-sockets", "render_socket.c")

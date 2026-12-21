@@ -288,6 +288,10 @@ not sleep/wake, physical audio, or long-session certification.
 
 By default (`OMARCHY_QEMU_GPU_VIDEO=0`), the guest VA-API device (`/dev/dri/renderD128`) exposes only `VAProfileNone` with no codec profiles, so video decoding and encoding run on the CPU. Enabling the Beta **Video Acceleration** setting (`OMARCHY_QEMU_GPU_VIDEO=1`) forwards guest H.264 and HEVC VA-API decoding and encoding through macOS VideoToolbox. Playback CPU, dropped frames, and battery cost need separate measurements.
 
+### Vulkan GPU acceleration
+
+By default (`OMARCHY_QEMU_GPU_VULKAN=0`), guest Vulkan is disabled. Enabling the Beta **Vulkan GPU** setting (`OMARCHY_QEMU_GPU_VULKAN=1`, macOS 26 and newer) forwards guest Vulkan graphics and compute commands through virtio-gpu Venus to the bundled Mesa KosmicKrisp driver on Apple Silicon. See [Vulkan GPU acceleration](vulkan-venus.md).
+
 ### Verification and remaining work
 
 - `OMARCHY_RUNTIME_BUILD_JOBS=2 nice -n 10 make runtime`: passed; shader/blend

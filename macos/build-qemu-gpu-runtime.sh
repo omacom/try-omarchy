@@ -96,6 +96,10 @@ guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
 host_shortcuts_patch="$native_dir/patches/qemu-cocoa-host-shortcuts.patch"
 release_key_patch="$native_dir/patches/qemu-cocoa-release-key.patch"
 virgl_video_patch="$native_dir/patches/qemu-virgl-video.patch"
+hvf_blob_subregion_patch="$native_dir/patches/qemu-hvf-virgl-blob-subregion.patch"
+virtio_gpu_blob_alignment_patch="$native_dir/patches/qemu-virtio-gpu-blob-alignment.patch"
+virtio_gpu_mapping_entries_patch="$native_dir/patches/qemu-virtio-gpu-mapping-entries.patch"
+virt_small_high_window_patch="$native_dir/patches/qemu-virt-small-high-window.patch"
 side_buttons_patch="$native_dir/patches/qemu-cocoa-side-buttons.patch"
 virgl_native_patch="$native_dir/patches/virgl-native-opengl.patch"
 virgl_upload_flush_patch="$native_dir/patches/virgl-ctx0-upload-flush.patch"
@@ -103,6 +107,15 @@ virgl_core_profile_bit_patch="$native_dir/patches/virgl-core-profile-bit.patch"
 virgl_videotoolbox_patch="$native_dir/patches/virgl-videotoolbox.patch"
 virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writemask.patch"
 virgl_2d_view_array_sampler_patch="$native_dir/patches/virgl-2d-view-array-sampler.patch"
+virgl_venus_in_process_patch="$native_dir/patches/virgl-darwin-venus-in-process.patch"
+virgl_stream_sockets_patch="$native_dir/patches/virgl-darwin-stream-sockets.patch"
+virgl_thread_sync_patch="$native_dir/patches/virgl-darwin-thread-sync.patch"
+virgl_venus_metal_patch="$native_dir/patches/virgl-darwin-venus-metal.patch"
+virgl_vulkan_beside_patch="$native_dir/patches/virgl-darwin-vulkan-beside.patch"
+virgl_lost_context_fences_patch="$native_dir/patches/virgl-venus-lost-context-fences.patch"
+virgl_set_type_without_egl_patch="$native_dir/patches/virgl-set-type-without-egl.patch"
+virgl_venus_guest_safety_patch="$native_dir/patches/virgl-venus-guest-safety.patch"
+mesa_kosmickrisp_align_patch="$native_dir/patches/mesa-kosmickrisp-shared-align.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
 pinned_bottles="$native_dir/pinned-runtime-bottles.sh"
 
@@ -138,12 +151,25 @@ memory_reclaim_patch_sha256=5d422130996b99145d017d4429df660a07c757388ef7d52cba38
 mapped_sections_patch_sha256=2991378d565faeaf114bb5948bfa9ad05c39b078e4e1f4c2a674c3283800fab0
 fence_poll_patch_sha256=1ac407bdb617dfc52d004d0ebd0d07641d920f7d3a9756223c6426a207fb1499
 virgl_video_patch_sha256=d7682253994826b551cf840f66f7eca67d24feffde71a7379c9b44a1b8327911
+hvf_blob_subregion_patch_sha256=653bad60c29d33f7c5fa31ea22fb1f611193426f22d3cf4c59eb3059c3e36dd2
+virtio_gpu_blob_alignment_patch_sha256=1356a5c63f9da68d4790ab8dc20cbef35137608af71407e5fed0172d0010c03b
+virtio_gpu_mapping_entries_patch_sha256=f25c18452662c96fdeac17e862f7bb1cd4c3324ffd79c11255dc5385ae02d803
+virt_small_high_window_patch_sha256=bdb0b61b58ef9546a10a6b38f8a223d820b6c79695a960bf37efc96bbb27d8c0
 virgl_native_patch_sha256=692ed73cf88780b4c0e04c56e3cfb21cec761768dea909d755624e07d82fc60c
 virgl_upload_flush_patch_sha256=e5de1617bfeeb2e0ea0fa5cc5c4192f34c896c86efc51e0f68cfa14057afcac0
 virgl_core_profile_bit_patch_sha256=4a701285eaa7c1139167369bd9574d8cbb9ed477c165ec420d5f431f03dc672d
 virgl_videotoolbox_patch_sha256=1bd8c112f066c090c6a99f36ed3db55024969afb1e63028954fc8cf583ab3933
 virgl_tex_swizzle_writemask_patch_sha256=61cf6727b69e9ccd59ecbea41542980052e9ac82bb8acfdc4c096d839f232852
 virgl_2d_view_array_sampler_patch_sha256=2422b4e93420163df8e8e11047b950bbfae58bdd81a73946aff80fb592ae3984
+virgl_venus_in_process_patch_sha256=f4fbc16fecfc7d092112b3a5c53cbfe9fb22ebbc36719acd1e6a2dca361fff05
+virgl_stream_sockets_patch_sha256=1a9d153af03d8fd503a72ce9f78ee1b887ba3161038d603a07d67f536a24a92a
+virgl_thread_sync_patch_sha256=860e033b583ce4e89ec1ff5e45e928a7903c937fcea4bc67ce7e586b4d0c692a
+virgl_venus_metal_patch_sha256=44701d9ad3b85ccb2f92c0dcb12b3afd9867bf42379b3db7d9640b4b5141dff3
+virgl_vulkan_beside_patch_sha256=505d6fea29d6bdd5fa80b9284b8a0d37ee2dd1c2a268744b251b5ba6e7cef296
+virgl_lost_context_fences_patch_sha256=16768a284c55e86910b9843618349c6a9ca9ca2585a3bc8370e821453485839f
+virgl_set_type_without_egl_patch_sha256=46c26ba0dc039519815b070c5d2509ea76014c0a4c0db3d01825a7560f0c820c
+virgl_venus_guest_safety_patch_sha256=a5620ffa7c724a0f8cd20f12f632f3ae34e2178c077f00ad1d9c7bd6e00da0ed
+mesa_kosmickrisp_align_patch_sha256=759e0537647320e5ef9ee456e17bc13b6dd1a8e58800d23b23554eea3eab19ba
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
 usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa47373b00ae697ec
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
@@ -238,6 +264,21 @@ epoxy_archive_name=libepoxy-1.0.5.arm64_sequoia.bottle.tar.gz
 epoxy_url="https://github.com/startergo/homebrew-libepoxy/releases/download/v1.0.5/$epoxy_archive_name"
 epoxy_sha256=109384a1d37edf207a9b9f3d8950710c00767635b3c7ff295e3af83611876ef2
 
+# Mesa 26.3.2 KosmicKrisp Vulkan driver (Metal 4, built when SDK >= 26).
+mesa_version=26.3.2
+mesa_root="mesa-$mesa_version"
+mesa_archive_name="$mesa_root.tar.xz"
+mesa_url="https://archive.mesa3d.org/$mesa_archive_name"
+mesa_sha256=a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+mako_archive_name=mako-1.4.3-py3-none-any.whl
+mako_url="https://files.pythonhosted.org/packages/6d/a0/053d6af3e8f871e0073b4a36732d9e65be77a72e5434c31b94f6af78a6bb/$mako_archive_name"
+mako_sha256=723296007c870bfd6b3f0c3230dba7198096e5269297ebf5e4eff9e7ffa39d4f
+markupsafe_root=markupsafe-3.0.4
+markupsafe_archive_name="$markupsafe_root.tar.gz"
+markupsafe_url="https://files.pythonhosted.org/packages/38/9b/e422a865e1d5d57d0e509b4e0bf1c1a70a7f6382c29a5aa428df994c8bc8/$markupsafe_archive_name"
+markupsafe_sha256=2e9ad7dd851bf45fab9f75cbff4cb493fee9979e8d8c7c9c3ee119022518edd6
+kosmickrisp_deployment_target=26.0
+
 die() {
   echo "qemu-source-build: $*" >&2
   exit 1
@@ -254,8 +295,8 @@ log() {
 # shellcheck source=macos/pinned-runtime-bottles.sh
 source "$pinned_bottles"
 
-for tool in awk bash chmod curl ditto file grep install mkdir mktemp patch \
-  pkg-config python3 rm sed shasum sw_vers tar uname; do
+for tool in awk bash chmod codesign curl ditto file grep install install_name_tool mkdir mktemp otool patch \
+  pkg-config python3 rm sed shasum sw_vers tar uname xcrun; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool is unavailable: $tool"
 done
 
@@ -264,6 +305,13 @@ done
 macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
 [[ $macos_major =~ ^[0-9]+$ ]] || die "could not determine the macOS version"
 ((macos_major >= 15)) || die "the pinned GPU bottles require macOS 15 or newer"
+sdk_version=$(xcrun --sdk macosx --show-sdk-version) || die "could not determine the macOS SDK version"
+sdk_major=${sdk_version%%.*}
+[[ $sdk_major =~ ^[0-9]+$ ]] || die "could not parse macOS SDK version: $sdk_version"
+build_kosmickrisp=0
+if ((sdk_major >= 26)); then
+  build_kosmickrisp=1
+fi
 [[ -f $identity_patch && ! -L $identity_patch ]] || \
   die "missing Cocoa product-identity patch: $identity_patch"
 [[ -f $display_patch && ! -L $display_patch ]] || \
@@ -332,12 +380,38 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing Cocoa release-key patch: $release_key_patch"
 [[ -f $virgl_video_patch && ! -L $virgl_video_patch ]] || \
   die "missing VirGL video acceleration patch: $virgl_video_patch"
+[[ -f $hvf_blob_subregion_patch && ! -L $hvf_blob_subregion_patch ]] || \
+  die "missing HVF VirGL blob subregion patch: $hvf_blob_subregion_patch"
+[[ -f $virtio_gpu_blob_alignment_patch && ! -L $virtio_gpu_blob_alignment_patch ]] || \
+  die "missing virtio-gpu blob alignment patch: $virtio_gpu_blob_alignment_patch"
+[[ -f $virtio_gpu_mapping_entries_patch && ! -L $virtio_gpu_mapping_entries_patch ]] || \
+  die "missing virtio-gpu mapping entries patch: $virtio_gpu_mapping_entries_patch"
+[[ -f $virt_small_high_window_patch && ! -L $virt_small_high_window_patch ]] || \
+  die "missing ARM virt small high-window patch: $virt_small_high_window_patch"
 [[ -f $virgl_videotoolbox_patch && ! -L $virgl_videotoolbox_patch ]] || \
   die "missing VideoToolbox video acceleration patch: $virgl_videotoolbox_patch"
 [[ -f $virgl_tex_swizzle_writemask_patch && ! -L $virgl_tex_swizzle_writemask_patch ]] || \
   die "missing TEX swizzle writemask patch: $virgl_tex_swizzle_writemask_patch"
 [[ -f $virgl_2d_view_array_sampler_patch && ! -L $virgl_2d_view_array_sampler_patch ]] || \
   die "missing 2D view array sampler patch: $virgl_2d_view_array_sampler_patch"
+[[ -f $virgl_venus_in_process_patch && ! -L $virgl_venus_in_process_patch ]] || \
+  die "missing VirGL Darwin Venus in-process patch: $virgl_venus_in_process_patch"
+[[ -f $virgl_stream_sockets_patch && ! -L $virgl_stream_sockets_patch ]] || \
+  die "missing VirGL Darwin stream-sockets patch: $virgl_stream_sockets_patch"
+[[ -f $virgl_thread_sync_patch && ! -L $virgl_thread_sync_patch ]] || \
+  die "missing VirGL Darwin thread-sync patch: $virgl_thread_sync_patch"
+[[ -f $virgl_venus_metal_patch && ! -L $virgl_venus_metal_patch ]] || \
+  die "missing VirGL Darwin Venus Metal patch: $virgl_venus_metal_patch"
+[[ -f $virgl_vulkan_beside_patch && ! -L $virgl_vulkan_beside_patch ]] || \
+  die "missing VirGL Darwin Vulkan loader patch: $virgl_vulkan_beside_patch"
+[[ -f $virgl_lost_context_fences_patch && ! -L $virgl_lost_context_fences_patch ]] || \
+  die "missing VirGL Venus lost-context fence patch: $virgl_lost_context_fences_patch"
+[[ -f $virgl_set_type_without_egl_patch && ! -L $virgl_set_type_without_egl_patch ]] || \
+  die "missing VirGL set-type without EGL patch: $virgl_set_type_without_egl_patch"
+[[ -f $virgl_venus_guest_safety_patch && ! -L $virgl_venus_guest_safety_patch ]] || \
+  die "missing VirGL Venus guest safety patch: $virgl_venus_guest_safety_patch"
+[[ -f $mesa_kosmickrisp_align_patch && ! -L $mesa_kosmickrisp_align_patch ]] || \
+  die "missing Mesa KosmicKrisp shared-memory alignment patch: $mesa_kosmickrisp_align_patch"
 [[ -f $side_buttons_patch && ! -L $side_buttons_patch ]] || \
   die "missing Cocoa side-buttons patch: $side_buttons_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
@@ -438,9 +512,13 @@ validate_tar_root() {
   local archive=$2
   local expected_root=$3
   local listing=$4
+  local tar_flag=-tzf
   local member
 
-  tar -tzf "$archive" >"$listing" || die "$label is not a readable gzip tar archive"
+  if [[ $archive == *.tar.xz ]]; then
+    tar_flag=-tJf
+  fi
+  tar "$tar_flag" "$archive" >"$listing" || die "$label is not a readable tar archive"
   [[ -s $listing ]] || die "$label archive is empty"
   while IFS= read -r member; do
     member=${member#./}
@@ -584,6 +662,14 @@ verify_file_sha "Try Omarchy Darwin GPU fence polling patch" \
   "$fence_poll_patch" "$fence_poll_patch_sha256"
 verify_file_sha "Try Omarchy VirGL video acceleration patch" \
   "$virgl_video_patch" "$virgl_video_patch_sha256"
+verify_file_sha "Try Omarchy HVF VirGL blob subregion patch" \
+  "$hvf_blob_subregion_patch" "$hvf_blob_subregion_patch_sha256"
+verify_file_sha "Try Omarchy virtio-gpu blob alignment patch" \
+  "$virtio_gpu_blob_alignment_patch" "$virtio_gpu_blob_alignment_patch_sha256"
+verify_file_sha "Try Omarchy virtio-gpu mapping entries patch" \
+  "$virtio_gpu_mapping_entries_patch" "$virtio_gpu_mapping_entries_patch_sha256"
+verify_file_sha "Try Omarchy ARM virt small high-window patch" \
+  "$virt_small_high_window_patch" "$virt_small_high_window_patch_sha256"
 verify_file_sha "Try Omarchy Darwin strchrnul compatibility patch" \
   "$strchrnul_patch" "$strchrnul_patch_sha256"
 verify_file_sha "Try Omarchy USB exact-bus patch" \
@@ -637,6 +723,10 @@ patch -d "$source_dir" -p1 -f -i "$memory_reclaim_patch"
 patch -d "$source_dir" -p1 -f -i "$mapped_sections_patch"
 patch -d "$source_dir" -p1 -f -i "$fence_poll_patch"
 patch -d "$source_dir" -p1 -f -i "$virgl_video_patch"
+patch -d "$source_dir" -p1 -f -i "$hvf_blob_subregion_patch"
+patch -d "$source_dir" -p1 -f -i "$virtio_gpu_blob_alignment_patch"
+patch -d "$source_dir" -p1 -f -i "$virtio_gpu_mapping_entries_patch"
+patch -d "$source_dir" -p1 -f -i "$virt_small_high_window_patch"
 patch -d "$source_dir" -p1 -f -i "$pinch_patch"
 patch -d "$source_dir" -p1 -f -i "$precise_scroll_patch"
 patch -d "$source_dir" -p1 -f -i "$iso_swap_patch"
@@ -783,6 +873,22 @@ verify_file_sha "TEX swizzle writemask patch" "$virgl_tex_swizzle_writemask_patc
 patch -d "$virgl_source" -p1 -f -i "$virgl_tex_swizzle_writemask_patch"
 verify_file_sha "2D view array sampler patch" "$virgl_2d_view_array_sampler_patch" "$virgl_2d_view_array_sampler_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_2d_view_array_sampler_patch"
+verify_file_sha "Darwin Venus in-process patch" "$virgl_venus_in_process_patch" "$virgl_venus_in_process_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_venus_in_process_patch"
+verify_file_sha "Darwin stream-sockets patch" "$virgl_stream_sockets_patch" "$virgl_stream_sockets_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_stream_sockets_patch"
+verify_file_sha "Darwin thread-sync patch" "$virgl_thread_sync_patch" "$virgl_thread_sync_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_thread_sync_patch"
+verify_file_sha "Darwin Venus Metal patch" "$virgl_venus_metal_patch" "$virgl_venus_metal_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_venus_metal_patch"
+verify_file_sha "Darwin Vulkan loader patch" "$virgl_vulkan_beside_patch" "$virgl_vulkan_beside_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_vulkan_beside_patch"
+verify_file_sha "Venus lost-context fence patch" "$virgl_lost_context_fences_patch" "$virgl_lost_context_fences_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_lost_context_fences_patch"
+verify_file_sha "Set-type without EGL patch" "$virgl_set_type_without_egl_patch" "$virgl_set_type_without_egl_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_set_type_without_egl_patch"
+verify_file_sha "Venus guest safety patch" "$virgl_venus_guest_safety_patch" "$virgl_venus_guest_safety_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_venus_guest_safety_patch"
 virgl_build="$virgl_source/build"
 meson="$tool_root/$meson_root/meson.py"
 # Optimize the graphics command path while retaining assertions and diagnostics.
@@ -796,14 +902,14 @@ env MACOSX_DEPLOYMENT_TARGET="$macos_deployment_target" \
   LDFLAGS="-mmacosx-version-min=$macos_deployment_target -Wl,-headerpad_max_install_names" \
   python3 "$meson" setup "$virgl_build" "$virgl_source" \
     --prefix="$virgl_root" --libdir=lib --buildtype=debugoptimized -Db_ndebug=false --wrap-mode=nodownload \
-    -Ddrm-renderers=[] -Dvenus=true -Dtests=false -Dvideo=true -Dtracing=none
+    -Ddrm-renderers=[] -Dvenus=true -Drender-server-worker=thread -Dtests=false -Dvideo=true -Dtracing=none
 "$ninja" ${ninja_jobs[@]+"${ninja_jobs[@]}"} -C "$virgl_build"
 # These test the actual shader generator and blend-state transitions, without a VM.
 env DYLD_LIBRARY_PATH="$private_libraries" \
   python3 "$virgl_tap/tests/run-driver-regressions.py" \
     "$virgl_build" "$work_dir/virgl-regressions" -- \
     "-L$epoxy_root/lib" -lepoxy \
-    -framework Metal -framework CoreFoundation \
+    -framework Metal -framework Foundation -framework CoreFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework OpenGL \
     -lobjc \
     "-Wl,-rpath,$epoxy_root/lib" "-Wl,-rpath,$angle_root/lib"
@@ -816,7 +922,7 @@ env DYLD_LIBRARY_PATH="$private_libraries" OMARCHY_REQUIRE_VT="${require_vt:-0}"
   python3 "$native_dir/Tests/virgl/run-regressions.py" \
     "$virgl_build" "$work_dir/virgl-regressions" -- \
     "-L$epoxy_root/lib" -lepoxy \
-    -framework Metal -framework CoreFoundation \
+    -framework Metal -framework Foundation -framework CoreFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework OpenGL \
     -lobjc \
     "-Wl,-rpath,$epoxy_root/lib" "-Wl,-rpath,$angle_root/lib"
@@ -933,11 +1039,207 @@ description=$(file -b "$qemu_binary")
 [[ $description == *Mach-O* && $description == *arm64* ]] || \
   die "source build did not produce an arm64 Mach-O QEMU binary"
 
+kosmickrisp_args=()
+if ((build_kosmickrisp)); then
+  log "Building Mesa $mesa_version KosmicKrisp Vulkan driver for macOS $kosmickrisp_deployment_target (SDK $sdk_version)"
+  kk_work="$work_dir/kosmickrisp"
+  kk_deps="$kk_work/deps"
+  kk_pylib="$kk_work/pylib"
+  kk_bin="$kk_work/bin"
+  kk_source_parent="$kk_work/source"
+  mkdir -p "$kk_deps" "$kk_pylib" "$kk_bin" "$kk_source_parent"
+
+  mesa_archive="$archive_dir/$mesa_archive_name"
+  mako_archive="$archive_dir/$mako_archive_name"
+  markupsafe_archive="$archive_dir/$markupsafe_archive_name"
+  obtain_and_verify "Mesa $mesa_version" "$mesa_url" "$mesa_sha256" "$mesa_archive"
+  obtain_and_verify "Mako" "$mako_url" "$mako_sha256" "$mako_archive"
+  obtain_and_verify "MarkupSafe" "$markupsafe_url" "$markupsafe_sha256" "$markupsafe_archive"
+  validate_tar_root "Mesa $mesa_version" "$mesa_archive" "$mesa_root" "$listing_dir/mesa.txt"
+  validate_tar_root "MarkupSafe" "$markupsafe_archive" "$markupsafe_root" "$listing_dir/markupsafe.txt"
+
+  while IFS=$'\t' read -r formula version archive_name archive_root archive_sha; do
+    kk_archive="$archive_dir/$archive_name"
+    pinned_bottle_obtain \
+      "$formula" "$formula $version" "$archive_sha" "$kk_archive" "$archive_cache"
+    ignored_symlink=
+    if [[ $formula == llvm ]]; then
+      ignored_symlink="$archive_root/etc/clang"
+    fi
+    pinned_bottle_validate_archive \
+      "$formula $version" "$kk_archive" "$archive_root" "$ignored_symlink"
+    if [[ -n $ignored_symlink ]]; then
+      tar -xzf "$kk_archive" --exclude "$ignored_symlink" -C "$kk_deps"
+    else
+      tar -xzf "$kk_archive" -C "$kk_deps"
+    fi
+  done < <(pinned_kosmickrisp_build_bottle_manifest)
+
+  kk_llvm="$kk_deps/$PINNED_KK_LLVM_ROOT"
+  kk_spirv_llvm="$kk_deps/$PINNED_KK_SPIRV_LLVM_ROOT"
+  kk_spirv_tools="$kk_deps/$PINNED_KK_SPIRV_TOOLS_ROOT"
+  kk_bison="$kk_deps/$PINNED_KK_BISON_ROOT"
+  kk_z3="$kk_deps/$PINNED_KK_Z3_ROOT"
+  kk_zstd="$kk_deps/$PINNED_KK_ZSTD_ROOT"
+
+  sed -i '' "s|@@HOMEBREW_CELLAR@@/$PINNED_KK_SPIRV_LLVM_ROOT|$kk_spirv_llvm|g" \
+    "$kk_spirv_llvm/lib/pkgconfig/LLVMSPIRVLib.pc"
+  for pc_file in "$kk_spirv_tools"/lib/pkgconfig/*.pc; do
+    sed -i '' "s|@@HOMEBREW_CELLAR@@/$PINNED_KK_SPIRV_TOOLS_ROOT|$kk_spirv_tools|g" "$pc_file"
+  done
+
+  tar -xzf "$markupsafe_archive" -C "$kk_work"
+  ditto -x -k "$mako_archive" "$kk_pylib"
+  ditto -x -k "$packaging_archive" "$kk_pylib"
+  cp -R "$tool_root/$pyyaml_root/lib/yaml" "$kk_pylib/"
+  cp -R "$kk_work/$markupsafe_root/src/markupsafe" "$kk_pylib/"
+
+  cat >"$kk_bin/llvm-config" <<EOF
+#!/bin/bash
+exec env DYLD_LIBRARY_PATH="$kk_llvm/lib:$kk_z3/lib:$kk_zstd/lib" \
+  "$kk_llvm/bin/llvm-config" "\$@" | \
+  sed -e "s|@@HOMEBREW_CELLAR@@/$PINNED_KK_LLVM_ROOT|$kk_llvm|g" \
+      -e "s|/opt/homebrew/Cellar/$PINNED_KK_LLVM_ROOT|$kk_llvm|g" \
+      -e "s|/opt/homebrew/opt/llvm|$kk_llvm|g" \
+      -e "s|/opt/homebrew/opt/zstd|$kk_zstd|g" \
+      -e "s|/opt/homebrew/opt/z3|$kk_z3|g"
+EOF
+  chmod 0755 "$kk_bin/llvm-config"
+  cat >"$kk_bin/bison" <<EOF
+#!/bin/bash
+exec env BISON_PKGDATADIR="$kk_bison/share/bison" "$kk_bison/bin/bison" "\$@"
+EOF
+  chmod 0755 "$kk_bin/bison"
+
+  for kk_lib in \
+    "$kk_llvm/lib/libLLVM.23.1.dylib" \
+    "$kk_llvm/lib/libclang-cpp.23.1.dylib" \
+    "$kk_spirv_llvm/lib/libLLVMSPIRVLib.23.1.dylib" \
+    "$kk_spirv_tools/lib/libSPIRV-Tools.dylib" \
+    "$kk_spirv_tools/lib/libSPIRV-Tools-opt.dylib" \
+    "$kk_spirv_tools/lib/libSPIRV-Tools-link.dylib" \
+    "$kk_z3/lib/libz3.5.5.0.0.dylib" \
+    "$kk_zstd/lib/libzstd.1.6.0.dylib"; do
+    [[ -f $kk_lib ]] || die "missing KosmicKrisp build library: $kk_lib"
+    chmod u+w "$kk_lib"
+    install_name_tool -id "$kk_lib" "$kk_lib"
+    while IFS= read -r kk_dep; do
+      case "$kk_dep" in
+        ""|/System/*|/usr/lib/*|"$kk_lib") continue ;;
+        *libLLVM*) install_name_tool -change "$kk_dep" "$kk_llvm/lib/libLLVM.23.1.dylib" "$kk_lib" ;;
+        *libclang-cpp*) install_name_tool -change "$kk_dep" "$kk_llvm/lib/libclang-cpp.23.1.dylib" "$kk_lib" ;;
+        *libz3*) install_name_tool -change "$kk_dep" "$kk_z3/lib/libz3.5.5.0.0.dylib" "$kk_lib" ;;
+        *libzstd*) install_name_tool -change "$kk_dep" "$kk_zstd/lib/libzstd.1.6.0.dylib" "$kk_lib" ;;
+        *libSPIRV-Tools-opt*) install_name_tool -change "$kk_dep" "$kk_spirv_tools/lib/libSPIRV-Tools-opt.dylib" "$kk_lib" ;;
+        *libSPIRV-Tools.dylib*) install_name_tool -change "$kk_dep" "$kk_spirv_tools/lib/libSPIRV-Tools.dylib" "$kk_lib" ;;
+      esac
+    done < <(otool -L "$kk_lib" | sed -n '2,$p' | awk '{ print $1 }')
+    codesign --force --sign - "$kk_lib" >/dev/null
+  done
+
+  tar -xJf "$mesa_archive" -C "$kk_source_parent"
+  mesa_source="$kk_source_parent/$mesa_root"
+  verify_file_sha "Mesa KosmicKrisp shared-memory alignment patch" \
+    "$mesa_kosmickrisp_align_patch" "$mesa_kosmickrisp_align_patch_sha256"
+  patch -d "$mesa_source" -p1 -f -i "$mesa_kosmickrisp_align_patch"
+
+  kk_prefix_map="-ffile-prefix-map=$kk_work/="
+  kk_common=(--wrap-mode=nodownload -Dgallium-drivers= -Dopengl=false
+    -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled
+    -Dvideo-codecs= -Dtools= -Dvulkan-layers= -Dbuild-tests=false -Dzstd=disabled)
+
+  log "Building Mesa mesa_clc offline shader compiler"
+  env PYTHONPATH="$kk_pylib" PYTHONNOUSERSITE=1 \
+    PATH="$kk_bin:$(dirname "$ninja"):$PATH" \
+    PKG_CONFIG_PATH= \
+    PKG_CONFIG_LIBDIR="$kk_spirv_llvm/lib/pkgconfig:$kk_spirv_tools/lib/pkgconfig" \
+    CFLAGS="$kk_prefix_map" CXXFLAGS="$kk_prefix_map" OBJCFLAGS="$kk_prefix_map" \
+    LDFLAGS="-L$kk_llvm/lib -L$kk_z3/lib -L$kk_zstd/lib -Wl,-rpath,$kk_llvm/lib -Wl,-rpath,$kk_spirv_llvm/lib -Wl,-rpath,$kk_spirv_tools/lib -Wl,-rpath,$kk_z3/lib -Wl,-rpath,$kk_zstd/lib" \
+    python3 "$meson" setup "$kk_work/build-clc" "$mesa_source" --prefix="$kk_work/clc" \
+      --buildtype=release "${kk_common[@]}" -Dplatforms= -Dvulkan-drivers= \
+      -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dmesa-clc-bundle-headers=enabled
+  env PYTHONPATH="$kk_pylib" PYTHONNOUSERSITE=1 PATH="$kk_bin:$(dirname "$ninja"):$PATH" \
+    "$ninja" ${ninja_jobs[@]+"${ninja_jobs[@]}"} -C "$kk_work/build-clc"
+  env PYTHONPATH="$kk_pylib" PYTHONNOUSERSITE=1 PATH="$kk_bin:$(dirname "$ninja"):$PATH" \
+    python3 "$meson" install -C "$kk_work/build-clc" --no-rebuild >/dev/null
+
+  log "Building libvulkan_kosmickrisp.dylib with system-only runtime dependencies"
+  env PYTHONPATH="$kk_pylib" PYTHONNOUSERSITE=1 \
+    PATH="$kk_work/clc/bin:$kk_bin:$(dirname "$ninja"):$PATH" \
+    PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR= \
+    MACOSX_DEPLOYMENT_TARGET="$kosmickrisp_deployment_target" \
+    CFLAGS="$kk_prefix_map -mmacosx-version-min=$kosmickrisp_deployment_target" \
+    CXXFLAGS="$kk_prefix_map -mmacosx-version-min=$kosmickrisp_deployment_target" \
+    OBJCFLAGS="$kk_prefix_map -mmacosx-version-min=$kosmickrisp_deployment_target" \
+    LDFLAGS="-mmacosx-version-min=$kosmickrisp_deployment_target -Wl,-headerpad_max_install_names" \
+    python3 "$meson" setup "$kk_work/build-driver" "$mesa_source" \
+      --prefix=/opt/try-omarchy-kosmickrisp --libdir=lib \
+      --buildtype=release -Db_ndebug=true "${kk_common[@]}" \
+      -Dvulkan-drivers=kosmickrisp -Dplatforms=macos -Dllvm=disabled \
+      -Dmesa-clc=system -Dspirv-tools=disabled
+  env PYTHONPATH="$kk_pylib" PYTHONNOUSERSITE=1 \
+    PATH="$kk_work/clc/bin:$kk_bin:$(dirname "$ninja"):$PATH" \
+    MACOSX_DEPLOYMENT_TARGET="$kosmickrisp_deployment_target" \
+    "$ninja" ${ninja_jobs[@]+"${ninja_jobs[@]}"} -C "$kk_work/build-driver"
+
+  kosmickrisp_binary="$kk_work/build-driver/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib"
+  [[ -f $kosmickrisp_binary && ! -L $kosmickrisp_binary ]] || \
+    die "KosmicKrisp build did not produce libvulkan_kosmickrisp.dylib"
+  while IFS= read -r kk_dep; do
+    [[ -n $kk_dep ]] || continue
+    case "$kk_dep" in
+      /System/Library/*|/usr/lib/*|@rpath/libvulkan_kosmickrisp.dylib|*/libvulkan_kosmickrisp.dylib) ;;
+      *) die "libvulkan_kosmickrisp.dylib linked unexpected non-system library: $kk_dep" ;;
+    esac
+  done < <(otool -L "$kosmickrisp_binary" | sed -n '2,$p' | awk '{ print $1 }')
+
+  kosmickrisp_icd_out="$kk_work/kosmickrisp_mesa_icd.json"
+  python3 - "$kk_work/build-driver/src/kosmickrisp/vulkan" "$kosmickrisp_icd_out" <<'PY'
+import glob, json, sys
+matches = sorted(glob.glob(sys.argv[1] + "/kosmickrisp_mesa_icd.*.json"))
+if not matches:
+    raise SystemExit("KosmicKrisp build did not emit an ICD manifest")
+data = json.load(open(matches[0], encoding="utf-8"))
+api_version = data["ICD"]["api_version"]
+out = {
+    "ICD": {
+        "api_version": api_version,
+        "library_path": "../../../lib/libvulkan_kosmickrisp.dylib",
+    },
+    "file_format_version": "1.0.0",
+}
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    json.dump(out, stream, indent=4, sort_keys=True)
+    stream.write("\n")
+PY
+
+  kosmickrisp_notice_out="$kk_work/LICENSE.mesa-kosmickrisp.txt"
+  {
+    printf 'Mesa %s KosmicKrisp Vulkan driver\n\n' "$mesa_version"
+    cat "$mesa_source/docs/license.rst"
+    for license_file in MIT Apache-2.0 BSL-1.0 SGI-B-2.0; do
+      if [[ -f $mesa_source/licenses/$license_file ]]; then
+        printf '\n--- %s ---\n\n' "$license_file"
+        cat "$mesa_source/licenses/$license_file"
+      fi
+    done
+  } >"$kosmickrisp_notice_out"
+
+  kosmickrisp_args=(
+    --source-kosmickrisp "$kosmickrisp_binary"
+    --kosmickrisp-icd "$kosmickrisp_icd_out"
+    --kosmickrisp-notice "$kosmickrisp_notice_out"
+  )
+else
+  log "Skipping KosmicKrisp Vulkan driver build (requires macOS 26+ SDK; found SDK $sdk_version)"
+fi
+
 log "Relocating, capability-gating, signing, and publishing the runtime"
 "$prepare_runtime" \
   --source-qemu "$qemu_binary" \
   --source-slirp "$slirp_root/lib/libslirp.0.dylib" \
   --source-virgl "$virgl_root/lib/libvirglrenderer.1.dylib" \
+  ${kosmickrisp_args[@]+"${kosmickrisp_args[@]}"} \
   --archive-dir "$archive_dir"
 
 log "Pinned patched runtime is ready; scratch source and archives will now be removed"

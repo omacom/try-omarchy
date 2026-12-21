@@ -188,11 +188,23 @@ class BuildCacheTests(unittest.TestCase):
         manifest = REPOSITORY / "macos/runtime-files.txt"
         expected = frozenset(manifest.read_text(encoding="ascii").splitlines())
         self.assertEqual(expected, build_cache.RUNTIME_FILES)
-        self.assertEqual(17, len(expected))
+        self.assertEqual(18, len(expected))
         self.assertIn("bin/qemu-system-aarch64", expected)
         self.assertIn("bin/zstd", expected)
         self.assertIn("lib/libSDL3.dylib", expected)
         self.assertIn("lib/libusb-1.0.0.dylib", expected)
+        self.assertIn("lib/libvulkan.1.dylib", expected)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertEqual(build_cache.runtime_expected_files(root), build_cache.RUNTIME_FILES)
+            kk = root / "lib/libvulkan_kosmickrisp.dylib"
+            kk.parent.mkdir(parents=True)
+            kk.write_bytes(b"kk")
+            self.assertEqual(
+                build_cache.runtime_expected_files(root),
+                build_cache.RUNTIME_FILES | build_cache.OPTIONAL_KOSMICKRISP_FILES,
+            )
 
         with tempfile.TemporaryDirectory() as temporary:
             invalid = Path(temporary) / "runtime-files.txt"
@@ -269,8 +281,14 @@ class BuildCacheTests(unittest.TestCase):
             initramfs.write_text("MODULES+=(virtio_gpu virtio_input)\n")
             after_initramfs = build_cache.fingerprint(root, "guest", factory)
             self.assertNotEqual(after_console, after_initramfs)
-            recipe.write_text(recipe.read_text().replace("'wf-recorder: x'", "'wf-recorder: x'\n  'mpv: y'"))
-            self.assertNotEqual(after_initramfs, build_cache.fingerprint(root, "guest", factory))
+            recipe.write_text(recipe.read_text().replace("'wf-recorder: x'", "'wf-recorder: x'\n  'vulkan-virtio: GPU (Venus)'"))
+            after_opt = build_cache.fingerprint(root, "guest", factory)
+            self.assertNotEqual(after_initramfs, after_opt)
+            self.assertIn("vulkan-virtio: GPU (Venus)", build_cache.package_dependencies(root))
+            self.assertIn("wf-recorder: x", build_cache.package_dependencies(root))
+            repo_deps = build_cache.package_dependencies(REPOSITORY)
+            self.assertIn("vulkan-virtio:", repo_deps)
+            self.assertIn("wf-recorder:", repo_deps)
 
     def test_pinned_downloads_are_kept_and_verified(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

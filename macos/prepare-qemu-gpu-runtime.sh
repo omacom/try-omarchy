@@ -4,21 +4,25 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: macos/prepare-qemu-gpu-runtime.sh --source-qemu PATH --source-slirp PATH --source-virgl PATH [--archive-dir DIR]
+Usage: macos/prepare-qemu-gpu-runtime.sh --source-qemu PATH --source-slirp PATH --source-virgl PATH [--source-kosmickrisp PATH --kosmickrisp-icd PATH --kosmickrisp-notice PATH] [--archive-dir DIR]
 
 Stage, relocate, validate, and ad-hoc sign the source-built QEMU runtime at:
   macos/.build/qemu-gpu-runtime
 
-QEMU, libslirp, and VirGL are source-built; the remaining runtime closure comes from
-checksum-pinned bottles compatible with macOS 15 or newer;
-it never reads or bundles libraries from the build machine's Homebrew prefix.
-With --archive-dir, reuse pinned archives from DIR after verifying every hash.
+QEMU, libslirp, VirGL, and (on macOS 26+ SDKs) Mesa KosmicKrisp are source-built;
+the remaining runtime closure comes from checksum-pinned bottles compatible with
+macOS 15 or newer; it never reads or bundles libraries from the build machine's
+Homebrew prefix. With --archive-dir, reuse pinned archives from DIR after
+verifying every hash.
 EOF
 }
 
 source_qemu=
 source_slirp=
 source_virgl=
+source_kosmickrisp=
+kosmickrisp_icd=
+kosmickrisp_notice=
 archive_cache=
 while (($#)); do
   case "$1" in
@@ -38,6 +42,24 @@ while (($#)); do
       (($# >= 2)) || { usage >&2; exit 64; }
       [[ -z $source_virgl ]] || { usage >&2; exit 64; }
       source_virgl=$2
+      shift 2
+      ;;
+    --source-kosmickrisp)
+      (($# >= 2)) || { usage >&2; exit 64; }
+      [[ -z $source_kosmickrisp ]] || { usage >&2; exit 64; }
+      source_kosmickrisp=$2
+      shift 2
+      ;;
+    --kosmickrisp-icd)
+      (($# >= 2)) || { usage >&2; exit 64; }
+      [[ -z $kosmickrisp_icd ]] || { usage >&2; exit 64; }
+      kosmickrisp_icd=$2
+      shift 2
+      ;;
+    --kosmickrisp-notice)
+      (($# >= 2)) || { usage >&2; exit 64; }
+      [[ -z $kosmickrisp_notice ]] || { usage >&2; exit 64; }
+      kosmickrisp_notice=$2
       shift 2
       ;;
     --archive-dir)
@@ -110,6 +132,18 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
 [[ $source_qemu == /* ]] || die "--source-qemu must be an absolute path"
 [[ -f $source_qemu && ! -L $source_qemu && -x $source_qemu ]] || \
   die "--source-qemu must name a regular executable: $source_qemu"
+has_kosmickrisp=0
+if [[ -n $source_kosmickrisp || -n $kosmickrisp_icd || -n $kosmickrisp_notice ]]; then
+  [[ -n $source_kosmickrisp && -n $kosmickrisp_icd && -n $kosmickrisp_notice ]] || \
+    die "--source-kosmickrisp, --kosmickrisp-icd, and --kosmickrisp-notice must be provided together"
+  [[ $source_kosmickrisp == /* && -f $source_kosmickrisp && ! -L $source_kosmickrisp ]] || \
+    die "--source-kosmickrisp must name an absolute regular library path"
+  [[ $kosmickrisp_icd == /* && -f $kosmickrisp_icd && ! -L $kosmickrisp_icd ]] || \
+    die "--kosmickrisp-icd must name an absolute regular JSON path"
+  [[ $kosmickrisp_notice == /* && -f $kosmickrisp_notice && ! -L $kosmickrisp_notice && -s $kosmickrisp_notice ]] || \
+    die "--kosmickrisp-notice must name an absolute non-empty license file"
+  has_kosmickrisp=1
+fi
 [[ -f $entitlements && ! -L $entitlements ]] || \
   die "missing QEMU signing entitlements: $entitlements"
 [[ -x $dependency_bundler && ! -L $dependency_bundler ]] || \
@@ -240,6 +274,14 @@ install -m 0755 "$source_virgl" \
 install -m 0755 "$extract_dir/$epoxy_member" "$staged_runtime/lib/libepoxy.0.dylib"
 install -m 0755 "$extract_dir/$egl_member" "$staged_runtime/lib/libEGL.dylib"
 install -m 0755 "$extract_dir/$gles_member" "$staged_runtime/lib/libGLESv2.dylib"
+if ((has_kosmickrisp)); then
+  install -m 0755 "$source_kosmickrisp" "$staged_runtime/lib/libvulkan_kosmickrisp.dylib"
+  mkdir -p "$staged_runtime/share/vulkan/icd.d" "$staged_runtime/share/licenses"
+  install -m 0644 "$kosmickrisp_icd" \
+    "$staged_runtime/share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+  install -m 0644 "$kosmickrisp_notice" \
+    "$staged_runtime/share/licenses/LICENSE.mesa-kosmickrisp.txt"
+fi
 
 while IFS=$'\t' read -r archive_name member destination; do
   if [[ $destination == lib/libslirp.0.dylib ]]; then
@@ -265,6 +307,15 @@ while IFS= read -r relative || [[ -n $relative ]]; do
   ((runtime_file_count += 1))
 done < "$runtime_manifest"
 ((runtime_file_count > 0)) || die "runtime file manifest is empty"
+runtime_data_files=()
+if ((has_kosmickrisp)); then
+  runtime_files[$runtime_file_count]="lib/libvulkan_kosmickrisp.dylib"
+  ((runtime_file_count += 1))
+  runtime_data_files=(
+    "share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+    "share/licenses/LICENSE.mesa-kosmickrisp.txt"
+  )
+fi
 
 runtime_images=()
 for relative in "${runtime_files[@]}"; do
@@ -297,6 +348,23 @@ is_expected_runtime_file() {
   return 1
 }
 
+is_expected_runtime_data_file() {
+  local candidate=$1
+  local expected
+  for expected in ${runtime_data_files[@]+"${runtime_data_files[@]}"}; do
+    [[ $candidate == "$expected" ]] && return 0
+  done
+  return 1
+}
+
+is_expected_runtime_dir() {
+  case "$1" in
+    bin|lib) return 0 ;;
+    share|share/vulkan|share/vulkan/icd.d|share/licenses) ((has_kosmickrisp)) && return 0 ;;
+  esac
+  return 1
+}
+
 qemu_minimum_versions() {
   otool -l "$1" | awk '
     $1 == "cmd" {
@@ -322,6 +390,7 @@ verify_runtime_tree() {
   local path
   local relative
   local actual_count=0
+  local actual_data_count=0
   local description
   local entitlements_output
   local minimum_versions
@@ -345,18 +414,38 @@ verify_runtime_tree() {
     if [[ -L $path ]]; then
       die "runtime contains an unsafe symlink: $relative"
     elif [[ -d $path ]]; then
-      [[ $relative == bin || $relative == lib ]] || \
+      is_expected_runtime_dir "$relative" || \
         die "runtime contains an unexpected directory: $relative"
     elif [[ -f $path ]]; then
-      is_expected_runtime_file "$relative" || \
+      if is_expected_runtime_file "$relative"; then
+        ((actual_count += 1))
+      elif is_expected_runtime_data_file "$relative"; then
+        ((actual_data_count += 1))
+      else
         die "runtime contains an unexpected file: $relative"
-      ((actual_count += 1))
+      fi
     else
       die "runtime contains an unsafe entry: $relative"
     fi
   done < <(find "$root" -mindepth 1 -print0)
   ((actual_count == ${#runtime_files[@]})) || \
     die "runtime file set is incomplete"
+  ((actual_data_count == ${#runtime_data_files[@]})) || \
+    die "runtime Vulkan data file set is incomplete"
+  if ((has_kosmickrisp)); then
+    python3 - "$root/share/vulkan/icd.d/kosmickrisp_mesa_icd.json" <<'PY' || \
+      die "invalid KosmicKrisp ICD manifest"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data.get("file_format_version") == "1.0.0"
+icd = data.get("ICD")
+assert isinstance(icd, dict)
+assert icd.get("library_path") == "../../../lib/libvulkan_kosmickrisp.dylib"
+assert isinstance(icd.get("api_version"), str) and icd["api_version"]
+PY
+    [[ -s "$root/share/licenses/LICENSE.mesa-kosmickrisp.txt" ]] || \
+      die "KosmicKrisp license notice is empty"
+  fi
 
   for relative in "${runtime_files[@]}"; do
     path="$root/$relative"
@@ -441,8 +530,10 @@ verify_runtime_tree() {
   done
   virgl_gpu_help=$("$qemu" -device virtio-gpu-gl-pci,help 2>&1) || \
     die "relocated QEMU could not inspect virtio-gpu-gl-pci: $virgl_gpu_help"
-  [[ $virgl_gpu_help == *'video=<bool>'* ]] || \
-    die "relocated QEMU is missing virtio-gpu-gl-pci video property"
+  for property in 'video=<bool>' 'venus=<bool>' 'blob=<bool>' 'hostmem=<size>'; do
+    [[ $virgl_gpu_help == *"$property"* ]] || \
+      die "relocated QEMU is missing virtio-gpu-gl-pci $property property"
+  done
 
   # These help queries run after accelerator initialization. Use QEMU's built-in
   # test accelerator so build verification also works on virtualized CI hosts
@@ -464,7 +555,9 @@ verify_runtime_tree() {
     'HVF free-page backing replacement failed' \
     guest_owner_uid \
     guest_owner_gid \
-    'virgl video acceleration'; do
+    'virgl video acceleration' \
+    'is not whole host pages' \
+    'highmem-mmio-size cannot be smaller than 1 GiB'; do
     LC_ALL=C grep -aFq "$marker" "$qemu" || \
       die "relocated QEMU is missing the $marker integration hook"
   done
@@ -472,6 +565,8 @@ verify_runtime_tree() {
     die "could not inspect libvirglrenderer dependencies"
   [[ $virgl_links == *VideoToolbox.framework* ]] || \
     die "relocated libvirglrenderer is not linked against VideoToolbox.framework"
+  LC_ALL=C grep -aFq 'kosmickrisp_mesa_icd.json' "$root/lib/libvirglrenderer"*.dylib || \
+    die "relocated libvirglrenderer is missing the bundled KosmicKrisp loader hook"
 }
 
 verify_runtime_tree "$staged_runtime"

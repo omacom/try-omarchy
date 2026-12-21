@@ -563,6 +563,66 @@ if [[ -n $gpu_video ]]; then
     fail "the bundled QEMU lacks hardware video acceleration; run make runtime"
 fi
 
+unset VK_DRIVER_FILES VK_ICD_FILENAMES
+case ${OMARCHY_QEMU_GPU_VULKAN:-0} in
+  0) gpu_vulkan="" ;;
+  1)
+    ((macos_major >= 26)) || fail "Vulkan GPU acceleration requires macOS 26 or newer"
+    vulkan_loader="$resources_dir/runtime/lib/libvulkan.1.dylib"
+    vulkan_driver="$resources_dir/runtime/lib/libvulkan_kosmickrisp.dylib"
+    vulkan_icd="$resources_dir/runtime/share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+    [[ -f $vulkan_loader && ! -L $vulkan_loader &&
+       -f $vulkan_driver && ! -L $vulkan_driver &&
+       -f $vulkan_icd && ! -L $vulkan_icd ]] ||
+      fail "the bundled runtime does not include KosmicKrisp Vulkan acceleration; run make runtime"
+    for marker in 'is not whole host pages' 'highmem-mmio-size cannot be smaller than 1 GiB'; do
+      LC_ALL=C grep -aFq "$marker" "$qemu_bin" ||
+        fail "the bundled QEMU lacks Venus Vulkan acceleration patches; run make runtime"
+    done
+    virgl_vulkan_ready=0
+    for virgl_lib in "$resources_dir/runtime/lib"/libvirglrenderer*.dylib; do
+      [[ -f $virgl_lib ]] || continue
+      if LC_ALL=C grep -aFq 'kosmickrisp_mesa_icd.json' "$virgl_lib"; then
+        virgl_vulkan_ready=1
+        break
+      fi
+    done
+    ((virgl_vulkan_ready)) ||
+      fail "the bundled VirGL renderer lacks Vulkan acceleration; run make runtime"
+    max_ipa_bits=$("$native_bridge" --host-max-ipa-bits 2>/dev/null) || max_ipa_bits=36
+    [[ $max_ipa_bits =~ ^[0-9]+$ ]] && ((max_ipa_bits >= 32 && max_ipa_bits <= 48)) || max_ipa_bits=36
+    vulkan_hostmem_mib=4096
+    if ((memory_mib >= 16384)); then
+      vulkan_hostmem_mib=16384
+    elif ((memory_mib >= 8192)); then
+      vulkan_hostmem_mib=8192
+    fi
+    if ((max_ipa_bits < 40)); then
+      ipa_gib=$((1 << (max_ipa_bits - 30)))
+      vm_gib=$(((memory_mib + 1023) / 1024))
+      used_gib=$((vm_gib + 2))
+      high_window_gib=0
+      for candidate_gib in 16 8 4 2 1; do
+        aligned_base=$((((used_gib + candidate_gib - 1) / candidate_gib) * candidate_gib))
+        if ((aligned_base + candidate_gib <= ipa_gib)); then
+          high_window_gib=$candidate_gib
+          break
+        fi
+      done
+      ((high_window_gib > 0)) ||
+        fail "not enough physical address space for Vulkan GPU acceleration with ${memory_mib} MiB RAM"
+      qemu_machine+=",highmem-mmio-size=${high_window_gib}G"
+      max_hostmem_mib=$((high_window_gib * 512))
+      if ((vulkan_hostmem_mib > max_hostmem_mib)); then
+        vulkan_hostmem_mib=$max_hostmem_mib
+      fi
+    fi
+    gpu_vulkan="venus=true,blob=true,hostmem=${vulkan_hostmem_mib}M,"
+    export VK_DRIVER_FILES="$vulkan_icd"
+    ;;
+  *) fail "OMARCHY_QEMU_GPU_VULKAN must be 0 or 1" ;;
+esac
+
 open_storage
 if [[ $storage_mode == reset ]]; then
   reset_vm
@@ -857,7 +917,7 @@ qemu_args=(
   -qmp "unix:$qmp_socket,server=on,wait=off"
   -drive "if=none,id=omarchy-root,file=${working_disk//,/,,},format=raw,media=disk,cache=writeback"
   -device 'virtio-blk-pci,drive=omarchy-root,serial=omarchy-root,bootindex=0'
-  -device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,${gpu_video}romfile="
+  -device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,${gpu_video}${gpu_vulkan}romfile="
   -display "cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$full_screen,full-grab=on,immersive=$immersive,swap-opt-cmd=off$cocoa_host_keys$cocoa_media_keys$cocoa_release_key"
   -device 'virtio-keyboard-pci,romfile='
   -device 'virtio-tablet-pci,romfile='
@@ -948,6 +1008,7 @@ if ((dry_run)); then
   printf '\n[qemu-gpu] host settings: %s\n' "$host_options" >&2
   printf '[qemu-gpu] Caps Lock input: %s\n' "${TRYOMARCHY_CAPS_LOCK:-caps-lock}" >&2
   printf '[qemu-gpu] Product icon: %s\n' "${TRYOMARCHY_PRODUCT_ICON:-none}" >&2
+  printf '[qemu-gpu] Vulkan ICD: %s\n' "${VK_DRIVER_FILES:-none}" >&2
   exit 0
 fi
 

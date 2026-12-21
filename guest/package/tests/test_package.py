@@ -73,6 +73,15 @@ class PackageLayout(unittest.TestCase):
         ])
         self.assertIn("/run/try-omarchy/display-cutouts.json", (LIB / "host-config").read_text())
 
+    def test_vulkan_virtio_is_optional_so_offline_upgrades_keep_working(self):
+        pkgbuild = (PACKAGE / "PKGBUILD").read_text()
+        depends = re.search(r"^depends=\((.*?)\)", pkgbuild, re.M | re.S)
+        optdepends = re.search(r"^optdepends=\((.*?)\)", pkgbuild, re.M | re.S)
+        self.assertIsNotNone(depends)
+        self.assertIsNotNone(optdepends)
+        self.assertNotIn("vulkan-virtio", depends.group(1))
+        self.assertIn("'vulkan-virtio:", optdepends.group(1))
+
     def test_executables(self):
         for directory in ("usr/bin", "usr/lib/try-omarchy", "usr/lib/try-omarchy/shims", "usr/lib/try-omarchy/bin"):
             for path in (FILES / directory).iterdir():

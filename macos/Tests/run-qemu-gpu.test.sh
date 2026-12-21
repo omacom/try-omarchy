@@ -49,6 +49,7 @@ case $1 in
   --host-display-layout) printf '%s\n' "${FAKE_DISPLAY_LAYOUT-Virtual-1:0x0}" ;;
   --host-display-panel) printf '%s\n' "${FAKE_DISPLAY_PANEL-Virtual-1}" ;;
   --host-display-pixels) printf '%s\n' "${FAKE_DISPLAY_PIXELS-3024x1964}" ;;
+  --host-max-ipa-bits) printf '%s\n' "${FAKE_MAX_IPA_BITS-40}" ;;
   --host-timezone) echo America/Sao_Paulo ;;
   --sparsify) exit 0 ;;
   *) exit 1 ;;
@@ -587,6 +588,87 @@ for video in 2 yes; do
   assert_contains "$output" "OMARCHY_QEMU_GPU_VIDEO must be 0 or 1"
   [[ ! -e $test_root/untouched ]] || fail "video acceleration $video touched storage"
 done
+
+# --- Vulkan / Venus GPU acceleration --------------------------------------------------
+mkdir -p "$resources/runtime/lib" "$resources/runtime/share/vulkan/icd.d"
+printf 'loader\n' >"$resources/runtime/lib/libvulkan.1.dylib"
+printf 'kosmickrisp\n' >"$resources/runtime/lib/libvulkan_kosmickrisp.dylib"
+printf '{"file_format_version":"1.0.0","ICD":{"library_path":"../../../lib/libvulkan_kosmickrisp.dylib","api_version":"1.4.363"}}\n' \
+  >"$resources/runtime/share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+printf '/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox\nkosmickrisp_mesa_icd.json\n' \
+  >"$resources/runtime/lib/libvirglrenderer.1.dylib"
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd' \
+  'virgl video acceleration' 'is not whole host pages' 'highmem-mmio-size cannot be smaller than 1 GiB'
+
+# Default off leaves Venus out and strips inherited Vulkan env vars.
+launch_env=(VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/evil.json VK_ICD_FILENAMES=/tmp/evil.json)
+output=$(launch)
+assert_not_contains "$output" "venus=true"
+assert_contains "$output" "Vulkan ICD: none"
+
+# On macOS 15, Vulkan acceleration is refused before touching storage.
+cat >"$shims/sw_vers" <<'SH'
+#!/bin/bash
+echo 15.5
+SH
+chmod 755 "$shims/sw_vers"
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1 OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+output=$(launch) && fail "Vulkan acceleration launched on macOS 15"
+assert_contains "$output" "Vulkan GPU acceleration requires macOS 26 or newer"
+[[ ! -e $test_root/untouched ]] || fail "macOS 15 Vulkan refusal touched storage"
+
+# On macOS 26+ with 40-bit IPA (M3/M4/M5), enables Venus + blob + hostmem and sets bundled ICD.
+cat >"$shims/sw_vers" <<'SH'
+#!/bin/bash
+echo 26.2
+SH
+chmod 755 "$shims/sw_vers"
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1 FAKE_MAX_IPA_BITS=40)
+output=$(launch)
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,venus=true,blob=true,hostmem=4096M,romfile="
+assert_not_contains "$output" "highmem-mmio-size="
+assert_contains "$output" "Vulkan ICD: $resources/runtime/share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+
+# 8 GiB VM scales hostmem to 8192M; coexists cleanly with VideoToolbox.
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1 OMARCHY_QEMU_GPU_VIDEO=1 OMARCHY_QEMU_GPU_MEMORY_MIB=8192 FAKE_MAX_IPA_BITS=40)
+output=$(launch)
+assert_contains "$output" "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1,xres=3024,yres=1964,video=on,venus=true,blob=true,hostmem=8192M,romfile="
+
+# On 36-bit IPA Macs (M1/M2), shrinks the highmem PCIe MMIO window so hostmem fits.
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1 OMARCHY_QEMU_GPU_MEMORY_MIB=8192 FAKE_MAX_IPA_BITS=36)
+output=$(launch)
+assert_contains "$output" "-machine virt,gic-version=3,highmem-mmio-size=16G "
+assert_contains "$output" "venus=true,blob=true,hostmem=8192M,romfile="
+
+# A failed or malformed IPA probe falls back conservatively to 36 bits.
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1 OMARCHY_QEMU_GPU_MEMORY_MIB=8192 FAKE_MAX_IPA_BITS=invalid)
+output=$(launch)
+assert_contains "$output" "-machine virt,gic-version=3,highmem-mmio-size=16G "
+assert_contains "$output" "venus=true,blob=true,hostmem=8192M,romfile="
+
+# Missing KosmicKrisp driver or VirGL/QEMU Venus hooks are refused.
+rm -f "$resources/runtime/lib/libvulkan_kosmickrisp.dylib"
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1)
+output=$(launch) && fail "Vulkan launched without KosmicKrisp"
+assert_contains "$output" "does not include KosmicKrisp Vulkan acceleration"
+printf 'kosmickrisp\n' >"$resources/runtime/lib/libvulkan_kosmickrisp.dylib"
+
+printf 'no vulkan hook\n' >"$resources/runtime/lib/libvirglrenderer.1.dylib"
+output=$(launch) && fail "Vulkan launched without VirGL loader hook"
+assert_contains "$output" "bundled VirGL renderer lacks Vulkan acceleration"
+printf 'kosmickrisp_mesa_icd.json\n' >"$resources/runtime/lib/libvirglrenderer.1.dylib"
+
+write_qemu 'exact bus 0 matching' 'host-keys must be keycodes' 'media-keys=on|off' 'optional +ctrl, +opt, +shift or +cmd'
+output=$(launch) && fail "Vulkan launched without QEMU Venus patches"
+assert_contains "$output" "bundled QEMU lacks Venus Vulkan acceleration patches"
+
+for vulkan in 2 yes; do
+  launch_env=(OMARCHY_QEMU_GPU_VULKAN="$vulkan" OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+  output=$(launch) && fail "Vulkan acceleration $vulkan was accepted"
+  assert_contains "$output" "OMARCHY_QEMU_GPU_VULKAN must be 0 or 1"
+  [[ ! -e $test_root/untouched ]] || fail "Vulkan acceleration $vulkan touched storage"
+done
+rm -rf "$shims/sw_vers" "$resources/runtime/lib" "$resources/runtime/share"
 
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a)
 output=$(launch)

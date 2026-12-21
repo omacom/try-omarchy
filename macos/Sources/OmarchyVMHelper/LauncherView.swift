@@ -20,6 +20,7 @@ struct LauncherActions {
     var configurePortForwarding: () -> Void = {}
     var configureResources: () -> Void = {}
     var setVideoAcceleration: (Bool) -> Void = { _ in }
+    var setVulkanAcceleration: (Bool) -> Void = { _ in }
     var manageStorage: () -> Void = {}
     var openStorageLocation: () -> Void = {}
     var setImmersive: (Bool) -> Void = { _ in }
@@ -764,6 +765,23 @@ private struct VirtualMachineSection: View {
                     set: actions.setVideoAcceleration
                 )
                 .disabled(!state.settingsEnabled)
+            }
+
+            SettingRow(
+                icon: SettingIcon("bolt.fill", .orange),
+                title: "Vulkan GPU",
+                badge: "Beta",
+                detail: [StartMenuPresentation.vulkanAccelerationDetail(
+                    isEnabled: state.vulkanAcceleration,
+                    unavailableReason: state.vulkanAccelerationUnavailableReason
+                )]
+            ) {
+                LauncherSwitch(
+                    "Vulkan GPU",
+                    isOn: state.vulkanAcceleration && state.vulkanAccelerationSupported,
+                    set: actions.setVulkanAcceleration
+                )
+                .disabled(!state.settingsEnabled || !state.vulkanAccelerationSupported)
             }
 
             if let storage = state.storage {

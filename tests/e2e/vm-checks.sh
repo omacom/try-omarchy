@@ -3,17 +3,19 @@
 # What only the real VM has, as root in the guest: the Mac on the other side of
 # the virtio ports, VirGL on the Mac's GPU, and the shared folder.
 #
-#   vm-checks.sh USER MAC_TIME_ZONE [SHARE_TOKEN] [VIDEO_ACCEL]
+#   vm-checks.sh USER MAC_TIME_ZONE [SHARE_TOKEN] [VIDEO_ACCEL] [VULKAN_ACCEL]
 #
 # SHARE_TOKEN: the content of e2e-from-mac.txt in the shared folder; the
 # guest writes e2e-from-guest.txt back. VIDEO_ACCEL: 1 when
-# OMARCHY_QEMU_GPU_VIDEO=1 is enabled. Prints "ok", "FAIL" or "note" lines.
+# OMARCHY_QEMU_GPU_VIDEO=1 is enabled. VULKAN_ACCEL: 1 when
+# OMARCHY_QEMU_GPU_VULKAN=1 is enabled. Prints "ok", "FAIL" or "note" lines.
 
 set -uo pipefail
 user=$1
 mac_zone=$2
 share_token=${3:-}
 video_accel=${4:-0}
+vulkan_accel=${5:-0}
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; }
 note() { echo "note $*"; }
@@ -106,6 +108,113 @@ if [[ $video_accel == 1 ]]; then
   rm -f "$vaapi_clip"
 else
   note "hardware video acceleration is off (OMARCHY_QEMU_GPU_VIDEO=0)"
+fi
+
+# --- Vulkan GPU acceleration (Venus) ---------------------------------------------------
+if [[ $vulkan_accel == 1 ]]; then
+  cat >/tmp/venus-smoke.c <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t VkFlags;
+typedef int32_t VkResult;
+typedef void *VkInstance;
+typedef void *VkPhysicalDevice;
+typedef void *VkDevice;
+typedef void (*PFN_vkVoidFunction)(void);
+typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
+
+typedef struct {
+  uint32_t sType; const void *pNext; const char *pApplicationName; uint32_t applicationVersion;
+  const char *pEngineName; uint32_t engineVersion; uint32_t apiVersion;
+} VkApplicationInfo;
+typedef struct {
+  uint32_t sType; const void *pNext; VkFlags flags; const VkApplicationInfo *pApplicationInfo;
+  uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames;
+  uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+} VkInstanceCreateInfo;
+typedef struct {
+  uint32_t apiVersion; uint32_t driverVersion; uint32_t vendorID; uint32_t deviceID;
+  uint32_t deviceType; char deviceName[256]; uint8_t pipelineCacheUUID[16]; uint8_t rest[4096];
+} VkPhysicalDeviceProperties;
+typedef struct {
+  uint32_t sType; const void *pNext; VkFlags flags; uint32_t queueFamilyIndex;
+  uint32_t queueCount; const float *pQueuePriorities;
+} VkDeviceQueueCreateInfo;
+typedef struct {
+  uint32_t sType; const void *pNext; VkFlags flags;
+  uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos;
+  uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames;
+  uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+  const void *pEnabledFeatures;
+} VkDeviceCreateInfo;
+
+int main(void) {
+  void *h = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!h) { fprintf(stderr, "dlopen libvulkan.so.1: %s\n", dlerror()); return 1; }
+  PFN_vkGetInstanceProcAddr gipa = dlsym(h, "vkGetInstanceProcAddr");
+  if (!gipa) { fprintf(stderr, "missing vkGetInstanceProcAddr\n"); return 1; }
+  VkResult (*ci)(const VkInstanceCreateInfo *, const void *, VkInstance *) = (void *)gipa(NULL, "vkCreateInstance");
+  VkApplicationInfo app = { .sType = 0, .apiVersion = (1u << 22) | (3u << 12) };
+  VkInstanceCreateInfo ici = { .sType = 1, .pApplicationInfo = &app };
+  VkInstance inst = NULL;
+  VkResult r = ci(&ici, NULL, &inst);
+  if (r != 0 || !inst) { fprintf(stderr, "vkCreateInstance failed: %d\n", r); return 1; }
+  VkResult (*epd)(VkInstance, uint32_t *, VkPhysicalDevice *) = (void *)gipa(inst, "vkEnumeratePhysicalDevices");
+  void (*gpdp)(VkPhysicalDevice, VkPhysicalDeviceProperties *) = (void *)gipa(inst, "vkGetPhysicalDeviceProperties");
+  VkResult (*cd)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *) = (void *)gipa(inst, "vkCreateDevice");
+  void (*dd)(VkDevice, const void *) = (void *)gipa(inst, "vkDestroyDevice");
+  void (*di)(VkInstance, const void *) = (void *)gipa(inst, "vkDestroyInstance");
+  uint32_t count = 8;
+  VkPhysicalDevice devs[8];
+  r = epd(inst, &count, devs);
+  if (r != 0 || count == 0) { fprintf(stderr, "no Vulkan devices (%d)\n", r); di(inst, NULL); return 1; }
+  int found = 0;
+  char found_name[256] = {0};
+  uint32_t found_api = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    gpdp(devs[i], &props);
+    if (strstr(props.deviceName, "Venus") != NULL) {
+      float prio = 1.0f;
+      VkDeviceQueueCreateInfo qci = { .sType = 2, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio };
+      VkDeviceCreateInfo dci = { .sType = 3, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
+      VkDevice dev = NULL;
+      r = cd(devs[i], &dci, NULL, &dev);
+      if (r != 0 || !dev) { fprintf(stderr, "vkCreateDevice failed on %s: %d\n", props.deviceName, r); di(inst, NULL); dlclose(h); return 1; }
+      snprintf(found_name, sizeof(found_name), "%s", props.deviceName);
+      found_api = props.apiVersion;
+      dd(dev, NULL);
+      found = 1;
+      break;
+    }
+  }
+  di(inst, NULL);
+  dlclose(h);
+  if (!found) { fprintf(stderr, "no Virtio-GPU Venus device found among %u devices\n", count); return 1; }
+  printf("PASS %s (%u.%u.%u)\n", found_name,
+         found_api >> 22, (found_api >> 12) & 0x3ff, found_api & 0xfff);
+  return 0;
+}
+EOF
+  if as_user cc -O2 -o /tmp/venus-smoke /tmp/venus-smoke.c -ldl 2>/tmp/venus-smoke.log; then
+    if venus_out=$(as_user /tmp/venus-smoke 2>&1) && [[ $venus_out == PASS\ * ]]; then
+      ok "Vulkan Venus enumerates and creates a device: ${venus_out#PASS }"
+    else
+      bad "Vulkan Venus smoke test failed"
+      sed 's/^/     /' <<<"$venus_out"
+    fi
+  else
+    bad "Vulkan Venus smoke test did not compile"
+    tail -5 /tmp/venus-smoke.log | sed 's/^/     /'
+  fi
+  rm -f /tmp/venus-smoke /tmp/venus-smoke.c /tmp/venus-smoke.log
+else
+  note "Vulkan GPU acceleration is off (OMARCHY_QEMU_GPU_VULKAN=0)"
 fi
 
 # --- shared folder ---------------------------------------------------------------------

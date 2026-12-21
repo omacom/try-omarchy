@@ -48,6 +48,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let saveResources: (VMResources) -> Void
     private let videoAcceleration: () -> Bool
     private let setVideoAcceleration: (Bool) -> Void
+    private let vulkanAcceleration: () -> Bool
+    private let vulkanAccelerationSupported: () -> Bool
+    private let vulkanAccelerationUnavailableReason: () -> String?
+    private let setVulkanAcceleration: (Bool) -> Void
     private let networkPreferences: () -> VMNetworkPreferences
     private let saveNetworkPreferences: (VMNetworkPreferences) -> String?
     private let networkIdentity: VMNetworkIdentityAccess
@@ -159,6 +163,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         saveResources: @escaping (VMResources) -> Void = { _ in },
         videoAcceleration: @escaping () -> Bool = { false },
         setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
+        vulkanAcceleration: @escaping () -> Bool = { false },
+        vulkanAccelerationSupported: @escaping () -> Bool = { true },
+        vulkanAccelerationUnavailableReason: @escaping () -> String? = { nil },
+        setVulkanAcceleration: @escaping (Bool) -> Void = { _ in },
         networkPreferences: @escaping () -> VMNetworkPreferences = { VMNetworkPreferences() },
         saveNetworkPreferences: @escaping (VMNetworkPreferences) -> String? = { _ in nil },
         networkIdentity: VMNetworkIdentityAccess = .unavailable,
@@ -233,6 +241,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.saveResources = saveResources
         self.videoAcceleration = videoAcceleration
         self.setVideoAcceleration = setVideoAcceleration
+        self.vulkanAcceleration = vulkanAcceleration
+        self.vulkanAccelerationSupported = vulkanAccelerationSupported
+        self.vulkanAccelerationUnavailableReason = vulkanAccelerationUnavailableReason
+        self.setVulkanAcceleration = setVulkanAcceleration
         self.networkPreferences = networkPreferences
         self.saveNetworkPreferences = saveNetworkPreferences
         self.networkIdentity = networkIdentity
@@ -328,6 +340,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             configurePortForwarding: { [weak self] in self?.beginPortForwardingConfiguration() },
             configureResources: { [weak self] in self?.beginResourceConfiguration() },
             setVideoAcceleration: { [weak self] in self?.changeVideoAcceleration($0) },
+            setVulkanAcceleration: { [weak self] in self?.changeVulkanAcceleration($0) },
             manageStorage: { [weak self] in self?.showStorageActions() },
             openStorageLocation: { [weak self] in self?.openStorageLocation() },
             setImmersive: { [weak self] in self?.changeImmersiveMode($0) },
@@ -601,6 +614,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         state.resourcesSummary = StartMenuPresentation.resources(selectedResources)
         state.resourcesAreDefault = selectedResources == resourceLimits.defaults
         state.videoAcceleration = videoAcceleration()
+        state.vulkanAccelerationSupported = vulkanAccelerationSupported()
+        state.vulkanAccelerationUnavailableReason = vulkanAccelerationUnavailableReason()
+        state.vulkanAcceleration = state.vulkanAccelerationSupported ? vulkanAcceleration() : false
 
         if let storagePath = storageLocation() {
             state.storage = LauncherState.storageSummary(
@@ -980,6 +996,21 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         )
     }
 
+    func changeVulkanAcceleration(_ isEnabled: Bool) {
+        guard !controlsBusy, state.vulkanAccelerationSupported else { return }
+        setVulkanAcceleration(isEnabled)
+        let persisted = vulkanAcceleration()
+        state.vulkanAcceleration = persisted
+        NSAccessibility.post(
+            element: NSApplication.shared,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: StartMenuPresentation.vulkanAccelerationDetail(isEnabled: persisted),
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
     /// Settings return to their defaults; the VM and which VM is selected
     /// stay as they are.
     private func confirmSettingsReset() {
@@ -990,8 +1021,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Reset all settings?"
         alert.informativeText = state.runsInAnotherApp
-            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
-            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
+            ? "Resources, Video Acceleration, Vulkan GPU, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
+            : "Resources, Video Acceleration, Vulkan GPU, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
         let reset = alert.addButton(withTitle: "Reset Settings")
         reset.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")

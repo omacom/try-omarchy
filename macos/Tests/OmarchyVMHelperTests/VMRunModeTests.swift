@@ -487,6 +487,7 @@ struct VMRunLaunchSettingsTests {
         _ configuration: VMRunConfiguration,
         storageLocation: StorageLocationPreference = .default,
         environment: [String: String] = [:],
+        vulkanSupported: Bool = true,
         bridgedNetwork: BridgedNetworkAvailability = .unavailable("Bridged networking is not available in Omarchy Installer."),
         bridgeInterfaces: [VMBridgeInterface] = [VMBridgeInterface(name: "en7", title: "USB LAN (en7)", isWiFi: false),
                                                  VMBridgeInterface(name: "en0", title: "Wi-Fi (en0)", isWiFi: true)]
@@ -499,6 +500,7 @@ struct VMRunLaunchSettingsTests {
             bridgedNetwork: { bridgedNetwork },
             bridgeInterfaces: { bridgeInterfaces },
             limits: limits,
+            vulkanSupported: vulkanSupported,
             connectedUSBDevices: { [] },
             homeDirectory: "/Users/nobody",
             metrics: nil,
@@ -518,6 +520,7 @@ struct VMRunLaunchSettingsTests {
         keyboard.media = .omarchy
         KeyboardRoutingPreferenceStore(storage: settings).save(keyboard)
         VideoAccelerationPreferenceStore(storage: settings).save(VideoAccelerationPreferences(isEnabled: true))
+        VulkanAccelerationPreferenceStore(storage: settings).save(VulkanAccelerationPreferences(isEnabled: true))
         try VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
 
         let configuration = VMRunConfiguration(productName: "Omarchy Installer", storageRoot: fixture.root.path,
@@ -535,7 +538,11 @@ struct VMRunLaunchSettingsTests {
         #expect(environment[KeyboardRoutingLaunchConfiguration.mediaKeysEnvironmentKey] == "1")
         #expect(environment[FullscreenLaunchConfiguration.displaysEnvironmentKey] == "0")
         #expect(environment[VideoAccelerationLaunchConfiguration.environmentKey] == "1")
+        #expect(environment[VulkanAccelerationLaunchConfiguration.environmentKey] == "1")
         #expect(environment[VMNetworkPolicy.modeKey] == VMNetworkMode.nat.rawValue)
+
+        let unsupported = try resolve(configuration, vulkanSupported: false).get().environment
+        #expect(unsupported[VulkanAccelerationLaunchConfiguration.environmentKey] == "0")
     }
 
     @Test func theConfigurationFillsInWhatWasNeverStored() throws {
@@ -552,6 +559,7 @@ struct VMRunLaunchSettingsTests {
             == KeyboardRoutingPreferences.defaults.hostKeycodes.map(String.init).joined(separator: ","))
         #expect(environment[KeyboardRoutingLaunchConfiguration.mediaKeysEnvironmentKey] == "0")
         #expect(environment[VideoAccelerationLaunchConfiguration.environmentKey] == "0")
+        #expect(environment[VulkanAccelerationLaunchConfiguration.environmentKey] == "0")
 
         let automatic = try resolve(VMRunConfiguration(productName: "Omarchy Installer",
                                                        storageRoot: fixture.root.path)).get().environment
