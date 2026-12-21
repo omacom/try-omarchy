@@ -584,13 +584,23 @@ private struct WhatsNewSheet: View {
                 Section {
                     ForEach(WhatsNew.items) { item in
                         SettingRow(icon: SettingIcon(item.symbol, item.color), title: item.title,
-                                   detail: [detail(for: item)]) {
-                            if item.setting == .allDisplays {
+                                   badge: item.badge, detail: [detail(for: item)], detailLineLimit: nil) {
+                            switch item.setting {
+                            case .allDisplays:
                                 LauncherSwitch(
                                     "All Displays",
                                     isOn: state.immersive && state.usesAllDisplays,
                                     set: actions.setUsesAllDisplays
                                 )
+                            case .videoAcceleration:
+                                LauncherSwitch(
+                                    "Video Acceleration",
+                                    isOn: state.videoAcceleration,
+                                    set: actions.setVideoAcceleration
+                                )
+                                .disabled(!state.settingsEnabled)
+                            case nil:
+                                EmptyView()
                             }
                         }
                     }

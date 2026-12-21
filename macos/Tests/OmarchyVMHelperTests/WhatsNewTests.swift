@@ -59,9 +59,12 @@ struct WhatsNewTests {
 
     @Test("names this release, and links to its notes")
     func describesThisRelease() {
-        #expect(WhatsNew.version == AppReleaseVersion("1.5.0"))
-        #expect(WhatsNew.releaseNotesURL.absoluteString.hasSuffix("/tag/v1.5.0"))
+        #expect(WhatsNew.version == AppReleaseVersion("1.6.0"))
+        #expect(WhatsNew.releaseNotesURL.absoluteString.hasSuffix("/tag/v1.6.0"))
         #expect(!WhatsNew.items.isEmpty)
         #expect(Set(WhatsNew.items.map(\.id)).count == WhatsNew.items.count)
+        let video = WhatsNew.items.first { $0.id == "video-acceleration" }
+        #expect(video?.badge == "Beta")
+        #expect(video?.setting == .videoAcceleration)
     }
 }
