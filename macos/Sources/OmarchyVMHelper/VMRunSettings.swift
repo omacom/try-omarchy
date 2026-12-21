@@ -21,6 +21,7 @@ struct VMRunLaunchSettings {
         FullscreenLaunchConfiguration.notchEnvironmentKey,
         FullscreenLaunchConfiguration.displaysEnvironmentKey,
         VideoAccelerationLaunchConfiguration.environmentKey,
+        VulkanAccelerationLaunchConfiguration.environmentKey,
         VMResourceLaunchConfiguration.memoryEnvironmentKey,
         VMResourceLaunchConfiguration.cpuEnvironmentKey,
         VMResourceLaunchConfiguration.diskEnvironmentKey,
@@ -35,6 +36,7 @@ struct VMRunLaunchSettings {
         bridgedNetwork: () -> BridgedNetworkAvailability,
         bridgeInterfaces: () -> [VMBridgeInterface] = { VMBridgeInterfaces.available() },
         limits: VMResourceLimits = .current,
+        vulkanSupported: Bool = VulkanAccelerationPolicy.isSupported(),
         connectedUSBDevices: () -> [USBDeviceIdentity] = { HostUSBDevices.connected() },
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
         metrics: BundledGuestMetrics?,
@@ -122,6 +124,11 @@ struct VMRunLaunchSettings {
         resolved = VideoAccelerationLaunchConfiguration.make(
             baseEnvironment: resolved,
             preferences: VideoAccelerationPreferenceStore(storage: stored).load()
+        ).environment
+        resolved = VulkanAccelerationLaunchConfiguration.make(
+            baseEnvironment: resolved,
+            preferences: VulkanAccelerationPreferenceStore(storage: stored).load(),
+            isSupported: vulkanSupported
         ).environment
         if let resources = VMResourcePreferenceStore(storage: stored).load() {
             resolved = VMResourceLaunchConfiguration.make(
@@ -223,7 +230,9 @@ final class VMRunSettingsWindow {
         let fullscreenStore = FullscreenPreferenceStore(storage: settings)
         let keyboardRoutingStore = KeyboardRoutingPreferenceStore(storage: settings)
         let videoAccelerationStore = VideoAccelerationPreferenceStore(storage: settings)
+        let vulkanAccelerationStore = VulkanAccelerationPreferenceStore(storage: settings)
         let resourceStore = VMResourcePreferenceStore(storage: settings)
+        let vulkanRuntimePresent = VulkanAccelerationPolicy.runtimeHasKosmicKrisp(bundle: bundle)
         let limits = VMResourceLimits.current
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         let stateRoot = stateRoot
@@ -262,6 +271,7 @@ final class VMRunSettingsWindow {
                 FullscreenPreferenceStore(storage: settings).save(.defaults)
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
                 VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
+                VulkanAccelerationPreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
             },
             sharedFolderStatus: {
@@ -304,6 +314,16 @@ final class VMRunSettingsWindow {
             videoAcceleration: { videoAccelerationStore.load().isEnabled },
             setVideoAcceleration: { isEnabled in
                 videoAccelerationStore.save(VideoAccelerationPreferences(isEnabled: isEnabled))
+            },
+            vulkanAcceleration: { vulkanAccelerationStore.load().isEnabled },
+            vulkanAccelerationSupported: {
+                VulkanAccelerationPolicy.isSupported(runtimeHasKosmicKrisp: vulkanRuntimePresent)
+            },
+            vulkanAccelerationUnavailableReason: {
+                VulkanAccelerationPolicy.unavailableReason(runtimeHasKosmicKrisp: vulkanRuntimePresent)
+            },
+            setVulkanAcceleration: { isEnabled in
+                vulkanAccelerationStore.save(VulkanAccelerationPreferences(isEnabled: isEnabled))
             },
             networkPreferences: { networkStore.load() },
             saveNetworkPreferences: { preferences in

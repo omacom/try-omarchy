@@ -57,6 +57,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let fullscreenPreferenceStore: FullscreenPreferenceStore
     private let keyboardRoutingPreferenceStore: KeyboardRoutingPreferenceStore
     private let videoAccelerationPreferenceStore: VideoAccelerationPreferenceStore
+    private let vulkanAccelerationPreferenceStore: VulkanAccelerationPreferenceStore
     private let startupPreferenceStore: StartupPreferenceStore
     private let resourcePreferenceStore: VMResourcePreferenceStore
     private let resourceLimits: VMResourceLimits
@@ -130,6 +131,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         self.fullscreenPreferenceStore = FullscreenPreferenceStore(storage: vmSettings)
         self.keyboardRoutingPreferenceStore = KeyboardRoutingPreferenceStore(storage: vmSettings)
         self.videoAccelerationPreferenceStore = VideoAccelerationPreferenceStore(storage: vmSettings)
+        self.vulkanAccelerationPreferenceStore = VulkanAccelerationPreferenceStore(storage: vmSettings)
         self.startupPreferenceStore = startupPreferenceStore
         self.resourcePreferenceStore = VMResourcePreferenceStore(storage: vmSettings)
         self.resourceLimits = resourceLimits
@@ -313,6 +315,14 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             },
             setVideoAcceleration: { [weak self] isEnabled in
                 self?.videoAccelerationPreferenceStore.save(VideoAccelerationPreferences(isEnabled: isEnabled))
+            },
+            vulkanAcceleration: { [weak self] in
+                self?.vulkanAccelerationPreferenceStore.load().isEnabled ?? false
+            },
+            vulkanAccelerationSupported: { VulkanAccelerationPolicy.isSupported() },
+            vulkanAccelerationUnavailableReason: { VulkanAccelerationPolicy.unavailableReason() },
+            setVulkanAcceleration: { [weak self] isEnabled in
+                self?.vulkanAccelerationPreferenceStore.save(VulkanAccelerationPreferences(isEnabled: isEnabled))
             },
             networkPreferences: { [weak self] in self?.resolvedNetworkPreferences() ?? VMNetworkPreferences() },
             saveNetworkPreferences: { [weak self] preferences in
@@ -525,6 +535,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         fullscreenPreferenceStore.save(.defaults)
         keyboardRoutingPreferenceStore.save(.defaults)
         videoAccelerationPreferenceStore.save(.defaults)
+        vulkanAccelerationPreferenceStore.save(.defaults)
         resourcePreferenceStore.clear()
         if let root = startupPreferenceRoot() {
             try? startupPreferenceStore.save(false, storageRoot: root)
@@ -659,7 +670,11 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             baseEnvironment: resources.environment,
             preferences: videoAccelerationPreferenceStore.load()
         )
-        let language = LanguageLaunchConfiguration.make(baseEnvironment: video.environment)
+        let vulkan = VulkanAccelerationLaunchConfiguration.make(
+            baseEnvironment: video.environment,
+            preferences: vulkanAccelerationPreferenceStore.load()
+        )
+        let language = LanguageLaunchConfiguration.make(baseEnvironment: vulkan.environment)
         var storageEnvironment = language.environment
         if let directory = disposableWorkspace.directory {
             storageEnvironment[StorageLocationPolicy.environmentKey] = directory.path

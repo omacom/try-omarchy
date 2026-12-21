@@ -74,6 +74,8 @@ only after a flush, so VirGL flushes context 0 after each upload. VirGL leaves c
 
 Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`). Turning on the Beta **Video Acceleration** setting sets `OMARCHY_QEMU_GPU_VIDEO=1` and starts `virtio-gpu-gl-pci` with `video=on`. Guest Mesa VA-API (`virtio_gpu_drv_video.so`) then forwards H.264 and HEVC decoding and encoding through `virglrenderer` to macOS VideoToolbox.
 
+Vulkan is disabled by default (`OMARCHY_QEMU_GPU_VULKAN=0`). Turning on the Beta **Vulkan GPU** setting on macOS 26 or newer sets `OMARCHY_QEMU_GPU_VULKAN=1`, starts `virtio-gpu-gl-pci` with `venus=true,blob=true,hostmem=<size>`, and points `VK_DRIVER_FILES` at the bundled Mesa KosmicKrisp Vulkan-on-Metal 4 driver. Hyprland and desktop OpenGL stay on VirGL while guest Vulkan graphics and compute apps forward through Venus to Apple Silicon. See [Vulkan GPU acceleration](vulkan-venus.md).
+
 Storage, networking, audio, and input use their matching
 QEMU virtual devices and host backends.
 User-mode NAT networking enables virtio-net checksum and TCP segmentation offloads (TSO/GSO) with RFC 1323 window scaling and 512 KiB socket buffers across patched `libslirp` and QEMU's `slirp` backend. On macOS, a dedicated `kqueue` I/O thread monitors host sockets outside QEMU's GLib main-loop poll, `virtio-net` drains TX inline with coalesced TX completion notifications, and the `try-omarchy` package sets `net.core.busy_read = 100` so blocking guest socket reads poll the shared RX ring briefly before sleeping.
