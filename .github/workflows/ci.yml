@@ -25,7 +25,10 @@ jobs:
     runs-on: ${{ github.repository_owner == 'omacom' && format('namespace-profile-{0}-4x7', matrix.os) || matrix.os }}
     timeout-minutes: 30
     env:
-      XCODE_VERSION: ${{ fromJSON('{"macos-15":"16.4","macos-26":"26.1.1","macos-27":"27"}')[matrix.os] }}
+      # The sanitized HDA harness stalls with Xcode 26.1.1 on Namespace's macOS 26 runners.
+      XCODE_VERSION: >-
+        ${{ github.repository_owner == 'omacom' && matrix.os == 'macos-26' && matrix.target == 'test'
+            && '26.6' || fromJSON('{"macos-15":"16.4","macos-26":"26.1.1","macos-27":"27"}')[matrix.os] }}
 
     steps:
       - name: Check out repository
@@ -70,6 +73,11 @@ jobs:
           macos/build-app.sh --configuration production --kit --guest-dir "$RUNNER_TEMP/guest" \
             --sign-identity - --factory-download-url https://ci.invalid/
           make test-kit
+
+      # The same production app: Sparkle embedded, linked weakly and signed.
+      - name: Check the app's updater
+        if: matrix.target == 'runtime'
+        run: make test-app-updates UPDATES_APP="dist/release.noindex/Try Omarchy.app"
 
   # The guest package on Linux, the way a guest runs it: its tests on GNU
   # tools, its shell scripts, and its contracts with the Omarchy the factory
@@ -168,11 +176,10 @@ jobs:
   # cache when this change leaves its inputs alone; the change's own package
   # is offered the way the app offers its bundled one, so the guest's update
   # service installs it before first login. A change to the factory's inputs
-  # builds a new factory here instead. It stays on a GitHub-hosted runner: the
-  # virtual display needs vkms, which Namespace's kernel lacks.
+  # builds a new factory here instead.
   guest-desktop:
     name: Guest desktop (Linux)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ github.repository_owner == 'omacom' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32;container.privileged=true' || 'namespace-profile-untrusted-arm64-apple-12x32;container.privileged=true') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
 
     steps:
