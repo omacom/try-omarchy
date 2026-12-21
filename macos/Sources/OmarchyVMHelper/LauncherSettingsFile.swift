@@ -47,6 +47,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         FullscreenPreferenceStore.key,
         KeyboardRoutingPreferenceStore.key,
         VideoAccelerationPreferenceStore.key,
+        LockdownPreferenceStore.key,
     ]
 
     private enum Location {

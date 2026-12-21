@@ -6,6 +6,7 @@ enum LauncherPane: String, CaseIterable, Identifiable {
     case permissions = "Permissions"
     case sharing = "Sharing"
     case network = "Network"
+    case security = "Security"
     case virtualMachine = "Virtual Machine"
     case startup = "Startup"
 
@@ -24,7 +25,7 @@ enum LauncherPermission: String, CaseIterable, Identifiable {
 /// badges the pane that fixes each one.
 struct LauncherAttentionItem: Identifiable, Equatable {
     enum Kind: String {
-        case storage, network, usb, sharedFolder
+        case storage, network, usb, sharedFolder, security
     }
 
     let kind: Kind
@@ -38,6 +39,7 @@ struct LauncherAttentionItem: Identifiable, Equatable {
         case .storage: .virtualMachine
         case .network: .network
         case .usb, .sharedFolder: .sharing
+        case .security: .security
         }
     }
 }
@@ -92,6 +94,10 @@ final class LauncherState {
     var networkWarning: String?
     var portForwarding = StartMenuPresentation.portForwarding(mappings: [])
     var portCount = 0
+
+    var lockdown = LockdownPreferences.defaults
+    var launchedLockdown: LockdownPreferences?
+    var lockdownProblem: String?
 
     var resourcesSummary = ""
     var resourcesAreDefault = true
@@ -174,8 +180,10 @@ final class LauncherState {
     var pendingPermissions: [LauncherPermission] {
         var permissions: [LauncherPermission] = []
         if !accessibility.isGranted { permissions.append(.accessibility) }
-        if microphone.action == .request { permissions.append(.microphone) }
-        if camera.action == .request { permissions.append(.camera) }
+        if !lockdown.isEnabled {
+            if microphone.action == .request { permissions.append(.microphone) }
+            if camera.action == .request { permissions.append(.camera) }
+        }
         return permissions
     }
 
@@ -190,6 +198,10 @@ final class LauncherState {
         if let problem = storage?.problem {
             items.append(LauncherAttentionItem(kind: .storage, title: "Selected VM unavailable", detail: problem))
         }
+        if let problem = lockdownProblem {
+            items.append(LauncherAttentionItem(kind: .security, title: "Lockdown Mode settings", detail: problem))
+        }
+        guard !lockdown.isEnabled else { return items }
         if let networkWarning {
             items.append(LauncherAttentionItem(kind: .network, title: "Networking", detail: networkWarning))
         }

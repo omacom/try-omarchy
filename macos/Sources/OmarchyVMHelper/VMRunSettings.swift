@@ -21,6 +21,8 @@ struct VMRunLaunchSettings {
         FullscreenLaunchConfiguration.notchEnvironmentKey,
         FullscreenLaunchConfiguration.displaysEnvironmentKey,
         VideoAccelerationLaunchConfiguration.environmentKey,
+        LockdownLaunchConfiguration.environmentKey,
+        LockdownLaunchConfiguration.networkEnvironmentKey,
         VMResourceLaunchConfiguration.memoryEnvironmentKey,
         VMResourceLaunchConfiguration.cpuEnvironmentKey,
         VMResourceLaunchConfiguration.diskEnvironmentKey,
@@ -60,12 +62,25 @@ struct VMRunLaunchSettings {
                 message: storage.unavailableReason ?? "The VM's storage folder is not usable."))
         }
         let stored = settings(stateRoot)
+        let effectiveLockdown: LockdownPreferences
+        switch LockdownPreferences.resolve(
+            stored: LockdownPreferenceStore(storage: stored).loadResult(),
+            environment: baseEnvironment
+        ) {
+        case .success(let preferences):
+            effectiveLockdown = preferences
+        case .failure(let error):
+            return .failure(VMRunError(code: .invalidConfiguration, message: error.message))
+        }
+        let lockdownActive = effectiveLockdown.isEnabled
         lazy var interfaces = bridgeInterfaces()
 
         var network: VMNetworkPreferences
         var availability: BridgedNetworkAvailability?
         var notice: VMRunNotice?
-        if stored.settingData(forKey: VMNetworkPreferenceStore.key) != nil {
+        if lockdownActive {
+            network = VMNetworkPreferences()
+        } else if stored.settingData(forKey: VMNetworkPreferenceStore.key) != nil {
             network = VMNetworkPreferenceStore(storage: stored).load()
             if network.mode == .bridged {
                 availability = bridgedNetwork()
@@ -141,8 +156,16 @@ struct VMRunLaunchSettings {
             resolved[key] = value
             if key == PortForwardPolicy.environmentKey { mappings = [] }
         }
+        var finalEnvironment = VMNetworkPolicy.environment(base: resolved, preferences: network)
+        finalEnvironment = LockdownLaunchConfiguration.make(
+            baseEnvironment: finalEnvironment,
+            preferences: effectiveLockdown
+        ).environment
+        if lockdownActive {
+            mappings = []
+        }
         return .success(Self(
-            environment: VMNetworkPolicy.environment(base: resolved, preferences: network),
+            environment: finalEnvironment,
             stateRoot: stateRoot,
             portForwardMappings: mappings,
             bridgedNetwork: availability,
@@ -223,6 +246,7 @@ final class VMRunSettingsWindow {
         let fullscreenStore = FullscreenPreferenceStore(storage: settings)
         let keyboardRoutingStore = KeyboardRoutingPreferenceStore(storage: settings)
         let videoAccelerationStore = VideoAccelerationPreferenceStore(storage: settings)
+        let lockdownStore = LockdownPreferenceStore(storage: settings)
         let resourceStore = VMResourcePreferenceStore(storage: settings)
         let limits = VMResourceLimits.current
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
@@ -262,6 +286,7 @@ final class VMRunSettingsWindow {
                 FullscreenPreferenceStore(storage: settings).save(.defaults)
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
                 VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
+                LockdownPreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
             },
             sharedFolderStatus: {
@@ -315,6 +340,9 @@ final class VMRunSettingsWindow {
                 }
             } ?? .unavailable,
             networkService: networkService,
+            lockdownPreferences: { lockdownStore.load() },
+            lockdownProblem: { lockdownStore.problem() },
+            saveLockdownPreferences: { lockdownStore.save($0) },
             immersiveMode: { fullscreenStore.load().isImmersive },
             setImmersiveMode: { isImmersive in
                 var preferences = fullscreenStore.load()

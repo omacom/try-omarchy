@@ -22,6 +22,7 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                                                       legacyIsWritable: false)
     )
     private var stateRoot: URL?
+    private var launchedInLockdown = false
     private var bridgedNetwork: BridgedNetworkAvailability?
     private var currentBridgedNetwork: BridgedNetworkAvailability?
     private var settingsBridge: NativeSettingsBridge?
@@ -88,6 +89,7 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
         case .failure(let error): return fail(error)
         }
         stateRoot = settings.stateRoot
+        launchedInLockdown = settings.environment[LockdownLaunchConfiguration.environmentKey] == "1"
         bridgedNetwork = settings.bridgedNetwork
         if let notice = settings.notice { emit(.notice(notice)) }
         let context = VMRunSession.LaunchContext(
@@ -97,12 +99,15 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
             mayCreateFactoryRoot: true
         )
         session.start(arguments: [], context: { context }, beforeLaunch: { context in
-            if networkLayout.registration == .thisApp,
+            let isLockdown = context.environment[LockdownLaunchConfiguration.environmentKey] == "1"
+            if !isLockdown, networkLayout.registration == .thisApp,
                context.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue {
                 try NetworkService.prepare()
                 try NetworkService.verifyConnection()
             }
-            try PortForwardAvailability.validate(settings.portForwardMappings)
+            if !isLockdown {
+                try PortForwardAvailability.validate(settings.portForwardMappings)
+            }
         })
     }
 
@@ -245,7 +250,9 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                 emit(.progress(phase, percent: progress.percent))
             }
         case .ready(let qmpSocketPath):
-            startSettingsBridge(qmpSocketPath: qmpSocketPath)
+            if !launchedInLockdown {
+                startSettingsBridge(qmpSocketPath: qmpSocketPath)
+            }
             emit(.ready)
         case .launchFailed(let error):
             fail(VMRunFailure.error(for: error, productName: configuration.productName))

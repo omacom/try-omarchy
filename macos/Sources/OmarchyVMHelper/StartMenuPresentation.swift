@@ -421,4 +421,39 @@ enum StartMenuPresentation {
             ? "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding."
             : "Video decoding and encoding use the CPU."
     }
+
+    static func lockdownDetail(preferences: LockdownPreferences) -> String {
+        guard preferences.isEnabled else {
+            return "Sandbox QEMU and block access to Mac files, devices, clipboard, and local networks."
+        }
+        switch preferences.networkMode {
+        case .offline:
+            return "Active · Offline (air-gapped). Sandboxed QEMU with zero Mac integrations."
+        case .isolated:
+            return "Active · Isolated Internet. Public internet only; blocks localhost, LAN, and Tailscale."
+        }
+    }
+
+    static func lockdownNetworkTitle(_ mode: LockdownNetworkMode) -> String {
+        switch mode {
+        case .offline: "Offline (Air-Gapped)"
+        case .isolated: "Isolated Internet"
+        }
+    }
+
+    static func lockdownNetworkDetail(_ mode: LockdownNetworkMode) -> String {
+        switch mode {
+        case .offline:
+            return "No network interface inside Omarchy. QEMU has zero network access."
+        case .isolated:
+            return "Public internet only via a separate sandboxed helper. Blocks 127.0.0.1, LAN, Tailscale, and DNS rebinding."
+        }
+    }
+
+    static func lockdownStatusBadge(preferences: LockdownPreferences) -> String {
+        switch preferences.networkMode {
+        case .offline: "Lockdown · Offline"
+        case .isolated: "Lockdown · Isolated Internet"
+        }
+    }
 }
