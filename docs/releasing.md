@@ -213,8 +213,4 @@ and blend-state regression tests and rejects bundled Mach-O files targeting a
 version newer than 15.0 or strongly importing `strchrnul` (introduced in 15.4).
 These binary checks do not replace testing on the supported operating systems.
 
-Before publishing, boot the release app on macOS 15.0–15.3 and macOS 26. Verify
-the default terminal draws text correctly while resizing, check desktop
-rendering, and test both new and existing guests. By default every Mac must
-use EL1 without probing nested virtualization. Turn EL2 back on by default
-only after an M3-or-newer Mac boots to the desktop at EL2.
+Before publishing, boot the release app on macOS 15.0–15.3, macOS 26, and macOS 27.3+. Verify the default terminal draws text correctly while resizing, check desktop rendering, and test both new and existing guests. On macOS 27.3+, verify the **System & App Protection Override** flow: confirm that **Open Settings…** prompts for all-applications access and opens **System & App Protection Override**, that per-app (**Choose Apps**) access is detected as insufficient, and that granting **Override System Protections** enables Command-to-Super shortcuts. By default every Mac must use EL1 without probing nested virtualization. Turn EL2 back on by default only after an M3-or-newer Mac boots to the desktop at EL2.

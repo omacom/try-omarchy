@@ -41,13 +41,29 @@ struct AccessibilityPermissionRepairTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let probe = directory.appendingPathComponent("tccutil")
         let arguments = directory.appendingPathComponent("arguments")
-        try "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"${0%/*}/arguments\"\n".write(
+        try "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"${0%/*}/arguments\"\n".write(
             to: probe, atomically: true, encoding: .utf8
         )
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: probe.path)
         #expect(AccessibilityPermissionRepair.resetStaleEntry(
             bundleIdentifier: identifier, tccutilURL: probe
         ))
-        #expect(try String(contentsOf: arguments, encoding: .utf8) == "reset\nAccessibility\n\(identifier)\n")
+        #expect(try String(contentsOf: arguments, encoding: .utf8)
+            == "reset Accessibility \(identifier)\nreset AccessibilityPerTarget \(identifier)\n")
+    }
+
+    @Test("repair succeeds on macOS releases where AccessibilityPerTarget is unknown")
+    func ignoresUnknownPerTargetService() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let probe = directory.appendingPathComponent("tccutil")
+        try "#!/bin/bash\nif [[ \"$2\" == \"AccessibilityPerTarget\" ]]; then exit 70; fi\nexit 0\n".write(
+            to: probe, atomically: true, encoding: .utf8
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: probe.path)
+        #expect(AccessibilityPermissionRepair.resetStaleEntry(
+            bundleIdentifier: "dev.tryomarchy.native", tccutilURL: probe
+        ))
     }
 }

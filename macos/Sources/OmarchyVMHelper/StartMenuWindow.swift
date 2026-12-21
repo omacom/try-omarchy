@@ -26,7 +26,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow
     let state = LauncherState()
     private(set) var actions = LauncherActions()
-    private let accessibilityStatus: () -> Bool
+    private let accessibilityStatus: () -> AccessibilityTrustState
+    private let operatingSystemVersion: OperatingSystemVersion
     private let microphoneStatus: () -> MicrophoneAuthorizationState
     private let cameraStatus: () -> CameraAuthorizationState
     private let requestAccessibility: () -> Void
@@ -118,7 +119,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private(set) var keyboardRoutingEditor: KeyboardRoutingEditor?
 
     init(
-        accessibilityStatus: @escaping () -> Bool,
+        accessibilityStatus: @escaping () -> AccessibilityTrustState,
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         microphoneStatus: @escaping () -> MicrophoneAuthorizationState,
         cameraStatus: @escaping () -> CameraAuthorizationState = { .authorized },
         requestAccessibility: @escaping () -> Void,
@@ -183,6 +185,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         launch: @escaping () -> Void
     ) {
         self.accessibilityStatus = accessibilityStatus
+        self.operatingSystemVersion = operatingSystemVersion
         self.microphoneStatus = microphoneStatus
         self.cameraStatus = cameraStatus
         self.requestAccessibility = requestAccessibility
@@ -419,12 +422,15 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     private func updatePermissionState() {
-        let granted = accessibilityStatus()
-        state.accessibility = StartMenuPermissionPresentation(
-            detail: "Needed for the native keyboard experience with Super shortcuts.",
-            isGranted: granted,
-            actionTitle: granted ? nil : "Open Settings",
-            action: .request
+        state.accessibilityTitle = AccessibilityPermissionCopy.paneName(for: operatingSystemVersion)
+        state.permissionsFooter = StartMenuPresentation.permissionsFooter(
+            osVersion: operatingSystemVersion,
+            productName: state.productName
+        )
+        state.accessibility = StartMenuPresentation.accessibility(
+            state: accessibilityStatus(),
+            osVersion: operatingSystemVersion,
+            productName: state.productName
         )
         state.microphone = StartMenuPresentation.microphone(
             state: microphoneStatus(), requestInFlight: state.microphoneRequestInFlight

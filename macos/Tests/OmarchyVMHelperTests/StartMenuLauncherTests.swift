@@ -173,7 +173,7 @@ struct StartMenuLauncherTests {
     @Test("running settings drop below another app's window when they open it, and float again once key")
     func runningSettingsYieldToAnotherApp() {
         _ = NSApplication.shared
-        let menu = makeMenu(accessibilityStatus: { false })
+        let menu = makeMenu(accessibilityStatus: { .notGranted })
         defer { menu.dismiss() }
         menu.launchOmarchy()
         menu.virtualMachineDidStart {}
@@ -249,10 +249,10 @@ struct StartMenuLauncherTests {
     func activationPreservesLauncher() throws {
         _ = NSApplication.shared
         var storageReads = 0
-        var granted = false
+        var trustState: AccessibilityTrustState = .notGranted
         let menu = makeMenu(
             storageState: { storageReads += 1; return .defaultLocation },
-            accessibilityStatus: { granted }
+            accessibilityStatus: { trustState }
         )
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
@@ -263,7 +263,7 @@ struct StartMenuLauncherTests {
         #expect(menu.state.attentionCount(for: .permissions) == 1)
 
         for _ in 0..<10 { menu.applicationDidBecomeActive() }
-        granted = true
+        trustState = .granted
         menu.applicationDidBecomeActive()
 
         #expect(storageReads == initialReads)
@@ -274,13 +274,37 @@ struct StartMenuLauncherTests {
         #expect(menu.state.attentionCount(for: .permissions) == 0)
     }
 
+    @Test("per-app-only accessibility keeps prompting with a warning until all apps are allowed")
+    func perAppOnlyAccessibilityKeepsPrompting() {
+        _ = NSApplication.shared
+        var trustState: AccessibilityTrustState = .perAppOnly
+        let menu = makeMenu(
+            accessibilityStatus: { trustState },
+            operatingSystemVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.accessibilityTitle == "System & App Protection Override")
+        #expect(!menu.state.accessibility.isGranted)
+        #expect(menu.state.accessibility.warning?.contains("Choose Apps") == true)
+        #expect(menu.state.pendingPermissions == [.accessibility])
+        #expect(menu.state.attentionCount(for: .permissions) == 1)
+
+        trustState = .granted
+        menu.applicationDidBecomeActive()
+        #expect(menu.state.accessibility.isGranted)
+        #expect(menu.state.accessibility.warning == nil)
+        #expect(menu.state.pendingPermissions.isEmpty)
+        #expect(menu.state.attentionCount(for: .permissions) == 0)
+    }
+
     @Test("the first launch with unanswered permissions offers them once before starting")
     func firstLaunchPermissionPrompt() {
         _ = NSApplication.shared
         var launchCount = 0
         var promptShown = false
         let menu = makeMenu(
-            accessibilityStatus: { false },
+            accessibilityStatus: { .notGranted },
             microphoneStatus: { .notDetermined },
             cameraStatus: { .denied },
             permissionPromptShown: { promptShown },
@@ -556,7 +580,8 @@ struct StartMenuLauncherTests {
         storageState: @escaping () -> StorageLocationMenuState = { .defaultLocation },
         canResetStorage: Bool = true,
         storageLocation: (() -> String?)? = nil,
-        accessibilityStatus: @escaping () -> Bool = { true },
+        accessibilityStatus: @escaping () -> AccessibilityTrustState = { .granted },
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         microphoneStatus: @escaping () -> MicrophoneAuthorizationState = { .authorized },
         cameraStatus: @escaping () -> CameraAuthorizationState = { .authorized },
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
@@ -585,6 +610,7 @@ struct StartMenuLauncherTests {
         }
         return StartMenuWindow(
             accessibilityStatus: accessibilityStatus,
+            operatingSystemVersion: operatingSystemVersion,
             microphoneStatus: microphoneStatus,
             cameraStatus: cameraStatus,
             requestAccessibility: {},

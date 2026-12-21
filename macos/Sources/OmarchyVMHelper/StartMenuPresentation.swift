@@ -7,9 +7,27 @@ enum StartMenuPermissionAction: Equatable {
 
 struct StartMenuPermissionPresentation: Equatable {
     let detail: String
+    let detailLines: [String]?
+    let warning: String?
     let isGranted: Bool
     let actionTitle: String?
     let action: StartMenuPermissionAction?
+
+    init(
+        detail: String,
+        detailLines: [String]? = nil,
+        warning: String? = nil,
+        isGranted: Bool,
+        actionTitle: String?,
+        action: StartMenuPermissionAction?
+    ) {
+        self.detail = detail
+        self.detailLines = detailLines
+        self.warning = warning
+        self.isGranted = isGranted
+        self.actionTitle = actionTitle
+        self.action = action
+    }
 }
 
 struct StartMenuSharedFolderPresentation: Equatable {
@@ -54,6 +72,78 @@ enum StartMenuPresentation {
     static func resources(_ resources: VMResources) -> String {
         "\(resources.cpuCount) processor cores · \(resources.memoryGiB) GiB memory"
             + (resources.diskGiB.map { " · \($0) GiB disk" } ?? "")
+    }
+
+    static func accessibility(
+        state: AccessibilityTrustState,
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        productName: String = ProductName.defaultName
+    ) -> StartMenuPermissionPresentation {
+        switch state {
+        case .granted:
+            return StartMenuPermissionPresentation(
+                detail: "Super shortcuts and your full Mac keyboard work inside Omarchy.",
+                isGranted: true,
+                actionTitle: nil,
+                action: nil
+            )
+        case .perAppOnly:
+            let detail = "Choose Override System Protections (Control Your Entire Mac and All Apps) and confirm each row to enable Allow."
+            return StartMenuPermissionPresentation(
+                detail: detail,
+                detailLines: [detail],
+                warning: "Per-app access (“Choose Apps”) isn’t enough for Super shortcuts.",
+                isGranted: false,
+                actionTitle: "Open Settings",
+                action: .request
+            )
+        case .notGranted:
+            switch AccessibilityPermissionCopy.naming(for: osVersion) {
+            case .accessibility:
+                return StartMenuPermissionPresentation(
+                    detail: "Needed for Super shortcuts and your full Mac keyboard inside Omarchy.",
+                    isGranted: false,
+                    actionTitle: "Open Settings",
+                    action: .request
+                )
+            case .deviceControlAndDataAccess:
+                let lines = [
+                    "Needed for Super shortcuts and your full Mac keyboard.",
+                    "Allow \(productName) in Device Control and Data Access.",
+                ]
+                return StartMenuPermissionPresentation(
+                    detail: lines.joined(separator: " "),
+                    detailLines: lines,
+                    isGranted: false,
+                    actionTitle: "Open Settings",
+                    action: .request
+                )
+            case .systemAndAppProtectionOverride:
+                let lines = [
+                    "Needed for Super shortcuts and your full Mac keyboard.",
+                    "Choose Override System Protections (Control Your Entire Mac and All Apps) and confirm each row to enable Allow.",
+                ]
+                return StartMenuPermissionPresentation(
+                    detail: lines.joined(separator: " "),
+                    detailLines: lines,
+                    isGranted: false,
+                    actionTitle: "Open Settings",
+                    action: .request
+                )
+            }
+        }
+    }
+
+    static func permissionsFooter(
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        productName: String = ProductName.defaultName
+    ) -> String {
+        switch AccessibilityPermissionCopy.naming(for: osVersion) {
+        case .systemAndAppProtectionOverride:
+            return "On macOS 27.3 and newer, \(productName) appears under System & App Protection Override, not Accessibility (which is for assistive apps). Microphone and camera are optional; change these anytime in System Settings › Privacy & Security."
+        case .accessibility, .deviceControlAndDataAccess:
+            return "Microphone and camera are optional. Change these anytime in System Settings › Privacy & Security."
+        }
     }
 
     static func microphone(

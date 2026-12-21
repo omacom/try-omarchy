@@ -422,8 +422,9 @@ private struct PermissionsSection: View {
         Section {
             SettingRow(
                 icon: SettingIcon("accessibility", .blue),
-                title: "Accessibility",
-                detail: [state.accessibility.detail]
+                title: state.accessibilityTitle,
+                detail: state.accessibility.detailLines ?? [state.accessibility.detail],
+                warning: state.accessibility.warning
             ) {
                 PermissionControl(presentation: state.accessibility, action: actions.accessibilityAction)
             }
@@ -450,7 +451,7 @@ private struct PermissionsSection: View {
                 )
             }
         } footer: {
-            SectionNote("Microphone and camera are optional. Change these anytime in System Settings › Privacy & Security.")
+            SectionNote(state.permissionsFooter)
         }
     }
 }
@@ -468,8 +469,9 @@ private struct PermissionRows: View {
             case .accessibility:
                 SettingRow(
                     icon: SettingIcon("keyboard.fill", .blue),
-                    title: "Accessibility",
-                    detail: ["Use Super shortcuts and your full Mac keyboard inside Omarchy."]
+                    title: state.accessibilityTitle,
+                    detail: state.accessibility.detailLines ?? [state.accessibility.detail],
+                    warning: state.accessibility.warning
                 ) {
                     PermissionControl(presentation: state.accessibility, action: actions.accessibilityAction)
                 }
@@ -531,7 +533,7 @@ private struct PermissionPromptSheet: View {
             .formStyle(.grouped)
             .scrollDisabled(true)
             .scrollContentBackground(.hidden)
-            .frame(height: 230)
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Button("Cancel", action: actions.dismissPermissionPrompt)
