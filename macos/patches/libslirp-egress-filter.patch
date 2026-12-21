@@ -1,4 +1,4 @@
-Subject: [PATCH] Add egress filter callback and socket limit
+Subject: [PATCH] Add egress filter callback, socket limit, and IPv6 Unix guest forwarding
 
 diff --git a/meson.build b/meson.build
 index 47e3a36..13f4658 100644
@@ -72,7 +72,7 @@ index dc8565b..b92262c 100644
      if (ttl <= 0) {
          icmp_send_error(m, ICMP_TIMXCEED, ICMP_TIMXCEED_INTRANS, 0, NULL);
 diff --git a/src/libslirp.h b/src/libslirp.h
-index 240dfe8..84c3203 100644
+index 240dfe8..4e02994 100644
 --- a/src/libslirp.h
 +++ b/src/libslirp.h
 @@ -25,6 +25,7 @@ typedef SSIZE_T slirp_ssize_t;
@@ -83,7 +83,7 @@ index 240dfe8..84c3203 100644
  #include <netinet/in.h>
  #include <arpa/inet.h>
  #define SLIRP_EXPORT
-@@ -410,6 +411,17 @@ void slirp_set_debug(unsigned int flags);
+@@ -410,6 +411,21 @@ void slirp_set_debug(unsigned int flags);
  SLIRP_EXPORT
  void slirp_reset_debug(unsigned int flags);
  
@@ -98,25 +98,114 @@ index 240dfe8..84c3203 100644
 +SLIRP_EXPORT
 +void slirp_set_max_sockets(Slirp *slirp, unsigned int max_sockets);
 +
++SLIRP_EXPORT
++int slirp_add_unix6(Slirp *slirp, const char *unixsock,
++                    const struct in6_addr *guest_addr, int guest_port);
++
  #if defined(_WIN32)
  /* Windows utility functions: */
  
 diff --git a/src/libslirp.map b/src/libslirp.map
-index 315bdf0..0d321b2 100644
+index 315bdf0..385e3d1 100644
 --- a/src/libslirp.map
 +++ b/src/libslirp.map
-@@ -43,4 +43,6 @@ SLIRP_4.9 {
+@@ -43,4 +43,7 @@ SLIRP_4.9 {
      slirp_pollfds_fill_socket;
      slirp_set_debug;
      slirp_reset_debug;
 +    slirp_set_egress_filter;
 +    slirp_set_max_sockets;
++    slirp_add_unix6;
  } SLIRP_4.7;
+diff --git a/src/misc.c b/src/misc.c
+index 0cf1b6a..a207bf1 100644
+--- a/src/misc.c
++++ b/src/misc.c
+@@ -35,6 +35,7 @@ struct gfwd_list *add_guestfwd(struct gfwd_list **ex_ptr, SlirpWriteCb write_cb,
+ 
+     f->write_cb = write_cb;
+     f->opaque = opaque;
++    f->ex_af = AF_INET;
+     f->ex_fport = port;
+     f->ex_addr = addr;
+     f->ex_next = *ex_ptr;
+@@ -63,11 +64,27 @@ struct gfwd_list *add_unix(struct gfwd_list **ex_ptr, const char *unixsock,
+     return f;
+ }
+ 
++struct gfwd_list *add_unix6(struct gfwd_list **ex_ptr, const char *unixsock,
++                            struct in6_addr addr6, int port)
++{
++    struct gfwd_list *f = g_new0(struct gfwd_list, 1);
++
++    f->ex_af = AF_INET6;
++    f->ex_fport = port;
++    f->ex_addr6 = addr6;
++    f->ex_unix = g_strdup(unixsock);
++    f->ex_next = *ex_ptr;
++    *ex_ptr = f;
++
++    return f;
++}
++
+ int remove_guestfwd(struct gfwd_list **ex_ptr, struct in_addr addr, int port)
+ {
+     for (; *ex_ptr != NULL; ex_ptr = &((*ex_ptr)->ex_next)) {
+         struct gfwd_list *f = *ex_ptr;
+-        if (f->ex_addr.s_addr == addr.s_addr && f->ex_fport == port) {
++        if (f->ex_af == AF_INET && f->ex_addr.s_addr == addr.s_addr &&
++            f->ex_fport == port) {
+             *ex_ptr = f->ex_next;
+             g_free(f->ex_exec);
+             g_free(f);
+diff --git a/src/misc.h b/src/misc.h
+index ff50e79..58009db 100644
+--- a/src/misc.h
++++ b/src/misc.h
+@@ -11,7 +11,9 @@
+ struct gfwd_list {
+     SlirpWriteCb write_cb;
+     void *opaque;
++    int ex_af; /* AF_INET or AF_INET6 */
+     struct in_addr ex_addr; /* Server address */
++    struct in6_addr ex_addr6; /* Server IPv6 address */
+     int ex_fport; /* Port to telnet to (network order) */
+     char *ex_exec; /* Command line of what to exec */
+     char *ex_unix; /* unix socket */
+@@ -77,6 +79,8 @@ struct gfwd_list *add_exec(struct gfwd_list **ex_ptr, const char *cmdline,
+  * port */
+ struct gfwd_list *add_unix(struct gfwd_list **ex_ptr, const char *unixsock,
+                            struct in_addr addr, int port);
++struct gfwd_list *add_unix6(struct gfwd_list **ex_ptr, const char *unixsock,
++                            struct in6_addr addr6, int port);
+ 
+ /* Remove the guest forward bound to the given address and port */
+ int remove_guestfwd(struct gfwd_list **ex_ptr, struct in_addr addr, int port);
 diff --git a/src/slirp.c b/src/slirp.c
-index 9b7526a..c00920f 100644
+index 9b7526a..08847d8 100644
 --- a/src/slirp.c
 +++ b/src/slirp.c
-@@ -1742,3 +1742,30 @@ void slirp_send_packet_all(Slirp *slirp, const void *buf, size_t len)
+@@ -1240,7 +1240,8 @@ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+             /* TODO: IPv6 */
+             for (ex_ptr = slirp->guestfwd_list; ex_ptr;
+                  ex_ptr = ex_ptr->ex_next) {
+-                if (ex_ptr->ex_addr.s_addr == ah->ar_tip)
++                if (ex_ptr->ex_af == AF_INET &&
++                    ex_ptr->ex_addr.s_addr == ah->ar_tip)
+                     goto arp_ok;
+             }
+             return;
+@@ -1593,7 +1594,8 @@ static bool check_guestfwd(Slirp *slirp, struct in_addr *guest_addr,
+ 
+     /* check if the port is "bound" */
+     for (tmp_ptr = slirp->guestfwd_list; tmp_ptr; tmp_ptr = tmp_ptr->ex_next) {
+-        if (guest_port == ntohs(tmp_ptr->ex_fport) &&
++        if (tmp_ptr->ex_af == AF_INET &&
++            guest_port == ntohs(tmp_ptr->ex_fport) &&
+             guest_addr->s_addr == tmp_ptr->ex_addr.s_addr)
+             return false;
+     }
+@@ -1742,3 +1744,65 @@ void slirp_send_packet_all(Slirp *slirp, const void *buf, size_t len)
                      (unsigned long)len);
      }
  }
@@ -146,6 +235,41 @@ index 9b7526a..c00920f 100644
 +    }
 +    return slirp->egress_filter(addr, addrlen, protocol,
 +                                slirp->egress_filter_opaque);
++}
++
++int slirp_add_unix6(Slirp *slirp, const char *unixsock,
++                    const struct in6_addr *guest_addr, int guest_port)
++{
++#ifdef G_OS_UNIX
++    struct gfwd_list *tmp_ptr;
++
++    if (!slirp || !unixsock || !guest_addr || guest_port <= 0 ||
++        guest_port > 65535) {
++        return -1;
++    }
++    if (!in6_equal_net(guest_addr, &slirp->vprefix_addr6,
++                       slirp->vprefix_len)) {
++        return -1;
++    }
++    if (!slirp->disable_dns &&
++        in6_equal(guest_addr, &slirp->vnameserver_addr6) &&
++        guest_port == 53) {
++        return -1;
++    }
++    for (tmp_ptr = slirp->guestfwd_list; tmp_ptr; tmp_ptr = tmp_ptr->ex_next) {
++        if (tmp_ptr->ex_af == AF_INET6 &&
++            guest_port == ntohs(tmp_ptr->ex_fport) &&
++            in6_equal(guest_addr, &tmp_ptr->ex_addr6)) {
++            return -1;
++        }
++    }
++
++    add_unix6(&slirp->guestfwd_list, unixsock, *guest_addr, htons(guest_port));
++    return 0;
++#else
++    g_warn_if_reached();
++    return -1;
++#endif
 +}
 diff --git a/src/slirp.h b/src/slirp.h
 index 746f6e5..0391f47 100644
@@ -215,8 +339,84 @@ index fa48cda..e7c82b9 100644
      return 0;
  }
  
+diff --git a/src/state.c b/src/state.c
+index 4e282b4..337d4f0 100644
+--- a/src/state.c
++++ b/src/state.c
+@@ -316,7 +316,7 @@ int slirp_state_save(Slirp *slirp, SlirpWriteCb write_cb, void *opaque)
+     };
+ 
+     for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next)
+-        if (ex_ptr->write_cb) {
++        if (ex_ptr->ex_af == AF_INET && ex_ptr->write_cb) {
+             struct socket *so;
+             so = slirp_find_ctl_socket(slirp, ex_ptr->ex_addr,
+                                        ntohs(ex_ptr->ex_fport));
+@@ -365,7 +365,7 @@ int slirp_state_load(Slirp *slirp, int version_id, SlirpReadCb read_cb,
+             return -EINVAL;
+         }
+         for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next) {
+-            if (ex_ptr->write_cb &&
++            if (ex_ptr->ex_af == AF_INET && ex_ptr->write_cb &&
+                 so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr &&
+                 so->so_fport == ex_ptr->ex_fport) {
+                 break;
+diff --git a/src/tcp_input.c b/src/tcp_input.c
+index 6617d38..2657e1b 100644
+--- a/src/tcp_input.c
++++ b/src/tcp_input.c
+@@ -387,10 +387,16 @@ findso:
+              */
+             for (ex_ptr = slirp->guestfwd_list; ex_ptr;
+                  ex_ptr = ex_ptr->ex_next) {
+-                if (ex_ptr->ex_fport == ti->ti_dport &&
++                if (af == AF_INET && ex_ptr->ex_af == AF_INET &&
++                    ex_ptr->ex_fport == ti->ti_dport &&
+                     ti->ti_dst.s_addr == ex_ptr->ex_addr.s_addr) {
+                     break;
+                 }
++                if (af == AF_INET6 && ex_ptr->ex_af == AF_INET6 &&
++                    ex_ptr->ex_fport == ti->ti_dport &&
++                    in6_equal(&ti->ti_dst6, &ex_ptr->ex_addr6)) {
++                    break;
++                }
+             }
+             if (!ex_ptr) {
+                 goto dropwithreset;
+@@ -603,7 +609,8 @@ findso:
+             /* May be an add exec */
+             for (ex_ptr = slirp->guestfwd_list; ex_ptr;
+                  ex_ptr = ex_ptr->ex_next) {
+-                if (ex_ptr->ex_fport == so->so_fport &&
++                if (ex_ptr->ex_af == AF_INET &&
++                    ex_ptr->ex_fport == so->so_fport &&
+                     so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr) {
+                     so->so_state |= SS_CTL;
+                     break;
+@@ -613,6 +620,21 @@ findso:
+                 goto cont_input;
+             }
+             /* CTL_ALIAS: Do nothing, tcp_fconnect will be called on it */
++        } else if (af == AF_INET6 &&
++                   in6_equal_net(&so->so_faddr6, &slirp->vprefix_addr6,
++                                 slirp->vprefix_len)) {
++            for (ex_ptr = slirp->guestfwd_list; ex_ptr;
++                 ex_ptr = ex_ptr->ex_next) {
++                if (ex_ptr->ex_af == AF_INET6 &&
++                    ex_ptr->ex_fport == so->so_fport6 &&
++                    in6_equal(&so->so_faddr6, &ex_ptr->ex_addr6)) {
++                    so->so_state |= SS_CTL;
++                    break;
++                }
++            }
++            if (so->so_state & SS_CTL) {
++                goto cont_input;
++            }
+         }
+ 
+         if (so->so_emu & EMU_NOCONNECT) {
 diff --git a/src/tcp_subr.c b/src/tcp_subr.c
-index 443ebc7..34592b6 100644
+index 443ebc7..482d648 100644
 --- a/src/tcp_subr.c
 +++ b/src/tcp_subr.c
 @@ -438,10 +438,22 @@ void tcp_sockclosed(struct tcpcb *tp)
@@ -262,6 +462,24 @@ index 443ebc7..34592b6 100644
  
          /* We don't care what port we get */
          ret = connect(s, (struct sockaddr *)&addr, sockaddr_size(&addr));
+@@ -1043,8 +1050,15 @@ int tcp_ctl(struct socket *so)
+     /* TODO: IPv6 */
+     /* Check if it's pty_exec */
+     for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next) {
+-        if (ex_ptr->ex_fport == so->so_fport &&
+-            so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr) {
++        bool match = false;
++        if (so->so_ffamily == AF_INET && ex_ptr->ex_af == AF_INET) {
++            match = ex_ptr->ex_fport == so->so_fport &&
++                    so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr;
++        } else if (so->so_ffamily == AF_INET6 && ex_ptr->ex_af == AF_INET6) {
++            match = ex_ptr->ex_fport == so->so_fport6 &&
++                    in6_equal(&so->so_faddr6, &ex_ptr->ex_addr6);
++        }
++        if (match) {
+             if (ex_ptr->write_cb) {
+                 so->s = SLIRP_INVALID_SOCKET;
+                 so->guestfwd = ex_ptr;
 diff --git a/src/udp.c b/src/udp.c
 index 3ac61bc..c3f5ff5 100644
 --- a/src/udp.c
@@ -281,10 +499,10 @@ index 3ac61bc..c3f5ff5 100644
          if (slirp_bind_outbound(so, af) != 0) {
 diff --git a/test/egress-filter-test.c b/test/egress-filter-test.c
 new file mode 100644
-index 0000000..36008d5
+index 0000000..96218a3
 --- /dev/null
 +++ b/test/egress-filter-test.c
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,242 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#undef NDEBUG
 +#include "slirp.h"
@@ -296,6 +514,7 @@ index 0000000..36008d5
 +#include <stdlib.h>
 +#include <string.h>
 +#include <sys/socket.h>
++#include <sys/un.h>
 +#include <unistd.h>
 +
 +struct filter_log {
@@ -475,6 +694,51 @@ index 0000000..36008d5
 +    sofree(s2);
 +    udp_detach(s1);
 +
++    /* IPv6 Unix guest forwarding for [fec0::3]:53 */
++    slirp_set_max_sockets(slirp, 16);
++    char unix_dir[] = "/tmp/slirp-unix6-test.XXXXXX";
++    assert(mkdtemp(unix_dir) != NULL);
++    char unix_path[128];
++    snprintf(unix_path, sizeof(unix_path), "%s/dns.sock", unix_dir);
++    int usrv = socket(AF_UNIX, SOCK_STREAM, 0);
++    assert(usrv >= 0);
++    struct sockaddr_un usa;
++    memset(&usa, 0, sizeof(usa));
++    usa.sun_family = AF_UNIX;
++    strncpy(usa.sun_path, unix_path, sizeof(usa.sun_path) - 1);
++    assert(bind(usrv, (struct sockaddr *)&usa, sizeof(usa)) == 0);
++    assert(listen(usrv, 4) == 0);
++
++    struct in6_addr dns6, pub6;
++    assert(inet_pton(AF_INET6, "fec0::3", &dns6) == 1);
++    assert(inet_pton(AF_INET6, "2606:4700:4700::1111", &pub6) == 1);
++    assert(slirp_add_unix6(slirp, unix_path, &pub6, 53) == -1);
++    assert(slirp_add_unix6(slirp, unix_path, &dns6, 0) == -1);
++    assert(slirp_add_unix6(slirp, unix_path, &dns6, 53) == 0);
++    assert(slirp_add_unix6(slirp, unix_path, &dns6, 53) == -1);
++
++    struct socket *v6so = socreate(slirp, IPPROTO_TCP);
++    v6so->fhost.sin6.sin6_family = AF_INET6;
++    v6so->fhost.sin6.sin6_addr = dns6;
++    v6so->fhost.sin6.sin6_port = htons(53);
++    tcp_attach(v6so);
++    assert(tcp_ctl(v6so) == 1);
++    int accepted = accept(usrv, NULL, NULL);
++    assert(accepted >= 0);
++    close(accepted);
++    tcp_close(v6so->so_tcpcb);
++
++    struct socket *v6bad = socreate(slirp, IPPROTO_TCP);
++    v6bad->fhost.sin6.sin6_family = AF_INET6;
++    v6bad->fhost.sin6.sin6_addr = dns6;
++    v6bad->fhost.sin6.sin6_port = htons(80);
++    tcp_attach(v6bad);
++    assert(tcp_ctl(v6bad) == 0);
++    tcp_close(v6bad->so_tcpcb);
++
++    close(usrv);
++    unlink(unix_path);
++    rmdir(unix_dir);
 +    slirp_cleanup(slirp);
 +    close(srv);
 +    close(udp_srv);
