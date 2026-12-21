@@ -53,6 +53,8 @@ Choose one USB device in the launcher's **Sharing** pane, and Omarchy gets it at
 
 Turn on **Lockdown Mode** in the launcher's **Security** pane before running untrusted code or agents. Your normal Sharing and Network settings are kept and restored when you turn Lockdown Mode off.
 
+If you switch to the default folder because a drive is disconnected, the VM in that folder uses its own Lockdown settings. If the VM settings file is damaged, launch stops. Saving your Lockdown choice in **Security** replaces the damaged file.
+
 - **Mac data and device integrations turn off:** shared folders, clipboard, camera, microphone, audio, Touch ID, FIDO, USB passthrough, port forwarding, bridged networking, and automatic integration-package sharing are disabled. Only local display/window sizing and basic boot metadata (keyboard geometry, locale, and initial time zone) remain.
 - **QEMU runs in a macOS sandbox:** QEMU can read and write only the selected VM's disk and private run folder (plus read-only app bundle and required macOS graphics libraries), has no access to your home folder or other VMs, and cannot make direct network connections.
 - **Offline (Air-Gapped):** Omarchy starts with no network interface and zero network access.

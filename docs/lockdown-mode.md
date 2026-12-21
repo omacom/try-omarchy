@@ -24,7 +24,7 @@ To keep the local graphical window, keyboard, and clean shutdown working, Lockdo
 
 ### Fail-closed preference handling
 
-If saved Lockdown Mode settings are unreadable, come from a newer schema version, or contain an unrecognized network mode, Try Omarchy fails closed and refuses to launch the VM instead of reverting to normal mode. Running-VM status badges display the immutable Lockdown configuration the running VM was actually launched with; toggling Lockdown Mode while a VM is already running takes effect only after a restart.
+If saved Lockdown Mode settings are unreadable, come from a newer schema version, or contain an unrecognized network mode, Try Omarchy fails closed and refuses to launch the VM instead of reverting to normal mode. If the entire VM settings file is damaged, save Lockdown Mode in Security to replace the damaged file before changing other settings. After a storage fallback, the selected VM’s own Lockdown settings apply. Running-VM status badges display the immutable Lockdown configuration the running VM was actually launched with; toggling Lockdown Mode while a VM is already running takes effect only after a restart.
 
 ### OS-level macOS Seatbelt sandbox around QEMU
 

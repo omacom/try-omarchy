@@ -334,7 +334,8 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
                 self?.lockdownPreferenceStore.problem()
             },
             saveLockdownPreferences: { [weak self] preferences in
-                self?.lockdownPreferenceStore.save(preferences) ?? "The VM controller is unavailable."
+                guard let self else { return "The VM controller is unavailable." }
+                return self.lockdownPreferenceStore.save(preferences)
             },
             immersiveMode: { [weak self] in
                 self?.fullscreenPreferenceStore.load().isImmersive ?? true
@@ -455,6 +456,13 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             guard accessibilityDecision.allowsLaunch else {
                 throw HelperError.io("accessibility policy unexpectedly prevented launch")
             }
+            // Switching to the default is an acceptable way to start a VM, so
+            // both `.available` and `.switchedToDefault` proceed here.
+            guard isDisposable || resolveStorageLocationAvailability() != .cancelled else {
+                launchedLockdown = nil
+                startMenuWindow?.launchDidAbort()
+                return
+            }
             let effectiveLockdown = try resolveLockdownPreferences()
             launchedLockdown = effectiveLockdown
             if !effectiveLockdown.isEnabled {
@@ -465,15 +473,6 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
                 guard microphoneDecision.allowsLaunch else {
                     throw HelperError.io("microphone policy unexpectedly prevented audio playback")
                 }
-            }
-            // Switching to the default is an acceptable way to start a VM, so
-            // both `.available` and `.switchedToDefault` proceed here.
-            guard isDisposable || resolveStorageLocationAvailability() != .cancelled else {
-                launchedLockdown = nil
-                startMenuWindow?.launchDidAbort()
-                return
-            }
-            if !effectiveLockdown.isEnabled {
                 let cameraDecision = CameraPreflight.decision()
                 if let warning = cameraDecision.warning {
                     fputs("[camera] \(warning)\n", stderr)

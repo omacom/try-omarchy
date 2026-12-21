@@ -345,15 +345,17 @@ for forbidden in ("OMARCHY_NETWORK_MODE", "OMARCHY_QEMU_GPU_PORT_FORWARDS", "OMA
         fail(f"Lockdown Mode leaked {forbidden}: {lockdown_env}")
 
 # Unreadable or unsupported stored Lockdown Mode settings fail closed (refuse launch).
-settings.write_text(json.dumps({"schemaVersion": 1, "settings": {
+unsupported = json.dumps({"schemaVersion": 1, "settings": {
     "lockdownPreferences": {"schemaVersion": 99, "isEnabled": False, "networkMode": "offline"},
-}}))
-settings.chmod(0o600)
-run = RunMode(configuration)
-first = run.next()
-if first["event"] != "error" or first.get("code") != "invalid-configuration":
-    fail(f"invalid Lockdown Mode config did not fail closed: {first}")
-run.finish(1)
+}})
+for damaged in (unsupported, '{"schemaVersion":1,'):
+    settings.write_text(damaged)
+    settings.chmod(0o600)
+    run = RunMode(configuration)
+    first = run.next()
+    if first["event"] != "error" or first.get("code") != "invalid-configuration":
+        fail(f"invalid Lockdown Mode config did not fail closed: {first}")
+    run.finish(1)
 
 # A stored bridged choice that cannot start says so in a notice, then starts
 # with shared networking. A kit asks the daemon its embedding app registered,
