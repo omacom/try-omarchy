@@ -166,6 +166,7 @@ class PipeWireMirror:
         # PipeWire may have restarted while the host was answering, so check
         # the cached graph is still loaded before trusting it.
         if inventory != self.inventory or not set(self.module_ids).issubset(loaded_module_ids()):
+            self.inventory = None
             self._reconcile(outputs, inputs)
             self.inventory = inventory
         self._set_selected("output", selected_output)

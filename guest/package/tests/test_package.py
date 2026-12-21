@@ -1565,6 +1565,50 @@ class AudioBridge(unittest.TestCase):
                 if mod == "module-remap-sink":
                     self.assertIn("master=alsa_output.pci-1", args)
 
+    def test_retry_recreates_missing_endpoint_after_failed_reconcile(self):
+        bridge = load(FILES / "usr/bin/omarchy-native-audio-bridge", "audio_bridge")
+        pactl, modules, _, _, calls = self._fake_pipewire()
+        fail_next_load = [False]
+
+        def flaky_pactl(*arguments, check=True):
+            if arguments[0] == "load-module" and fail_next_load[0]:
+                fail_next_load[0] = False
+                raise RuntimeError("pactl load-module: timed out")
+            return pactl(*arguments, check=check)
+
+        mirror = bridge.PipeWireMirror(lambda message: None)
+        catalog = {
+            "type": "catalog",
+            "outputs": [{"deviceUID": "mac-speakers", "name": "MacBook Pro Speakers"}],
+            "inputs": [{"deviceUID": "mac-mic", "name": "MacBook Pro Microphone"}],
+            "selectedOutputUID": None,
+            "selectedInputUID": None,
+        }
+
+        with mock.patch.object(bridge, "run_pactl", flaky_pactl):
+            mirror.apply(catalog)
+            speakers_name = bridge.endpoint_name("output", "mac-speakers")
+            speakers_id = next(mid for mid, (_, args) in modules.items() if f"sink_name={speakers_name}" in args)
+            surviving = {mid: spec for mid, spec in modules.items() if mid != speakers_id}
+            modules.pop(speakers_id)
+
+            fail_next_load[0] = True
+            with self.assertRaises(RuntimeError):
+                mirror.apply(catalog)
+            self.assertNotIn(speakers_name, mirror.endpoints)
+            self.assertIsNone(mirror.inventory)
+
+            calls.clear()
+            mirror.apply(catalog)
+            self.assertEqual([c for c in calls if c[0] == "unload-module"], [])
+            loads = [c for c in calls if c[0] == "load-module"]
+            self.assertEqual(len(loads), 1)
+            self.assertIn(f"sink_name={speakers_name}", " ".join(loads[0]))
+            self.assertIn(speakers_name, mirror.endpoints)
+            self.assertEqual(len(modules), 4)
+            for mid, spec in surviving.items():
+                self.assertEqual(modules.get(mid), spec)
+
 
 class ClockRecovery(unittest.TestCase):
     def recover(self, rtc_name):
