@@ -363,13 +363,14 @@ diff -ruN a/src/socket.c b/src/socket.c
 diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 --- a/test/host-isolation-test.c	1969-12-31 19:00:00
 +++ b/test/host-isolation-test.c	2026-12-20 18:53:25
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,489 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#include "libslirp.h"
 +#include <arpa/inet.h>
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <poll.h>
++#include <signal.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
@@ -684,6 +685,7 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +    struct in_addr hostfwd_addr = { .s_addr = htonl(INADDR_LOOPBACK) };
 +    struct in_addr guest_addr = { .s_addr = htonl(0x0a00020f) };
 +
++    alarm(20);
 +    cfg.version = 6;
 +    cfg.in_enabled = true;
 +    cfg.vnetwork.s_addr = htonl(0x0a000200);
@@ -827,8 +829,13 @@ diff -ruN a/test/host-isolation-test.c b/test/host-isolation-test.c
 +    fwd.sin_addr = hostfwd_addr;
 +    fwd.sin_port = htons(fwd_port);
 +    guest_tcp_ssh = 0;
-+    if (client < 0 ||
-+        connect(client, (struct sockaddr *)&fwd, sizeof(fwd)) < 0) {
++    if (client < 0) {
++        slirp_cleanup(slirp);
++        return fail("host forward connect failed");
++    }
++    fcntl(client, F_SETFL, O_NONBLOCK);
++    if (connect(client, (struct sockaddr *)&fwd, sizeof(fwd)) < 0 &&
++        errno != EINPROGRESS) {
 +        slirp_cleanup(slirp);
 +        return fail("host forward connect failed");
 +    }

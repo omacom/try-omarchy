@@ -10,8 +10,6 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-import urllib.parse
-import urllib.request
 
 NATIVE = Path(__file__).resolve().parents[1]
 ROOT = NATIVE.parent
@@ -76,39 +74,51 @@ def obtain_cached(name, expected, directory, fetch):
     return target
 
 
+def curl(url, output=None, headers=()):
+    command = [
+        "curl", "--fail", "--location", "--silent", "--show-error",
+        "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "--retry", "3", "--connect-timeout", "20", "--max-time", "120",
+    ]
+    for header in headers:
+        command.extend(["--header", header])
+    if output is None:
+        command.append(url)
+        return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+    command.extend(["--output", str(output), url])
+    subprocess.run(command, check=True)
+
+
 def obtain_slirp_archive(directory):
     def fetch(target):
-        urllib.request.urlretrieve(SLIRP_URL, target)
+        curl(SLIRP_URL, target)
 
     return obtain_cached(SLIRP_ARCHIVE, SLIRP_SHA256, directory, fetch)
 
 
 def obtain_bottle(formula, name, expected, directory):
     def fetch(target):
-        query = urllib.parse.urlencode({
-            "service": "ghcr.io",
-            "scope": f"repository:homebrew/core/{formula}:pull",
-        })
-        with urllib.request.urlopen(f"https://ghcr.io/token?{query}") as response:
-            token = json.load(response)["token"]
-        request = urllib.request.Request(
+        token = json.loads(curl(
+            "https://ghcr.io/token?service=ghcr.io"
+            f"&scope=repository:homebrew/core/{formula}:pull"
+        ))["token"]
+        curl(
             f"https://ghcr.io/v2/homebrew/core/{formula}/blobs/sha256:{expected}",
-            headers={"Authorization": f"Bearer {token}"},
+            target,
+            headers=(f"Authorization: Bearer {token}",),
         )
-        with urllib.request.urlopen(request) as response, open(target, "wb") as out:
-            shutil.copyfileobj(response, out)
 
     return obtain_cached(name, expected, directory, fetch)
 
 
 def relocate(dylib, replacements):
     subprocess.run(["install_name_tool", "-id", str(dylib), str(dylib)],
-                   check=True, stderr=subprocess.DEVNULL)
+                   check=True, timeout=30, stderr=subprocess.DEVNULL)
     for old, new in replacements:
         subprocess.run(["install_name_tool", "-change", old, str(new), str(dylib)],
-                       check=True, stderr=subprocess.DEVNULL)
+                       check=True, timeout=30, stderr=subprocess.DEVNULL)
     subprocess.run(["codesign", "--force", "--sign", "-", str(dylib)],
-                   check=True, stderr=subprocess.DEVNULL)
+                   check=True, timeout=30, stderr=subprocess.DEVNULL)
 
 
 def supply_glib(directory):
@@ -181,7 +191,7 @@ class HostIsolationPatchTests(unittest.TestCase):
                 subprocess.run(
                     ["patch", "-d", str(src), "-p1", "-f", "-i",
                      str(NATIVE / "patches" / name)],
-                    check=True, stdout=subprocess.DEVNULL,
+                    check=True, timeout=30, stdout=subprocess.DEVNULL,
                 )
             build = src / "build"
             build.mkdir()
@@ -201,7 +211,7 @@ class HostIsolationPatchTests(unittest.TestCase):
                 ["cc", "-std=gnu99", "-fPIC", "-dynamiclib",
                  f"-I{src / 'src'}", f"-I{build}", *glib_cflags, "-lresolv",
                  *sources, "-o", str(dylib)],
-                check=True,
+                check=True, timeout=60,
             )
             binary = root / "host-isolation-test"
             test_c = root / "host-isolation-test.c"
@@ -210,13 +220,13 @@ class HostIsolationPatchTests(unittest.TestCase):
                 ["cc", "-std=gnu99", "-Wall", "-Wextra", "-Werror",
                  f"-I{src / 'src'}", f"-I{build}", str(test_c), str(dylib),
                  "-o", str(binary)],
-                check=True,
+                check=True, timeout=30,
             )
             env = os.environ.copy()
             env["DYLD_LIBRARY_PATH"] = ":".join(
                 [str(root), *(str(path) for path in glib_libdirs)]
             )
-            subprocess.run([str(binary)], check=True, env=env)
+            subprocess.run([str(binary)], check=True, timeout=30, env=env)
 
 
 if __name__ == "__main__":

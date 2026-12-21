@@ -362,18 +362,24 @@ struct VMRunClientTests {
 
     @Test func terminateSendsTheSecondSignalThatStopsAtOnce() throws {
         let (kit, root) = try fakeKit(helper: """
-            #!/bin/bash
-            read -r config
-            signals=0
-            trap 'signals=$((signals + 1))' TERM
-            # One sleeper and no fork per turn: two signals that land while bash
-            # forks are merged into one on a busy machine.
-            sleep 30 &
-            sleeper=$!
-            echo '{"version":1,"event":"ready"}'
-            while ((signals < 2)); do wait "$sleeper"; done
-            kill "$sleeper"
-            echo '{"version":1,"event":"exited","status":0}'
+            #!/usr/bin/env python3
+            # bash 3.2 merges two SIGTERMs that arrive before the trap runs.
+            # Darwin kqueue reports the delivery count, as the real helper does.
+            import select, signal, sys
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            queue = select.kqueue()
+            queue.control(
+                [select.kevent(signal.SIGTERM, select.KQ_FILTER_SIGNAL, select.KQ_EV_ADD)],
+                0, 0)
+            sys.stdin.readline()
+            sys.stdout.write('{"version":1,"event":"ready"}\\n')
+            sys.stdout.flush()
+            seen = 0
+            while seen < 2:
+                for event in queue.control(None, 1, None):
+                    seen += event.data
+            sys.stdout.write('{"version":1,"event":"exited","status":0}\\n')
+            sys.stdout.flush()
             """)
         defer { try? FileManager.default.removeItem(at: root) }
         let client = VMRunClient(kit: kit)
