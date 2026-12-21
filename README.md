@@ -36,7 +36,7 @@ The first launch downloads the Omarchy image (about 3 GB). You need an Apple Sil
 - The Mac camera, available to Omarchy as a webcam
 - The Mac's battery in the Omarchy bar, including detailed information
 - One shared Mac folder, under the same name (`~/Work` stays `~/Work`)
-- Touch ID for `sudo` and 1Password
+- Touch ID for `sudo`, 1Password and Bitwarden
 - Port forwarding, SSH, bridged networking and USB passthrough (experimental)
 
 **Limitations:**

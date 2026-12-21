@@ -66,6 +66,25 @@ struct NativeAuthenticationBridgeTests {
         }
     }
 
+    @Test("Bitwarden unlock is separated from sudo and other unlock actions")
+    func bitwardenRequestSchema() throws {
+        let line = Data(
+            #"{"challenge":"\#(challenge)","guestId":"\#(guestID)","operation":"bitwarden-unlock","requestId":"\#(requestID)","requestingUser":"test","service":"com.bitwarden.Bitwarden.unlock","tty":"","type":"authorize","user":"test","version":3}"#.utf8
+        )
+        let request = try NativeAuthenticationRequest.decode(line)
+        #expect(request.operation == .bitwardenUnlock)
+        #expect(request.operation.localizedReason == "Unlock Bitwarden in the focused Try Omarchy guest")
+        for (field, value) in [
+            ("service", "sudo"), ("service", "com.1password.1Password.unlock"),
+            ("requestingUser", "other"), ("tty", "/dev/pts/4"), ("operation", "sudo"),
+        ] {
+            var object = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            object[field] = value
+            let invalid = try JSONSerialization.data(withJSONObject: object)
+            #expect(throws: HelperError.self) { try NativeAuthenticationRequest.decode(invalid) }
+        }
+    }
+
     @Test("enrollment cannot smuggle sudo context")
     func enrollmentSchema() throws {
         let valid = Data(
