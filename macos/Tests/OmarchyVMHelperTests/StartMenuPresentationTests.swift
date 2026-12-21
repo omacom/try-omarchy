@@ -1,8 +1,57 @@
+import Foundation
 import Testing
 @testable import OmarchyVMHelper
 
 @Suite("Start menu presentation")
 struct StartMenuPresentationTests {
+    @Test("accessibility permission presentation covers all trust states and macOS versions")
+    func accessibilityStates() {
+        let macOS15 = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0)
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 1, patchVersion: 0)
+        let macOS27_1 = OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 0)
+        let macOS27_3 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+
+        let granted = StartMenuPresentation.accessibility(state: .granted, osVersion: macOS27_3)
+        #expect(granted.isGranted)
+        #expect(granted.action == nil)
+        #expect(granted.actionTitle == nil)
+        #expect(granted.warning == nil)
+
+        for legacy in [macOS15, macOS26] {
+            let notGranted = StartMenuPresentation.accessibility(state: .notGranted, osVersion: legacy)
+            #expect(!notGranted.isGranted)
+            #expect(notGranted.action == .request)
+            #expect(notGranted.actionTitle == "Open Settings")
+            #expect(notGranted.warning == nil)
+            #expect(!StartMenuPresentation.permissionsFooter(osVersion: legacy).contains("System & App Protection Override"))
+        }
+
+        let v27_1 = StartMenuPresentation.accessibility(state: .notGranted, osVersion: macOS27_1)
+        #expect(!v27_1.isGranted)
+        #expect(v27_1.detail.contains("Device Control and Data Access"))
+        #expect(v27_1.warning == nil)
+
+        let v27_3 = StartMenuPresentation.accessibility(state: .notGranted, osVersion: macOS27_3)
+        #expect(!v27_3.isGranted)
+        #expect(v27_3.actionTitle == "Open Settings")
+        #expect(v27_3.detail.contains("Override System Protections"))
+        #expect(v27_3.detail.contains("Confirm each row in the sheet to enable Allow."))
+        #expect(v27_3.detailLines?.count == 3)
+        #expect(v27_3.warning == nil)
+        let footer27_3 = StartMenuPresentation.permissionsFooter(osVersion: macOS27_3)
+        #expect(footer27_3.contains("System & App Protection Override"))
+        #expect(footer27_3.contains("not Accessibility"))
+
+        let perApp = StartMenuPresentation.accessibility(state: .perAppOnly, osVersion: macOS27_3)
+        #expect(!perApp.isGranted)
+        #expect(perApp.action == .request)
+        #expect(perApp.actionTitle == "Open Settings")
+        #expect(perApp.warning?.contains("Choose Apps") == true)
+        #expect(perApp.detail.contains("Control Your Entire Mac and All Apps"))
+        #expect(perApp.detail.contains("Confirm each row in the sheet to enable Allow."))
+        #expect(perApp.detailLines?.count == 2)
+    }
+
     @Test("only a failed launch before the VM starts is a startup failure")
     func startupFailure() {
         #expect(VMExitPresentationDecision.make(status: 1, reachedVirtualMachineStart: false, wasStopping: false)
@@ -185,9 +234,14 @@ struct StartMenuPresentationTests {
 
     @Test("displays guidance says how many displays Full Screen covers")
     func displaysGuidance() {
-        #expect(StartMenuPresentation.displaysDetail(isEnabled: true)
-            == "Full Screen covers every display, arranged as in System Settings. Displays need separate Spaces.")
-        #expect(StartMenuPresentation.displaysDetail(isEnabled: false) == "Full Screen uses one display.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: true)
+            == "Full Screen covers every display, arranged as in System Settings.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: false)
+            == "Uses one display until “Displays have separate Spaces” is on in macOS Desktop & Dock. Log out to apply.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: false, displaysHaveSeparateSpaces: true)
+            == "Full Screen uses one display.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: false, displaysHaveSeparateSpaces: false)
+            == "Full Screen uses one display.")
     }
 
     @Test("camera notch guidance says where Full Screen ends")

@@ -35,13 +35,13 @@ class HDARecoveryTests(unittest.TestCase):
         harness = (ROOT / 'macos/Tests/hda-recovery-harness.c').read_text()
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / 'test.c'
-            binary = Path(directory) / 'test'
+            binary = Path(directory) / 'hda-recovery'
             source.write_text(harness.replace('/* PATCHED_FUNCTIONS */', functions))
             subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
                 '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', str(source), '-o', str(binary)
             ], check=True)
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=30)
 
 
 if __name__ == '__main__':

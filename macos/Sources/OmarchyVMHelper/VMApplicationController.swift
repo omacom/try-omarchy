@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Darwin
 import Foundation
 
@@ -224,7 +223,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         let initialResetRequested = initialArguments.first.map(resetOptions.contains) ?? false
         let canResetStorage = initialArguments.first != QEMUGPUStorageOption.ephemeral.rawValue
         let startMenu = StartMenuWindow(
-            accessibilityStatus: { AXIsProcessTrusted() },
+            accessibilityStatus: { AccessibilityTrust.state() },
             microphoneStatus: { MicrophonePreflight.authorizationState() },
             cameraStatus: { CameraPreflight.authorizationState() },
             requestAccessibility: { [weak self] in
@@ -345,6 +344,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             usesAllDisplays: { [weak self] in
                 self?.fullscreenPreferenceStore.load().usesAllDisplays ?? false
             },
+            displaysHaveSeparateSpaces: { NSScreen.screensHaveSeparateSpaces },
             setUsesAllDisplays: { [weak self] usesAllDisplays in
                 guard let store = self?.fullscreenPreferenceStore else { return }
                 var preferences = store.load()
@@ -427,7 +427,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         do {
             if isDisposable { _ = try disposableWorkspace.prepare() }
             let accessibilityDecision = AccessibilityLaunchDecision.make(
-                for: AXIsProcessTrusted() ? .authorized : .unavailable
+                for: AccessibilityAuthorizationState(trustState: AccessibilityTrust.state())
             )
             if let warning = accessibilityDecision.warning {
                 fputs("[input-bridge] \(warning)\n", stderr)
@@ -1069,16 +1069,13 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     }
 
     private func requestOptionalAccessibilityPermission() {
-        guard !AXIsProcessTrusted() else { return }
-        // A replacement app can leave a disabled TCC row tied to the old
-        // code signature. Reset only our own decision so the prompt below
-        // registers the executable that is installed now.
+        guard !AccessibilityTrust.isTrustedForAllApplications() else { return }
+        // A replacement app or per-app grant can leave a stale TCC row tied to
+        // an older signature or selected-apps scope. Reset only our own entries
+        // so the prompt registers the installed executable for all applications.
         _ = AccessibilityPermissionRepair.resetStaleEntry()
-        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-        guard let settingsURL = URL(
-            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        ) else { return }
+        _ = AccessibilityTrust.promptForAllApplications()
+        let settingsURL = AccessibilityTrust.settingsURL
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             NSWorkspace.shared.open(settingsURL)
         }

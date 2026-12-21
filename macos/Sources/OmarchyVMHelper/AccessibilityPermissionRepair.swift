@@ -9,9 +9,29 @@ enum AccessibilityPermissionRepair {
         tccutilURL: URL = URL(fileURLWithPath: "/usr/bin/tccutil")
     ) -> Bool {
         guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return false }
+        let resetAccessibility = runReset(
+            service: "Accessibility",
+            bundleIdentifier: bundleIdentifier,
+            tccutilURL: tccutilURL
+        )
+        // macOS 27.3 tracks per-app grants under AccessibilityPerTarget; ignore
+        // failures on older macOS releases where that service does not exist.
+        _ = runReset(
+            service: "AccessibilityPerTarget",
+            bundleIdentifier: bundleIdentifier,
+            tccutilURL: tccutilURL
+        )
+        return resetAccessibility
+    }
+
+    private static func runReset(
+        service: String,
+        bundleIdentifier: String,
+        tccutilURL: URL
+    ) -> Bool {
         let process = Process()
         process.executableURL = tccutilURL
-        process.arguments = ["reset", "Accessibility", bundleIdentifier]
+        process.arguments = ["reset", service, bundleIdentifier]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 

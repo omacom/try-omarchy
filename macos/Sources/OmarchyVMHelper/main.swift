@@ -266,10 +266,9 @@ do {
         guard arguments.count == 3,
               let processIdentifier = Int32(arguments[1]),
               processIdentifier > 1 else { usage() }
-        guard AXIsProcessTrusted() else {
-            throw HelperError.io(
-                "Accessibility permission is required for focused Command-key capture; grant it in System Settings, then retry"
-            )
+        let accessibilityTrust = AccessibilityTrust.state()
+        guard accessibilityTrust.isGranted else {
+            throw HelperError.io(AccessibilityPermissionCopy.commandSuperError(for: accessibilityTrust))
         }
         let bridge = try FocusedCommandSuperBridge(
             targetPID: processIdentifier,

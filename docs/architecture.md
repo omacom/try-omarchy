@@ -156,8 +156,9 @@ is cleared as soon as the other side moves on to new content, and expires after
 a couple of seconds regardless, so a genuine repeat of the same content still flows.
 
 A separate virtio-serial port (`dev.tryomarchy.camera`) carries fixed-size
-1280×720 NV12 frames from an AVFoundation bridge in the signed Mac helper. The
-guest feeds those frames into an exclusive-capabilities `v4l2loopback` device,
+1280×720 NV12 frames from an AVFoundation bridge in the signed Mac helper.
+The helper packs the two pixel planes directly into each outgoing frame, skipping row padding.
+The guest feeds those frames into an exclusive-capabilities `v4l2loopback` device,
 `/dev/video42`, labeled **Mac Camera**. The guest subscribes to the loopback
 driver's client-usage events and requests capture only while a Linux application
 is reading the camera. Camera permission, capture failure, or device removal is
