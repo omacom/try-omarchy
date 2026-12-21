@@ -17,7 +17,7 @@ PACKAGE_NOTARY_PROFILE ?= $(RELEASE_NOTARY_PROFILE)
 FORCE ?= 0
 TEST_JOBS ?= 4
 
-SHELL_TESTS := network-helper qemu-networking qemu-port-forwarding run-qemu-gpu \
+SHELL_TESTS := network-helper isolated-net-helper qemu-networking qemu-port-forwarding run-qemu-gpu \
   qemu-usb-passthrough qemu-monitor-ready run-mode
 SHELL_TEST_TARGETS := $(addprefix test-shell-,$(SHELL_TESTS))
 
