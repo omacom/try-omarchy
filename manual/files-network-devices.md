@@ -48,3 +48,13 @@ Choose one USB device in the launcher's **Sharing** pane, and Omarchy gets it at
 - **Hubs can't be passed through.**
 - **The device is tied to its port.** If you move it to another port, choose it again.
 - **Keep it plugged in while Omarchy runs.** Unplugging it can freeze the window for up to 30 seconds.
+
+## Lockdown Mode
+
+Turn on **Lockdown Mode** in the launcher's **Security** pane before running untrusted code or agents. Your normal Sharing and Network settings are kept and restored when you turn Lockdown Mode off.
+
+- **Mac data and device integrations turn off:** shared folders, clipboard, camera, microphone, audio, Touch ID, FIDO, USB passthrough, port forwarding, bridged networking, and automatic integration-package sharing are disabled. Only local display/window sizing and basic boot metadata (keyboard geometry, locale, and initial time zone) remain.
+- **QEMU runs in a macOS sandbox:** QEMU can read and write only the selected VM's disk and private run folder (plus read-only app bundle and required macOS graphics libraries), has no access to your home folder or other VMs, and cannot make direct network connections.
+- **Offline (Air-Gapped):** Omarchy starts with no network interface and zero network access.
+- **Isolated Internet:** Omarchy reaches the public internet through a separate sandboxed helper that blocks `127.0.0.1`, LAN networks, Tailscale/CGNAT addresses, local DNS names, and DNS rebinding.
+- **Boundaries:** Lockdown Mode does not separate the VM from Apple Silicon hardware, the macOS kernel/HVF, the Mac GPU/VirGL driver stack, or WindowServer display and keyboard input. See [Lockdown Mode](../docs/lockdown-mode.md) for the full threat model.
