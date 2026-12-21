@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import plistlib
@@ -14,6 +15,9 @@ from release import VERSION, git, release_assets, verify_release_artifacts, writ
 
 
 REPOSITORY = "omacom/try-omarchy"
+# GitHub caps each upload connection well below a home uplink (about 10 of
+# 50 Mbit/s), so each asset gets its own.
+PARALLEL_UPLOADS = 6
 
 
 def gh(*arguments: str) -> str:
@@ -72,6 +76,25 @@ def find_release(tag: str) -> dict | None:
     return None
 
 
+def upload(tag: str, assets: list[str]) -> None:
+    """Uploads every asset at once, replacing earlier uploads. Each finished
+    asset is listed; a failed one is named, and running again retries it."""
+    def one(asset: str) -> str | None:
+        try:
+            gh("release", "upload", tag, "--repo", REPOSITORY, "--clobber", asset)
+        except subprocess.CalledProcessError as error:
+            detail = error.stderr.strip() if isinstance(error.stderr, str) else ""
+            return f"{Path(asset).name}: {detail or f'exit status {error.returncode}'}"
+        print(f"  {Path(asset).name}", flush=True)
+        return None
+
+    with ThreadPoolExecutor(max_workers=PARALLEL_UPLOADS) as uploads:
+        failures = [failure for failure in uploads.map(one, assets) if failure]
+    if failures:
+        raise ValueError("these assets did not upload; run make publish again to retry them:\n  "
+                         + "\n  ".join(failures))
+
+
 def publish(root: Path, kit: bool = False) -> None:
     tag = built_tag(root)
     verify_release_artifacts(root, tag)
@@ -81,14 +104,11 @@ def publish(root: Path, kit: bool = False) -> None:
     release = find_release(tag)
     if release is None:
         print(f"Creating a draft release for {tag}", flush=True)
-        gh("release", "create", tag, "--repo", REPOSITORY, "--draft", "--verify-tag", "--title", tag, *assets)
+        gh("release", "create", tag, "--repo", REPOSITORY, "--draft", "--verify-tag", "--title", tag)
     elif not release["draft"]:
         raise ValueError(f"{tag} is already published; its assets are left unchanged")
-    else:
-        print(f"Uploading to the draft release for {tag}", flush=True)
-        gh("release", "upload", tag, "--repo", REPOSITORY, "--clobber", *assets)
-    for asset in assets:
-        print(f"  {Path(asset).name}", flush=True)
+    print(f"Uploading {len(assets)} assets to the draft release for {tag}", flush=True)
+    upload(tag, assets)
     url = gh("release", "view", tag, "--repo", REPOSITORY, "--json", "url", "--jq", ".url")
     print(f"Draft ready: {url}", flush=True)
     print("Review the notes and publish it on GitHub; the app downloads the image only once it is published.", flush=True)
