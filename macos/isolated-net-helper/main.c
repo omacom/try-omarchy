@@ -21,6 +21,8 @@
 #include <unistd.h>
 
 #define MAX_FRAME_SIZE 65536
+#define MAX_RX_FRAMES_PER_POLL 64
+#define MAX_RX_BYTES_PER_POLL (128 * 1024)
 #define TX_BUFFER_SIZE (256 * 1024)
 #define MAX_SLIRP_SOCKETS 512
 #define MAX_POLL_FDS 1024
@@ -41,9 +43,12 @@ struct helper_state {
     struct helper_timer *timers;
 
     int listen_fd;
+    int dns_tcp_listen_fd;
     int client_fd;
     bool client_accepted;
+    bool rx_more;
     char socket_path[PATH_MAX];
+    char dns_tcp_path[PATH_MAX];
     pid_t parent_pid;
 
     uint8_t rx_buf[4 + MAX_FRAME_SIZE];
@@ -270,27 +275,32 @@ static int next_timer_timeout_ms(const struct helper_state *st, uint64_t now_ns,
 }
 
 static bool read_from_qemu(struct helper_state *st, uint64_t now_ns) {
-    size_t budget = sizeof(st->rx_buf);
-    while (budget > 0) {
+    size_t frames_processed = 0;
+    size_t bytes_read = 0;
+    bool hit_budget = false;
+
+    while (frames_processed < MAX_RX_FRAMES_PER_POLL && bytes_read < MAX_RX_BYTES_PER_POLL) {
+        bool read_eof_or_again = false;
         if (st->rx_len < sizeof(st->rx_buf)) {
-            size_t space = sizeof(st->rx_buf) - st->rx_len;
-            ssize_t n = recv(st->client_fd, st->rx_buf + st->rx_len,
-                             space < budget ? space : budget, MSG_DONTWAIT);
+            size_t avail = sizeof(st->rx_buf) - st->rx_len;
+            size_t budget = MAX_RX_BYTES_PER_POLL - bytes_read;
+            size_t want = avail < budget ? avail : budget;
+            ssize_t n = recv(st->client_fd, st->rx_buf + st->rx_len, want, MSG_DONTWAIT);
             if (n < 0 && errno == EINTR) {
                 continue;
             }
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            }
-            if (n <= 0) {
+                read_eof_or_again = true;
+            } else if (n <= 0) {
                 return false;
+            } else {
+                st->rx_len += (size_t)n;
+                bytes_read += (size_t)n;
             }
-            st->rx_len += (size_t)n;
-            budget -= (size_t)n;
         }
 
         size_t consumed = 0;
-        while (st->rx_len - consumed >= 4) {
+        while (st->rx_len - consumed >= 4 && frames_processed < MAX_RX_FRAMES_PER_POLL) {
             uint32_t frame_len_be;
             memcpy(&frame_len_be, st->rx_buf + consumed, 4);
             uint32_t frame_len = ntohl(frame_len_be);
@@ -311,19 +321,28 @@ static bool read_from_qemu(struct helper_state *st, uint64_t now_ns) {
                                              &st->host_nets, queue_frame_to_qemu, st);
             }
             consumed += 4 + frame_len;
+            frames_processed++;
         }
         if (consumed > 0) {
             memmove(st->rx_buf, st->rx_buf + consumed, st->rx_len - consumed);
             st->rx_len -= consumed;
         }
+        if (frames_processed >= MAX_RX_FRAMES_PER_POLL || bytes_read >= MAX_RX_BYTES_PER_POLL) {
+            hit_budget = true;
+            break;
+        }
         if (consumed == 0 && st->rx_len == sizeof(st->rx_buf)) {
             return false;
         }
+        if (read_eof_or_again) {
+            break;
+        }
     }
+    st->rx_more = hit_budget;
     return true;
 }
 
-static int bind_unix_listener(const char *path) {
+static int bind_unix_listener(const char *path, int backlog) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -360,7 +379,7 @@ static int bind_unix_listener(const char *path) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 1) < 0) {
+    if (listen(fd, backlog) < 0) {
         perror("[isolated-net] listen");
         unlink(tmp_path);
         close(fd);
@@ -373,6 +392,16 @@ static int bind_unix_listener(const char *path) {
         return -1;
     }
     return fd;
+}
+
+static bool derive_dns_tcp_socket_path(const char *socket_path, char out[PATH_MAX]) {
+    const char *slash = strrchr(socket_path, '/');
+    if (!slash || slash == socket_path) {
+        return false;
+    }
+    size_t dir_len = (size_t)(slash - socket_path);
+    int n = snprintf(out, PATH_MAX, "%.*s/dns-tcp.sock", (int)dir_len, socket_path);
+    return n > 0 && (size_t)n < PATH_MAX;
 }
 
 static void enforce_fd_limit(void) {
@@ -417,19 +446,29 @@ int main(int argc, char **argv) {
     signal(SIGHUP, handle_signal);
     enforce_fd_limit();
 
-    struct helper_state st;
-    memset(&st, 0, sizeof(st));
-    st.listen_fd = -1;
-    st.client_fd = -1;
-    st.parent_pid = parent_pid;
-    strlcpy(st.socket_path, socket_path, sizeof(st.socket_path));
-
-    egress_host_nets_init(&st.host_nets);
-    if (!egress_host_nets_maybe_refresh(&st.host_nets, monotonic_ns(), HOST_NETS_REFRESH_NS)) {
-        fprintf(stderr, "[isolated-net] failed to discover host network interfaces\n");
+    struct helper_state *st = calloc(1, sizeof(*st));
+    if (!st) {
+        fprintf(stderr, "[isolated-net] out of memory\n");
         return 1;
     }
-    dns_proxy_init(&st.dns);
+    st->listen_fd = -1;
+    st->dns_tcp_listen_fd = -1;
+    st->client_fd = -1;
+    st->parent_pid = parent_pid;
+    strlcpy(st->socket_path, socket_path, sizeof(st->socket_path));
+    if (!derive_dns_tcp_socket_path(socket_path, st->dns_tcp_path)) {
+        fprintf(stderr, "[isolated-net] invalid --socket directory: %s\n", socket_path);
+        free(st);
+        return 64;
+    }
+
+    egress_host_nets_init(&st->host_nets);
+    if (!egress_host_nets_maybe_refresh(&st->host_nets, monotonic_ns(), HOST_NETS_REFRESH_NS)) {
+        fprintf(stderr, "[isolated-net] failed to discover host network interfaces\n");
+        free(st);
+        return 1;
+    }
+    dns_proxy_init(&st->dns);
 
     SlirpConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -464,66 +503,122 @@ int main(int argc, char **argv) {
         .notify = slirp_notify,
     };
 
-    st.slirp = slirp_new(&cfg, &callbacks, &st);
-    if (!st.slirp) {
+    st->slirp = slirp_new(&cfg, &callbacks, st);
+    if (!st->slirp) {
         fprintf(stderr, "[isolated-net] failed to initialize libslirp\n");
-        dns_proxy_cleanup(&st.dns);
+        dns_proxy_cleanup(&st->dns);
+        free(st);
         return 1;
     }
-    slirp_set_egress_filter(st.slirp, slirp_egress_filter_cb, &st);
-    slirp_set_max_sockets(st.slirp, MAX_SLIRP_SOCKETS);
+    slirp_set_egress_filter(st->slirp, slirp_egress_filter_cb, st);
+    slirp_set_max_sockets(st->slirp, MAX_SLIRP_SOCKETS);
 
-    st.listen_fd = bind_unix_listener(st.socket_path);
-    if (st.listen_fd < 0) {
-        slirp_cleanup(st.slirp);
-        dns_proxy_cleanup(&st.dns);
+    st->dns_tcp_listen_fd = bind_unix_listener(st->dns_tcp_path, DNS_PROXY_MAX_TCP_SESSIONS);
+    if (st->dns_tcp_listen_fd < 0 ||
+        slirp_add_unix(st->slirp, st->dns_tcp_path, &cfg.vnameserver, 53) != 0) {
+        fprintf(stderr, "[isolated-net] failed to initialize filtered DNS-over-TCP socket\n");
+        if (st->dns_tcp_listen_fd >= 0) close(st->dns_tcp_listen_fd);
+        unlink(st->dns_tcp_path);
+        slirp_cleanup(st->slirp);
+        dns_proxy_cleanup(&st->dns);
+        free(st);
+        return 1;
+    }
+
+    st->listen_fd = bind_unix_listener(st->socket_path, 1);
+    if (st->listen_fd < 0) {
+        close(st->dns_tcp_listen_fd);
+        unlink(st->dns_tcp_path);
+        slirp_cleanup(st->slirp);
+        dns_proxy_cleanup(&st->dns);
+        free(st);
         return 1;
     }
 
     int rc = 0;
     while (!stop_requested) {
-        if (st.parent_pid > 0 && getppid() != st.parent_pid) {
+        if (st->parent_pid > 0 && getppid() != st->parent_pid) {
             break;
         }
         uint64_t now = monotonic_ns();
-        egress_host_nets_maybe_refresh(&st.host_nets, now, HOST_NETS_REFRESH_NS);
-        dns_proxy_tick(&st.dns, now, queue_frame_to_qemu, &st);
-        run_timers(&st, now);
+        egress_host_nets_maybe_refresh(&st->host_nets, now, HOST_NETS_REFRESH_NS);
+        dns_proxy_tick(&st->dns, now, queue_frame_to_qemu, st);
+        run_timers(st, now);
 
-        st.pollfd_count = 0;
+        st->pollfd_count = 0;
         int listen_idx = -1;
+        int dns_tcp_listen_idx = -1;
         int client_idx = -1;
         int dns_indices[DNS_PROXY_MAX_PENDING];
+        int tcp_guest_indices[DNS_PROXY_MAX_TCP_SESSIONS];
+        int tcp_upstream_indices[DNS_PROXY_MAX_TCP_SESSIONS];
 
-        if (st.listen_fd >= 0) {
-            listen_idx = (int)st.pollfd_count++;
-            st.pollfds[listen_idx].fd = st.listen_fd;
-            st.pollfds[listen_idx].events = POLLIN;
-            st.pollfds[listen_idx].revents = 0;
+        if (st->listen_fd >= 0) {
+            listen_idx = (int)st->pollfd_count++;
+            st->pollfds[listen_idx].fd = st->listen_fd;
+            st->pollfds[listen_idx].events = POLLIN;
+            st->pollfds[listen_idx].revents = 0;
         }
-        if (st.client_fd >= 0) {
-            client_idx = (int)st.pollfd_count++;
-            st.pollfds[client_idx].fd = st.client_fd;
-            st.pollfds[client_idx].events = POLLIN | (st.tx_len > 0 ? POLLOUT : 0);
-            st.pollfds[client_idx].revents = 0;
+        if (st->dns_tcp_listen_fd >= 0 && st->pollfd_count < MAX_POLL_FDS) {
+            dns_tcp_listen_idx = (int)st->pollfd_count++;
+            st->pollfds[dns_tcp_listen_idx].fd = st->dns_tcp_listen_fd;
+            st->pollfds[dns_tcp_listen_idx].events = POLLIN;
+            st->pollfds[dns_tcp_listen_idx].revents = 0;
+        }
+        if (st->client_fd >= 0 && st->pollfd_count < MAX_POLL_FDS) {
+            client_idx = (int)st->pollfd_count++;
+            st->pollfds[client_idx].fd = st->client_fd;
+            st->pollfds[client_idx].events = POLLIN | (st->tx_len > 0 ? POLLOUT : 0);
+            st->pollfds[client_idx].revents = 0;
         }
         for (size_t i = 0; i < DNS_PROXY_MAX_PENDING; ++i) {
             dns_indices[i] = -1;
-            if (st.dns.pending[i].active && st.dns.pending[i].fd >= 0 &&
-                st.pollfd_count < MAX_POLL_FDS) {
-                int idx = (int)st.pollfd_count++;
-                st.pollfds[idx].fd = st.dns.pending[i].fd;
-                st.pollfds[idx].events = POLLIN;
-                st.pollfds[idx].revents = 0;
+            if (st->dns.pending[i].active && st->dns.pending[i].fd >= 0 &&
+                st->pollfd_count < MAX_POLL_FDS) {
+                int idx = (int)st->pollfd_count++;
+                st->pollfds[idx].fd = st->dns.pending[i].fd;
+                st->pollfds[idx].events = POLLIN;
+                st->pollfds[idx].revents = 0;
                 dns_indices[i] = idx;
+            }
+        }
+        for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+            tcp_guest_indices[i] = -1;
+            tcp_upstream_indices[i] = -1;
+            const struct dns_tcp_session *s = &st->dns.tcp_sessions[i];
+            if (s->state == DNS_TCP_INACTIVE) {
+                continue;
+            }
+            if (s->guest_fd >= 0 && st->pollfd_count < MAX_POLL_FDS) {
+                short ev = 0;
+                if (s->state == DNS_TCP_READ_GUEST) ev = POLLIN;
+                else if (s->state == DNS_TCP_WRITE_GUEST) ev = POLLOUT;
+                if (ev != 0) {
+                    int idx = (int)st->pollfd_count++;
+                    st->pollfds[idx].fd = s->guest_fd;
+                    st->pollfds[idx].events = ev;
+                    st->pollfds[idx].revents = 0;
+                    tcp_guest_indices[i] = idx;
+                }
+            }
+            if (s->state == DNS_TCP_UPSTREAM_IO && s->upstream_fd >= 0 &&
+                st->pollfd_count < MAX_POLL_FDS) {
+                short ev = (s->query_sent < s->query_need) ? POLLOUT : POLLIN;
+                int idx = (int)st->pollfd_count++;
+                st->pollfds[idx].fd = s->upstream_fd;
+                st->pollfds[idx].events = ev;
+                st->pollfds[idx].revents = 0;
+                tcp_upstream_indices[i] = idx;
             }
         }
 
         uint32_t slirp_timeout = 250;
-        slirp_pollfds_fill_socket(st.slirp, &slirp_timeout, slirp_add_poll_cb, &st);
-        int timeout_ms = next_timer_timeout_ms(&st, now, (int)(slirp_timeout < 250 ? slirp_timeout : 250));
+        slirp_pollfds_fill_socket(st->slirp, &slirp_timeout, slirp_add_poll_cb, st);
+        int timeout_ms = st->rx_more
+            ? 0
+            : next_timer_timeout_ms(st, now, (int)(slirp_timeout < 250 ? slirp_timeout : 250));
 
-        int ready = poll(st.pollfds, st.pollfd_count, timeout_ms);
+        int ready = poll(st->pollfds, st->pollfd_count, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -534,54 +629,80 @@ int main(int argc, char **argv) {
         }
 
         now = monotonic_ns();
-        slirp_pollfds_poll(st.slirp, ready < 0, slirp_get_revents_cb, &st);
+        slirp_pollfds_poll(st->slirp, ready < 0, slirp_get_revents_cb, st);
 
-        if (listen_idx >= 0 && (st.pollfds[listen_idx].revents & POLLIN)) {
-            int accepted = accept(st.listen_fd, NULL, NULL);
+        if (listen_idx >= 0 && (st->pollfds[listen_idx].revents & POLLIN)) {
+            int accepted = accept(st->listen_fd, NULL, NULL);
             if (accepted >= 0) {
                 int no_sigpipe = 1;
                 setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
-                if (set_nonblock_cloexec(accepted) == 0 && !st.client_accepted) {
-                    st.client_fd = accepted;
-                    st.client_accepted = true;
-                    close(st.listen_fd);
-                    st.listen_fd = -1;
+                if (set_nonblock_cloexec(accepted) == 0 && !st->client_accepted) {
+                    st->client_fd = accepted;
+                    st->client_accepted = true;
+                    close(st->listen_fd);
+                    st->listen_fd = -1;
                 } else {
                     close(accepted);
                 }
             }
         }
 
+        if (dns_tcp_listen_idx >= 0 && (st->pollfds[dns_tcp_listen_idx].revents & POLLIN)) {
+            for (int accepted_count = 0; accepted_count < DNS_PROXY_MAX_TCP_SESSIONS; ++accepted_count) {
+                int gfd = accept(st->dns_tcp_listen_fd, NULL, NULL);
+                if (gfd < 0) {
+                    break;
+                }
+                if (!dns_proxy_accept_tcp(&st->dns, gfd, now)) {
+                    close(gfd);
+                }
+            }
+        }
+
         for (size_t i = 0; i < DNS_PROXY_MAX_PENDING; ++i) {
-            if (dns_indices[i] >= 0 && (st.pollfds[dns_indices[i]].revents & (POLLIN | POLLERR | POLLHUP))) {
-                dns_proxy_handle_readable(&st.dns, i, now, &st.host_nets, queue_frame_to_qemu, &st);
+            if (dns_indices[i] >= 0 && (st->pollfds[dns_indices[i]].revents & (POLLIN | POLLERR | POLLHUP))) {
+                dns_proxy_handle_readable(&st->dns, i, now, &st->host_nets, queue_frame_to_qemu, st);
+            }
+        }
+
+        for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+            if (tcp_guest_indices[i] >= 0 &&
+                (st->pollfds[tcp_guest_indices[i]].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP))) {
+                dns_proxy_tcp_handle_guest(&st->dns, i, now, &st->host_nets);
+            }
+            if (tcp_upstream_indices[i] >= 0 &&
+                (st->pollfds[tcp_upstream_indices[i]].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP))) {
+                dns_proxy_tcp_handle_upstream(&st->dns, i, now, &st->host_nets, queue_frame_to_qemu, st);
             }
         }
 
         if (client_idx >= 0) {
-            short rev = st.pollfds[client_idx].revents;
+            short rev = st->pollfds[client_idx].revents;
             if (rev & POLLOUT) {
-                if (!flush_tx(&st)) {
+                if (!flush_tx(st)) {
                     break;
                 }
             }
-            if (rev & (POLLIN | POLLHUP | POLLERR)) {
-                if (!read_from_qemu(&st, now)) {
+            if ((rev & (POLLIN | POLLHUP | POLLERR)) || st->rx_more) {
+                if (!read_from_qemu(st, now)) {
                     break;
                 }
             }
         }
     }
 
-    if (st.client_fd >= 0) close(st.client_fd);
-    if (st.listen_fd >= 0) close(st.listen_fd);
-    unlink(st.socket_path);
-    dns_proxy_cleanup(&st.dns);
-    slirp_cleanup(st.slirp);
-    while (st.timers) {
-        struct helper_timer *t = st.timers;
-        st.timers = t->next;
+    if (st->client_fd >= 0) close(st->client_fd);
+    if (st->listen_fd >= 0) close(st->listen_fd);
+    if (st->dns_tcp_listen_fd >= 0) close(st->dns_tcp_listen_fd);
+    unlink(st->socket_path);
+    unlink(st->dns_tcp_path);
+    dns_proxy_cleanup(&st->dns);
+    slirp_cleanup(st->slirp);
+    while (st->timers) {
+        struct helper_timer *t = st->timers;
+        st->timers = t->next;
         free(t);
     }
+    free(st);
     return rc;
 }

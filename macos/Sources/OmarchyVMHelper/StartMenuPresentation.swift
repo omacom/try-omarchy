@@ -434,6 +434,18 @@ enum StartMenuPresentation {
         }
     }
 
+    static func lockdownCompactDetail(preferences: LockdownPreferences) -> String {
+        guard preferences.isEnabled else {
+            return "Sandbox QEMU and isolate from Mac files, devices, and LAN."
+        }
+        switch preferences.networkMode {
+        case .offline:
+            return "Active · Offline. Sandboxed QEMU with no Mac bridges."
+        case .isolated:
+            return "Active · Isolated Internet. Public internet only."
+        }
+    }
+
     static func lockdownNetworkTitle(_ mode: LockdownNetworkMode) -> String {
         switch mode {
         case .offline: "Offline (Air-Gapped)"

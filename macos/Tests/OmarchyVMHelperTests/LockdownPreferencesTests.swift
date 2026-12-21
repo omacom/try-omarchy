@@ -285,11 +285,107 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertEqual(window.state.lockdown, LockdownPreferences.defaults)
 
         failSaves = false
+        presentedAlert = false
         window.virtualMachineDidStart(launchedLockdown: LockdownPreferences.defaults, closeSettings: {})
         XCTAssertEqual(window.state.launchedLockdown, LockdownPreferences.defaults)
         window.changeLockdownEnabled(true)
+        XCTAssertFalse(presentedAlert)
         XCTAssertEqual(window.state.lockdown, LockdownPreferences(isEnabled: true, networkMode: .offline))
         XCTAssertEqual(window.state.launchedLockdown, LockdownPreferences.defaults)
+    }
+
+    func testLauncherSettingsFileFailsClosedOnDamagedOrUntrustedWorkspaceSettings() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omarchy-lockdown-file-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer {
+            let settingsURL = dir.appendingPathComponent(LauncherSettingsFile.vmSettingsFileName)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let marker = dir.appendingPathComponent(StorageLocationPolicy.rootMarkerName)
+        try Data("\(StorageLocationPolicy.rootMarkerContent)\n".utf8).write(to: marker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+
+        let settingsFile = LauncherSettingsFile.vmSettings(legacy: nil, adoptsLegacy: { false }) { dir }
+        let store = LockdownPreferenceStore(storage: settingsFile)
+        XCTAssertEqual(store.loadResult(), .absent)
+
+        // Successful save returns nil (no error) and persists.
+        XCTAssertNil(store.save(LockdownPreferences(isEnabled: true, networkMode: .isolated)))
+        XCTAssertEqual(store.loadResult(), .valid(LockdownPreferences(isEnabled: true, networkMode: .isolated)))
+
+        // Damaged settings.json fails closed instead of silently returning .absent.
+        let settingsURL = dir.appendingPathComponent(LauncherSettingsFile.vmSettingsFileName)
+        try Data("{corrupt json".utf8).write(to: settingsURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+        if case .invalid = store.loadResult() {} else {
+            XCTFail("damaged workspace settings.json must fail closed")
+        }
+        XCTAssertEqual(store.load(), .failClosed)
+        XCTAssertNotNil(store.problem())
+        if case .failure = LockdownPreferences.resolve(stored: store.loadResult(), environment: [:]) {} else {
+            XCTFail("damaged workspace settings.json must refuse launch")
+        }
+
+        // Unreadable settings.json permissions fail closed.
+        try Data(#"{"schemaVersion":1,"settings":{"lockdownPreferences":{"schemaVersion":1,"isEnabled":false,"networkMode":"offline"}}}"#.utf8)
+            .write(to: settingsURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: settingsURL.path)
+        if case .invalid = store.loadResult() {} else {
+            XCTFail("unreadable workspace settings.json must fail closed")
+        }
+
+        // Non-private settings.json permissions fail closed.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: settingsURL.path)
+        if case .invalid = store.loadResult() {} else {
+            XCTFail("world-readable workspace settings.json must fail closed")
+        }
+
+        // Non-private workspace directory permissions also fail closed.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        if case .invalid = store.loadResult() {} else {
+            XCTFail("non-private marked workspace directory must fail closed")
+        }
+    }
+
+    func testStorageFallbackFromMissingDrivePreservesDefaultVMLockdown() throws {
+        let defaultRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omarchy-lockdown-default-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        let missingExternal = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omarchy-lockdown-missing-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        try FileManager.default.createDirectory(at: defaultRoot, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: defaultRoot) }
+
+        let marker = defaultRoot.appendingPathComponent(StorageLocationPolicy.rootMarkerName)
+        try Data("\(StorageLocationPolicy.rootMarkerContent)\n".utf8).write(to: marker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+
+        let defaultSettings = LauncherSettingsFile.vmSettings(legacy: nil, adoptsLegacy: { false }) { defaultRoot }
+        XCTAssertNil(LockdownPreferenceStore(storage: defaultSettings).save(
+            LockdownPreferences(isEnabled: true, networkMode: .offline)
+        ))
+
+        var activeRoot = missingExternal
+        let dynamicSettings = LauncherSettingsFile.vmSettings(legacy: nil, adoptsLegacy: { false }) { activeRoot }
+        let store = LockdownPreferenceStore(storage: dynamicSettings)
+
+        // Before storage fallback, the disconnected drive has no settings.
+        XCTAssertEqual(store.loadResult(), .absent)
+
+        // After falling back to the default folder, resolving Lockdown reads the default VM's protection.
+        activeRoot = defaultRoot
+        XCTAssertEqual(
+            LockdownPreferences.resolve(stored: store.loadResult(), environment: [:]),
+            .success(LockdownPreferences(isEnabled: true, networkMode: .offline))
+        )
     }
 
     private func makeIsolatedDefaults() -> UserDefaults {

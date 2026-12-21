@@ -28,10 +28,14 @@
 (allow signal (target self))
 (allow process-info-pidinfo (target self))
 
-;;; Unix stream socket listener strictly inside NET_DIR.
-;;; (deny default) blocks all IP bind, TCP inbound, and outbound Unix sockets.
+;;; Unix stream socket listeners strictly inside NET_DIR.
+;;; (deny default) blocks all IP bind, TCP inbound, and all other outbound Unix sockets.
 (allow network-bind network-inbound
   (subpath (param "NET_DIR")))
+
+;;; Allow libslirp inside this process to connect ONLY to its private DNS-over-TCP socket.
+(allow network-outbound
+  (literal (string-append (param "NET_DIR") "/dns-tcp.sock")))
 
 ;;; Receive replies on kernel-assigned ephemeral UDP sockets (DNS/QUIC/UDP NAT)
 ;;; without permitting explicit IP bind() or inbound TCP listeners.

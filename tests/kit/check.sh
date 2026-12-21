@@ -132,13 +132,22 @@ try:
     yiaddr = ".".join(str(b) for b in offer[14 + 20 + 8 + 16:14 + 20 + 8 + 20])
     assert yiaddr == "10.0.2.15", f"unexpected DHCP offer IP: {yiaddr}"
 
-    # 2. Localhost DNS query -> synthetic NXDOMAIN (rcode=3), offline
+    # 2. Sustained burst of >64 dropped frames followed by localhost DNS query ->
+    #    bounded read_from_qemu draining still answers promptly with NXDOMAIN (rcode=3).
+    dropped_tcp = struct.pack("!HHHHIIBBHHH", 40000, 80, 0, 0, 0, 0, 0x50, 0x02, 1024, 0, 0)
+    dip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(dropped_tcp), 3, 0, 64, 6, 0,
+                                socket.inet_aton("10.0.2.15"), socket.inet_aton("127.0.0.1")))
+    struct.pack_into("!H", dip, 10, ip4_cksum(dip))
+    dropped_frame = bytes.fromhex("52550a000202") + guest_mac + b"\x08\x00" + bytes(dip) + dropped_tcp
+    burst = (struct.pack("!I", len(dropped_frame)) + dropped_frame) * 150
     q = struct.pack("!HHHHHH", 0x55aa, 0x0100, 1, 0, 0, 0) + b"\x09localhost\x00" + struct.pack("!HH", 1, 1)
     udp = struct.pack("!HHHH", 54321, 53, 8 + len(q), 0) + q
     ip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 2, 0, 64, 17, 0,
                                socket.inet_aton("10.0.2.15"), socket.inet_aton("10.0.2.3")))
     struct.pack_into("!H", ip, 10, ip4_cksum(ip))
-    dns_reply = send_recv(bytes.fromhex("52550a000203") + guest_mac + b"\x08\x00" + bytes(ip) + udp)
+    dns_frame = bytes.fromhex("52550a000203") + guest_mac + b"\x08\x00" + bytes(ip) + udp
+    s.sendall(burst)
+    dns_reply = send_recv(dns_frame)
     rtx, rflags = struct.unpack("!HH", dns_reply[14 + 20 + 8:14 + 20 + 8 + 4])
     assert rtx == 0x55aa and (rflags & 0x0f) == 3, f"unexpected localhost DNS reply: {rtx:#x} {rflags:#x}"
 

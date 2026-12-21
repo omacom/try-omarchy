@@ -140,7 +140,10 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         var information = stat()
         guard lstat(folder.path, &information) == 0 else { return nil }
         guard let ready = readyFolder(creating: false) else {
-            return location == .folder ? "\(folder.path) is not a private folder." : nil
+            if location == .folder || StorageLocationPolicy.hasValidRootMarker(in: folder) {
+                return "\(folder.path) is not a private folder."
+            }
+            return nil
         }
         do {
             if case .unreadable = try contents(in: ready) {
