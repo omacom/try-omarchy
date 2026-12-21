@@ -142,7 +142,7 @@ require_free_space() { # path bytes
 # token. The app's folder picker applies the same rules
 # (StorageLocationPolicy.hasValidRootMarker, StorageMarkerAgreementTests).
 valid_root_marker() { # path
-  [[ -f $1 && ! -L $1 && $(stat -f %u "$1") == "$(id -u)" && $(stat -f %Lp "$1") == 600 &&
+  [[ -f $1 && ! -L $1 && $(/usr/bin/stat -f %u "$1") == "$(id -u)" && $(/usr/bin/stat -f %Lp "$1") == 600 &&
     $(<"$1") == omarchy-qemu-storage-root-v1 ]]
 }
 
@@ -158,7 +158,7 @@ open_storage() {
   mkdir -p "$state_root"
   chmod 700 "$state_root"
   state_root=$(cd "$state_root" && pwd -P)
-  [[ $(stat -f %u "$state_root") == "$(id -u)" ]] || fail "the VM storage folder is not owned by this user: $state_root"
+  [[ $(/usr/bin/stat -f %u "$state_root") == "$(id -u)" ]] || fail "the VM storage folder is not owned by this user: $state_root"
 
   # VM disks are sparse APFS clones; other filesystems would allocate every byte.
   filesystem=$(volume_filesystem "$state_root") || filesystem=''
@@ -226,11 +226,12 @@ done
 # --- bridges -----------------------------------------------------------------
 # Audio and the guest status always run. The app that starts the VM chooses
 # the others; without settings the guest has no settings port, so Omarchy's
-# Setup menu shows no row for an app that cannot open them.
-enabled_bridges=${OMARCHY_QEMU_GPU_BRIDGES-clipboard authentication camera battery timezone settings}
+# Setup menu shows no row for an app that cannot open them, and without
+# stay-awake it has no Stay Awake port.
+enabled_bridges=${OMARCHY_QEMU_GPU_BRIDGES-clipboard authentication camera battery timezone stay-awake settings}
 for bridge in $enabled_bridges; do
   case $bridge in
-    clipboard | authentication | camera | battery | timezone | settings) ;;
+    clipboard | authentication | camera | battery | timezone | stay-awake | settings) ;;
     *) fail "OMARCHY_QEMU_GPU_BRIDGES names an unknown bridge: $bridge" ;;
   esac
 done
@@ -354,7 +355,7 @@ if [[ -n $shared_folder ]]; then
   # never saw, so validate the canonical path before it goes into -fsdev.
   [[ $shared_folder != *$'\n'* && $shared_folder != *$'\r'* && $shared_folder != *,* ]] ||
     fail "shared folder resolves to a path with an unsupported character: $shared_folder"
-  [[ $(stat -f %u "$shared_folder") == "$(id -u)" ]] || fail "shared folder must be owned by this user: $shared_folder"
+  [[ $(/usr/bin/stat -f %u "$shared_folder") == "$(id -u)" ]] || fail "shared folder must be owned by this user: $shared_folder"
   home_dir=$(cd "$HOME" 2>/dev/null && pwd -P || true)
   case $shared_folder in
     / | /Users | /private | /private/tmp | /tmp | /System | /Library | /Applications | /Volumes)
@@ -375,6 +376,14 @@ fi
 credential() { # name value
   printf 'io.systemd.credential.binary:%s=%s' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
 }
+
+fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
+if [[ -n $fido_device ]]; then
+  [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]] ||
+    fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID from --list-fido-devices"
+  [[ -z ${OMARCHY_QEMU_GPU_USB_HOST:-} ]] ||
+    fail "choose FIDO forwarding or experimental whole-device USB passthrough"
+fi
 
 # Experimental host USB passthrough: usb-host properties, either a device
 # class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
@@ -553,7 +562,7 @@ prepare_factory_disk() {
   [[ -f $factory_disk ]] && return 0
   if [[ -n $shared_factory ]]; then
     local shared="$shared_factory/$factory_identity.img"
-    if [[ -f $shared && ! -L $shared ]] && cp -c "$shared" "$factory_disk.partial" 2>/dev/null; then
+    if [[ -f $shared && ! -L $shared ]] && /bin/cp -c "$shared" "$factory_disk.partial" 2>/dev/null; then
       mv -f "$factory_disk.partial" "$factory_disk"
       return 0
     fi
@@ -581,7 +590,7 @@ prepare_factory_disk() {
     ((available >= 1073741824)) || fail "not enough free space to prepare the Omarchy VM; free up some space and launch again"
     fail "could not decompress the factory disk"
   fi
-  [[ $(stat -f %z "$factory_disk.partial") == "$disk_bytes" ]] || fail "the factory disk has the wrong size"
+  [[ $(/usr/bin/stat -f %z "$factory_disk.partial") == "$disk_bytes" ]] || fail "the factory disk has the wrong size"
   chmod 600 "$factory_disk.partial"
   echo '[qemu-gpu] Launch phase: finishing' >&2
   # zstd leaves much of the filesystem's free space allocated on APFS where
@@ -597,7 +606,7 @@ decompress_factory_disk() {
   "$zstd_bin" -q -d --sparse -f "$compressed" -o "$factory_disk.partial" &
   decompress_pid=$!
   while kill -0 "$decompress_pid" 2>/dev/null; do
-    size=$(stat -f %z "$factory_disk.partial" 2>/dev/null) || size=0
+    size=$(/usr/bin/stat -f %z "$factory_disk.partial" 2>/dev/null) || size=0
     percent=$((size * 100 / disk_bytes))
     if ((percent > reported && percent < 100)); then
       echo "[qemu-gpu] Launch progress: $percent" >&2
@@ -612,7 +621,7 @@ decompress_factory_disk() {
 
 new_disk() { # destination
   prepare_factory_disk
-  cp -c "$factory_disk" "$1" 2>/dev/null || fail "could not clone the factory disk (the VM storage must be on APFS)"
+  /bin/cp -c "$factory_disk" "$1" 2>/dev/null || fail "could not clone the factory disk (the VM storage must be on APFS)"
   chmod 600 "$1"
 }
 
@@ -628,7 +637,7 @@ reap_stale_work_dirs() {
   local candidate marker launcher_pid qemu_pid_file stale_qemu_pid live
   live=$(ps -U "$(id -u)" -o pid= 2>/dev/null) || return 0
   for candidate in /private/tmp/omarchy-qemu-gpu.??????; do
-    [[ -d $candidate && ! -L $candidate && $(stat -f %u "$candidate") == "$(id -u)" ]] || continue
+    [[ -d $candidate && ! -L $candidate && $(/usr/bin/stat -f %u "$candidate") == "$(id -u)" ]] || continue
     marker="$candidate/.run-qemu-gpu.owner"
     [[ -f $marker && ! -L $marker && $(<"$marker") =~ ^run-qemu-gpu:v2:([0-9]+)$ ]] || continue
     launcher_pid=${BASH_REMATCH[1]}
@@ -750,7 +759,7 @@ fi
 # btrfs to fill the disk at boot (try-omarchy-grow-root.service).
 if [[ -n $disk_capacity_gib ]]; then
   wanted=$((disk_capacity_gib * 1073741824))
-  current=$(stat -f %z "$working_disk")
+  current=$(/usr/bin/stat -f %z "$working_disk")
   # Disks never shrink; a setting below the current size keeps the disk as is.
   if ((wanted > current && !dry_run)); then
     # dd with count=0 sets the length at the seek offset: a sparse extension.
@@ -770,12 +779,14 @@ qmp_socket="$socket_dir/qmp.sock"
 audio_socket="$socket_dir/audio.sock"
 clipboard_socket="$socket_dir/clipboard.sock"
 authentication_socket="$socket_dir/authentication.sock"
+fido_socket="$socket_dir/fido.sock"
 camera_socket="$socket_dir/camera.sock"
 battery_socket="$socket_dir/battery.sock"
 timezone_socket="$socket_dir/timezone.sock"
 display_socket="$socket_dir/display.sock"
 settings_socket="$socket_dir/settings.sock"
 guest_socket="$socket_dir/guest.sock"
+stay_awake_socket="$socket_dir/stay-awake.sock"
 audio_routes="$socket_dir/audio-routes"
 mkdir -m 700 "$work_dir/audio-routes"
 
@@ -810,6 +821,8 @@ qemu_args=(
   -smp "$vcpu_count,sockets=1,cores=$vcpu_count,threads=1"
   -m "${memory_mib}M"
   -nodefaults
+  # edk2 reads splash-time only with menu=on; 0 skips its 5 s boot-manager wait.
+  -boot 'menu=on,splash-time=0'
   -action 'reboot=reset,shutdown=poweroff'
   -drive "if=pflash,format=raw,readonly=on,file=${firmware_code//,/,,}"
   -drive "if=pflash,format=raw,file=${working_vars//,/,,}"
@@ -863,6 +876,12 @@ if bridge_enabled settings; then
     -device 'virtserialport,bus=omarchy-serial.0,nr=6,chardev=omarchy-settings-bridge,name=dev.tryomarchy.settings'
   )
 fi
+if bridge_enabled stay-awake; then
+  qemu_args+=(
+    -chardev "socket,id=omarchy-stay-awake,path=$stay_awake_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=10,chardev=omarchy-stay-awake,name=dev.tryomarchy.awake'
+  )
+fi
 
 if [[ -n $package_to_install ]]; then
   qemu_args+=(
@@ -881,6 +900,12 @@ if [[ -n $shared_folder ]]; then
   qemu_args+=(
     -fsdev "local,id=omarchy-share,path=$shared_folder,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
     -device 'virtio-9p-pci,fsdev=omarchy-share,mount_tag=mac,romfile='
+  )
+fi
+if [[ -n $fido_device ]]; then
+  qemu_args+=(
+    -chardev "socket,id=omarchy-fido-bridge,path=$fido_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2'
   )
 fi
 if [[ -n $usb_host_properties ]]; then
@@ -936,10 +961,11 @@ echo "[qemu-gpu] Ready. QMP: $qmp_socket" >&2
 status_file="$vm_dir/guest-status.json"
 [[ $storage_mode == persistent ]] || status_file="$work_dir/guest-status.json"
 bridge_names=(audio)
-for bridge in clipboard authentication camera battery timezone; do
+for bridge in clipboard authentication camera battery timezone stay-awake; do
   bridge_enabled "$bridge" && bridge_names+=("$bridge")
 done
 bridge_names+=(guest-status)
+[[ -z $fido_device ]] || bridge_names+=(fido)
 bridge_restarts=()
 for _ in "${bridge_names[@]}"; do bridge_restarts+=(0); done
 start_bridge() { # index
@@ -948,9 +974,11 @@ start_bridge() { # index
     clipboard) "$native_bridge" --bridge-native-clipboard "$qemu_pid" "$clipboard_socket" 9>&- & ;;
     authentication) "$native_bridge" --bridge-native-authentication "$qemu_pid" "$authentication_socket" 9>&- & ;;
     camera) "$native_bridge" --bridge-native-camera "$qemu_pid" "$camera_socket" 9>&- & ;;
+    fido) "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- & ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;
     timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;
+    stay-awake) "$native_bridge" --bridge-stay-awake "$qemu_pid" "$stay_awake_socket" 9>&- & ;;
   esac
   bridge_pids[$1]=$!
 }

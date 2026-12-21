@@ -24,6 +24,15 @@ Releases are Apple Silicon-only and require macOS 15 or newer.
 
 Check both with `security find-identity -v -p codesigning`, which lists the Developer ID identity, and `xcrun notarytool history --keychain-profile try-omarchy`.
 
+## What's New
+
+After an update, the launcher shows a **What's New** sheet once, to people who already have a VM. Its content is `WhatsNew` in `macos/Sources/OmarchyVMHelper/WhatsNew.swift`. Review it before every release, and change it on `main` before tagging:
+
+- **The release has something people would notice,** such as a new feature, setting or shortcut: set `version` to the new release, point `releaseNotesURL` at its tag, and list up to four items in plain words. A setting can carry its switch. Put the most noticeable fixes in one **Fixes** item that says they are highlights, since the release notes list the rest.
+- **The release only fixes things:** leave `WhatsNew` unchanged. Someone who saw the sheet for its `version` does not see it again, so a fixes-only release shows nothing.
+
+`WhatsNewTests` names the version, so a change to `WhatsNew` updates the test too.
+
 ## Build and verify
 
 ```sh
@@ -55,7 +64,7 @@ this command does not check GitHub for published versions.
 Noninteractive runs with `VERSION` skip confirmation; supplying the version is
 the explicit instruction to build that release.
 
-The command builds guest and runtime artifacts only when needed, rechecks the
+The command builds the guest, runtime and firmware only when needed, rechecks the
 checkout, creates an annotated `vX.Y.Z` tag on the commit being packaged, and
 builds the signed and notarized app and DMG. The tag must exist before packaging
 so the app and DMG receive the correct version. Tests and the runtime release
@@ -77,7 +86,7 @@ After verifying the DMG, run:
 make publish
 ```
 
-It reads the version from the built app, checks that the DMG and the kit exist, that the kit matches its recorded digest, that the kit's manifest names the tag, and that the app's download manifest points at that tag's parts in `dist/factory/`, and pushes the tag first, so the release points at the commit that was built rather than one GitHub would create from the draft's target branch. It refuses if origin already has the tag on another commit. It then writes the DMG's digest to `TryOmarchy.dmg.sha256` and uploads the DMG, that digest and the factory parts to the draft release with that tag, replacing earlier uploads. The kit is built and checked by every release but uploaded only with `make publish KIT=1` (`TryOmarchyKit.zip`, its `.sha256` and its manifest `TryOmarchyKit.json`, see [the VM kit](vm-kit.md)), since no installer fetches kits from releases yet; a draft named `vX.Y.Z` with no tag yet gets the tag selected. Without a draft it creates one. A published release is never changed. Review the draft on GitHub and publish it yourself: until then its assets are private and the app cannot download the image.
+It reads the version from the built app, checks that the DMG and the kit exist, that the kit matches its recorded digest, that the kit's manifest names the tag, and that the app's download manifest points at that tag's parts in `dist/factory/`, and pushes the tag first, so the release points at the commit that was built rather than one GitHub would create from the draft's target branch. It refuses if origin already has the tag on another commit. It then writes the DMG's digest to `TryOmarchy.dmg.sha256` and uploads the DMG, that digest and the factory parts to the draft release with that tag, replacing earlier uploads. Each asset uploads on its own connection, all at once, since GitHub limits each connection to a fraction of a typical uplink. If one fails, the others still finish, and running `make publish` again uploads everything again. The kit is built and checked by every release but uploaded only with `make publish KIT=1` (`TryOmarchyKit.zip`, its `.sha256` and its manifest `TryOmarchyKit.json`, see [the VM kit](vm-kit.md)), since no installer fetches kits from releases yet; a draft named `vX.Y.Z` with no tag yet gets the tag selected. Without a draft it creates one. A published release is never changed. Review the draft on GitHub and publish it yourself: until then its assets are private and the app cannot download the image.
 
 The filename stays the same for every release; the app inside is stamped with
 the version from the release tag.
@@ -161,7 +170,7 @@ KIT_TEAM_ID=RZC79MPD34 KIT_NOTARIZED=1 tests/kit/check.sh "$kit"
 
 ## Release checklist
 
-1. Confirm `main` is clean and all pinned inputs have reviewable provenance.
+1. Confirm `main` is clean, [What's New](#whats-new) matches the release, and all pinned inputs have reviewable provenance.
    Record the factory's `[omarchy]` database digest and Omarchy version from
    `dist/guest/factory.json`.
 2. Run all tests and perform a first-boot provisioning test on a clean Mac user.
@@ -198,7 +207,7 @@ packages must keep working with a newer app, and the reverse.
 
 ## macOS compatibility validation
 
-Run `make test` and `make runtime` on macOS 15 and 26 (both covered by CI, which also builds and checks the kit from that runtime).
+Run `make test` and `make runtime` on macOS 15, 26 and 27 (all covered by CI, which also builds and checks the kit from that runtime).
 The runtime build runs the pinned VirGL dual-source shader
 and blend-state regression tests and rejects bundled Mach-O files targeting a
 version newer than 15.0 or strongly importing `strchrnul` (introduced in 15.4).

@@ -16,7 +16,7 @@ The full app and the run mode run the VM through the same session (`VMRunSession
 
 The kit carries the helper, the QEMU runtime, the firmware, the launch scripts, the `try-omarchy` package and the image's download manifest. It does not carry the image: its first start downloads the parts from the release the kit came from. Releases are never deleted, because installers pinned to an old kit need its parts.
 
-CI builds a kit on macOS 15 and 26 from the runtime and a stand-in for the guest, and `make test-kit` checks it: the archive and its digest, the signature of every Mach-O, that the kit has no identity, QEMU starting with its libraries, `kit.json`, the bridged-networking runtime and its pins, the launcher's self-check, and the run mode of the kit's own helper. `make kit` runs the same check.
+CI builds a kit on macOS 15, 26 and 27 from the runtime and a stand-in for the guest, and `make test-kit` checks it: the archive and its digest, the signature of every Mach-O, that the kit has no identity, QEMU starting with its libraries, `kit.json`, the bridged-networking runtime and its pins, the launcher's self-check, and the run mode of the kit's own helper. `make kit` runs the same check.
 
 ### Layout
 
@@ -25,6 +25,8 @@ CI builds a kit on macOS 15 and 26 from the runtime and a stand-in for the guest
 - the helper at `Contents/MacOS/omarchy-vm-helper`, and the networking daemon beside it ([bridged networking](#bridged-networking));
 - the manifest at `Contents/Resources/kit.json`;
 - the runtime, firmware, scripts and guest files beside the manifest, in `Contents/Resources`.
+
+The kit carries no updater: the app's Sparkle framework is left out, because the embedding app updates itself and the kit with it.
 
 An embedding app keeps its kit in `Contents/Helpers/TryOmarchyKit.bundle`, and a kit it fetches in a folder of its own. The client follows the same paths: `TryOmarchyKit.embedded(in:)` for the kit in an app, `TryOmarchyKit.unpacked(in:)` for a folder that holds the unpacked zip, and `helperURL()` and `manifestURL` within either.
 
@@ -64,7 +66,7 @@ Every kit carries a manifest, `Contents/Resources/kit.json`, and each release al
 - `buildDate` is when the kit was built, in UTC.
 - Readers ignore keys they do not know. `format` changes only when a known key changes meaning.
 
-Releases compare by their numbers (`TryOmarchyKitVersion`). A development kit compares newer than every release, so an app built with one keeps it rather than replacing it with a fetched kit. For that reason an installer refuses a fetched kit whose version is `development`, and an installer's release build refuses to embed one; `TryOmarchyKitVersion.isDevelopment` checks it. An app never runs a kit older than the one it embeds. A kit without a manifest predates it, so it is older than any kit that has one.
+Releases compare by their numbers (`TryOmarchyKitVersion`). A development kit compares newer than every release, so an app built with one keeps it rather than replacing it with a fetched kit. For that reason an installer refuses a fetched kit whose version is `development`, and an installer's release build refuses to embed one; `TryOmarchyKitVersion.isDevelopment` checks it. An app never runs a kit older than the one it embeds, and takes its client from that kit's release: a newer client can name a bridge that an older kit refuses. A kit without a manifest predates it, so it is older than any kit that has one.
 
 `make release` checks that the kit's manifest names the release's tag.
 
