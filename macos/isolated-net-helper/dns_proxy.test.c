@@ -4,6 +4,8 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <stdio.h>
+#include <poll.h>
+#include <unistd.h>
 #include <string.h>
 
 static size_t encode_name(const char *domain, uint8_t *out) {
@@ -248,6 +250,7 @@ static void test_resolver_fallback_and_servfail(void) {
     e->question_end = qlen;
 
     struct captured_reply cap = {0};
+    struct dns_pending first = *e;
     /* Before timeout: nothing sent */
     dns_proxy_tick(&proxy, 1000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS - 1, capture_reply_cb, &cap);
     assert(cap.count == 0);
@@ -262,6 +265,44 @@ static void test_resolver_fallback_and_servfail(void) {
     assert(dns[0] == 0x42 && dns[1] == 0x42);
     assert((dns[2] & 0x80) == 0x80);
     assert((dns[3] & 0x0f) == 2 /* SERVFAIL */);
+
+    *e = first;
+    cap.count = 0;
+    proxy.resolver_count = DNS_PROXY_MAX_RESOLVERS;
+    int servers[DNS_PROXY_MAX_RESOLVERS];
+    for (size_t i = 0; i < proxy.resolver_count; ++i) {
+        servers[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(servers[i] >= 0);
+        struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        assert(bind(servers[i], (struct sockaddr *)&local, sizeof(local)) == 0);
+        struct dns_resolver *resolver = &proxy.resolvers[i];
+        resolver->addrlen = sizeof(resolver->addr);
+        assert(getsockname(servers[i], (struct sockaddr *)&resolver->addr, &resolver->addrlen) == 0);
+    }
+    uint64_t now = first.created_ns;
+    for (size_t i = 1; i < proxy.resolver_count; ++i) {
+        now += DNS_PROXY_TIMEOUT_NS / proxy.resolver_count;
+        dns_proxy_tick(&proxy, now, capture_reply_cb, &cap);
+        assert(e->active && e->resolver_index == i && cap.count == 0);
+        struct sockaddr_in client;
+        socklen_t client_len = sizeof(client);
+        struct pollfd ready = { .fd = servers[i], .events = POLLIN };
+        assert(poll(&ready, 1, 1000) == 1);
+        assert(recvfrom(servers[i], q, sizeof(q), 0, (struct sockaddr *)&client, &client_len) == (ssize_t)qlen);
+        if (i + 1 == proxy.resolver_count) {
+            uint8_t response[512], address[] = {1, 1, 1, 1};
+            size_t len = build_response_with_rr(response, q, qlen, 1, address, sizeof(address), false);
+            assert(sendto(servers[i], response, len, 0, (struct sockaddr *)&client, client_len) == (ssize_t)len);
+            ready.fd = e->fd;
+            assert(poll(&ready, 1, 1000) == 1);
+            dns_proxy_handle_readable(&proxy, 0, now, NULL, capture_reply_cb, &cap);
+            assert(!e->active && cap.count == 1 && cap.len == 42 + len);
+            assert(dns[0] == 0x42 && dns[1] == 0x42 && (dns[3] & 0x0f) == 0);
+        }
+    }
+    for (size_t i = 0; i < proxy.resolver_count; ++i) {
+        close(servers[i]);
+    }
 }
 
 int main(void) {

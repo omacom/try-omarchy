@@ -297,7 +297,38 @@ static void test_frame_classification(void) {
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_ALLOW_SLIRP);
 }
 
+static void test_full_host_tables(void) {
+    struct egress_host_nets nets;
+    uint8_t ip6[16];
+    parse_v6("2606:4700:4700::", ip6);
+    uint32_t ip4 = parse_v4("1.1.1.1");
+    egress_host_nets_init(&nets);
+    for (size_t i = 0; i < EGRESS_MAX_HOST_NETS; ++i) {
+        assert(egress_host_nets_add_v4(&nets, htonl((uint32_t)i), UINT32_MAX));
+    }
+    assert(egress_host_nets_add_v4(&nets, 0, UINT32_MAX));
+    assert(nets.valid);
+    assert(!egress_host_nets_add_v4(&nets, ip4, UINT32_MAX));
+    assert(!nets.valid);
+    assert(!egress_ipv4_is_public_unicast(ip4, &nets));
+    assert(!egress_ipv6_is_public_unicast(ip6, 0, &nets));
+
+    egress_host_nets_init(&nets);
+    for (size_t i = 0; i < EGRESS_MAX_HOST_NETS; ++i) {
+        ip6[15] = (uint8_t)i;
+        assert(egress_host_nets_add_v6(&nets, ip6, 128));
+    }
+    assert(egress_host_nets_add_v6(&nets, ip6, 128));
+    assert(nets.valid);
+    ip6[14] = 1;
+    assert(!egress_host_nets_add_v6(&nets, ip6, 128));
+    assert(!nets.valid);
+    assert(!egress_ipv6_is_public_unicast(ip6, 0, &nets));
+    assert(!egress_ipv4_is_public_unicast(ip4, &nets));
+}
+
 int main(void) {
+    test_full_host_tables();
     test_ipv4_ranges();
     test_ipv6_ranges();
     test_sockaddr_validation();
