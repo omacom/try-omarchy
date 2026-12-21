@@ -424,6 +424,7 @@ private struct PermissionsSection: View {
                 icon: SettingIcon("accessibility", .blue),
                 title: state.accessibilityTitle,
                 detail: state.accessibility.detailLines ?? [state.accessibility.detail],
+                detailLineLimit: nil,
                 warning: state.accessibility.warning
             ) {
                 PermissionControl(presentation: state.accessibility, action: actions.accessibilityAction)
@@ -471,6 +472,7 @@ private struct PermissionRows: View {
                     icon: SettingIcon("keyboard.fill", .blue),
                     title: state.accessibilityTitle,
                     detail: state.accessibility.detailLines ?? [state.accessibility.detail],
+                    detailLineLimit: nil,
                     warning: state.accessibility.warning
                 ) {
                     PermissionControl(presentation: state.accessibility, action: actions.accessibilityAction)

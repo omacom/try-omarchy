@@ -88,10 +88,13 @@ enum StartMenuPresentation {
                 action: nil
             )
         case .perAppOnly:
-            let detail = "Choose Override System Protections (Control Your Entire Mac and All Apps) and confirm each row to enable Allow."
+            let lines = [
+                "Choose Override System Protections (Control Your Entire Mac and All Apps).",
+                "Confirm each row in the sheet to enable Allow.",
+            ]
             return StartMenuPermissionPresentation(
-                detail: detail,
-                detailLines: [detail],
+                detail: lines.joined(separator: " "),
+                detailLines: lines,
                 warning: "Per-app access (“Choose Apps”) isn’t enough for Super shortcuts.",
                 isGranted: false,
                 actionTitle: "Open Settings",
@@ -121,7 +124,8 @@ enum StartMenuPresentation {
             case .systemAndAppProtectionOverride:
                 let lines = [
                     "Needed for Super shortcuts and your full Mac keyboard.",
-                    "Choose Override System Protections (Control Your Entire Mac and All Apps) and confirm each row to enable Allow.",
+                    "Choose Override System Protections (Control Your Entire Mac and All Apps).",
+                    "Confirm each row in the sheet to enable Allow.",
                 ]
                 return StartMenuPermissionPresentation(
                     detail: lines.joined(separator: " "),

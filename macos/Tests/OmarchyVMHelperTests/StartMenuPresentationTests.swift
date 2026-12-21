@@ -35,7 +35,8 @@ struct StartMenuPresentationTests {
         #expect(!v27_3.isGranted)
         #expect(v27_3.actionTitle == "Open Settings")
         #expect(v27_3.detail.contains("Override System Protections"))
-        #expect(v27_3.detail.contains("confirm each row to enable Allow"))
+        #expect(v27_3.detail.contains("Confirm each row in the sheet to enable Allow."))
+        #expect(v27_3.detailLines?.count == 3)
         #expect(v27_3.warning == nil)
         let footer27_3 = StartMenuPresentation.permissionsFooter(osVersion: macOS27_3)
         #expect(footer27_3.contains("System & App Protection Override"))
@@ -47,6 +48,8 @@ struct StartMenuPresentationTests {
         #expect(perApp.actionTitle == "Open Settings")
         #expect(perApp.warning?.contains("Choose Apps") == true)
         #expect(perApp.detail.contains("Control Your Entire Mac and All Apps"))
+        #expect(perApp.detail.contains("Confirm each row in the sheet to enable Allow."))
+        #expect(perApp.detailLines?.count == 2)
     }
 
     @Test("only a failed launch before the VM starts is a startup failure")
