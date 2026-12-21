@@ -1,0 +1,65 @@
+From: Try Omarchy contributors
+Subject: [PATCH] cocoa: send mouse side buttons as Back and Forward
+
+Applies after the Try Omarchy multi-display and release-key patches.
+
+QEMU sends every macOS "other" mouse button to the guest as the middle
+button. A mouse's Back and Forward side buttons, macOS buttons 3 and 4,
+then arrive in the guest as BTN_MIDDLE: browsers paste the primary
+selection instead of navigating.
+
+Send button 3 as INPUT_BUTTON_SIDE and button 4 as INPUT_BUTTON_EXTRA,
+which the virtio tablet delivers as BTN_SIDE and BTN_EXTRA, as Linux
+expects for Back and Forward. Other buttons stay middle. Release both
+with the other buttons when the pointer is ungrabbed, so a side button
+held at that moment is not left pressed in the guest.
+
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -3152,10 +3152,24 @@ static NSSize cocoa_guest_frame_size(NSSize size, CGFloat scale)
+     [self handleMouseEvent:event button:INPUT_BUTTON_RIGHT down:true];
+ }
+ 
++static InputButton cocoa_other_mouse_button(NSInteger buttonNumber)
++{
++    switch (buttonNumber) {
++    case 3:
++        return INPUT_BUTTON_SIDE;
++    case 4:
++        return INPUT_BUTTON_EXTRA;
++    default:
++        return INPUT_BUTTON_MIDDLE;
++    }
++}
++
+ - (void) otherMouseDown:(NSEvent *)event
+ {
+     keyboard_released = false;
+-    [self handleMouseEvent:event button:INPUT_BUTTON_MIDDLE down:true];
++    [self handleMouseEvent:event
++                    button:cocoa_other_mouse_button([event buttonNumber])
++                      down:true];
+ }
+ 
+ - (void) mouseDragged:(NSEvent *)event
+@@ -3190,7 +3204,9 @@ static NSSize cocoa_guest_frame_size(NSSize size, CGFloat scale)
+ 
+ - (void) otherMouseUp:(NSEvent *)event
+ {
+-    [self handleMouseEvent:event button:INPUT_BUTTON_MIDDLE down:false];
++    [self handleMouseEvent:event
++                    button:cocoa_other_mouse_button([event buttonNumber])
++                      down:false];
+ }
+ 
+ - (void) grabMouse
+@@ -3373,6 +3389,8 @@ static NSSize cocoa_guest_frame_size(NSSize size, CGFloat scale)
+         qemu_input_queue_btn(head->dcl.con, INPUT_BUTTON_LEFT, false);
+         qemu_input_queue_btn(head->dcl.con, INPUT_BUTTON_RIGHT, false);
+         qemu_input_queue_btn(head->dcl.con, INPUT_BUTTON_MIDDLE, false);
++        qemu_input_queue_btn(head->dcl.con, INPUT_BUTTON_SIDE, false);
++        qemu_input_queue_btn(head->dcl.con, INPUT_BUTTON_EXTRA, false);
+     });
+ }
+ @end

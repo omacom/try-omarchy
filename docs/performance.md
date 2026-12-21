@@ -55,6 +55,10 @@ Pulse event with a `pactl` query feeds on its own clients the same way: a
 user script doing so held the three daemons at about 70 % of a core and QEMU
 at 154 %.
 
+## Large clipboard images
+
+Linux accepts up to 32 KiB per write to the clipboard port. The guest sends each part from the same encoded message, so copying a large image to the Mac needs just one send buffer.
+
 ## Reproducible resource measurements
 
 `scripts/profile-process.py` reads interval CPU counters and memory accounting on

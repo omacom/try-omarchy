@@ -366,21 +366,39 @@ enum CameraAuthorizationState: Equatable {
 
 enum AccessibilityAuthorizationState: Equatable {
     case authorized
+    case perAppOnly
     case unavailable
+
+    init(trustState: AccessibilityTrustState) {
+        switch trustState {
+        case .granted: self = .authorized
+        case .perAppOnly: self = .perAppOnly
+        case .notGranted: self = .unavailable
+        }
+    }
 }
 
 struct AccessibilityLaunchDecision: Equatable {
     let allowsLaunch: Bool
     let warning: String?
 
-    static func make(for state: AccessibilityAuthorizationState) -> Self {
+    static func make(
+        for state: AccessibilityAuthorizationState,
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Self {
+        let name = AccessibilityPermissionCopy.paneName(for: osVersion)
         switch state {
         case .authorized:
-            Self(allowsLaunch: true, warning: nil)
-        case .unavailable:
-            Self(
+            return Self(allowsLaunch: true, warning: nil)
+        case .perAppOnly:
+            return Self(
                 allowsLaunch: true,
-                warning: "Accessibility is not active yet; Omarchy will start without Command-to-Super mapping. The mapping becomes available on a later launch after macOS recognizes the grant."
+                warning: "\(name) is only granted for selected apps; Omarchy will start without Command-to-Super mapping. Allow access to control all apps in System Settings, then relaunch."
+            )
+        case .unavailable:
+            return Self(
+                allowsLaunch: true,
+                warning: "\(name) is not active yet; Omarchy will start without Command-to-Super mapping. The mapping becomes available on a later launch after macOS recognizes the grant."
             )
         }
     }

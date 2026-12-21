@@ -96,6 +96,7 @@ guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
 host_shortcuts_patch="$native_dir/patches/qemu-cocoa-host-shortcuts.patch"
 release_key_patch="$native_dir/patches/qemu-cocoa-release-key.patch"
 virgl_video_patch="$native_dir/patches/qemu-virgl-video.patch"
+side_buttons_patch="$native_dir/patches/qemu-cocoa-side-buttons.patch"
 virgl_native_patch="$native_dir/patches/virgl-native-opengl.patch"
 virgl_upload_flush_patch="$native_dir/patches/virgl-ctx0-upload-flush.patch"
 virgl_core_profile_bit_patch="$native_dir/patches/virgl-core-profile-bit.patch"
@@ -153,8 +154,9 @@ audio_capture_thread_patch_sha256=1e8c71480829985091a583cba2da7eb4cb5137e21632a5
 audio_playback_thread_patch_sha256=66792195f69c517854970688172b7cc87bc6cfb0f4ad13334ec274db12eac473
 multi_display_patch_sha256=9cf821bbc00ee9ae94c67e68bd5b6bd50b8448c83e67ca3d1840987e09bb06e5
 guest_layout_patch_sha256=db7a452e8c473ddd9885c892acd995dac790bea7af5f826cfa613d88cc5ab295
-host_shortcuts_patch_sha256=4b86b2a182595c7d8d3722d008f4cf823ddcab0688f28640a4c6592e574894f7
+host_shortcuts_patch_sha256=68d9d68869c2ae5e3e9bef8a171edc11ebe6e108eca87abf67b8045563217e1f
 release_key_patch_sha256=d82f09081a86a4cc653db64bc50be5554576b92c77ff22bccae5b95e1498b16d
+side_buttons_patch_sha256=fe80fd783c7a283895944a822828bb6cd570d3c2015d724eee032f4e728f025e
 main_loop_qos_patch_sha256=a8e7dbdf602b9451123fe55a6a714c816dbcc5c94811d85dbbaedda473647e49
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
 slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289a0e
@@ -336,6 +338,8 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing TEX swizzle writemask patch: $virgl_tex_swizzle_writemask_patch"
 [[ -f $virgl_2d_view_array_sampler_patch && ! -L $virgl_2d_view_array_sampler_patch ]] || \
   die "missing 2D view array sampler patch: $virgl_2d_view_array_sampler_patch"
+[[ -f $side_buttons_patch && ! -L $side_buttons_patch ]] || \
+  die "missing Cocoa side-buttons patch: $side_buttons_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
 if [[ -n $archive_cache ]]; then
@@ -598,6 +602,8 @@ verify_file_sha "Try Omarchy Cocoa host-shortcuts patch" \
   "$host_shortcuts_patch" "$host_shortcuts_patch_sha256"
 verify_file_sha "Try Omarchy Cocoa release-key patch" \
   "$release_key_patch" "$release_key_patch_sha256"
+verify_file_sha "Try Omarchy Cocoa side-buttons patch" \
+  "$side_buttons_patch" "$side_buttons_patch_sha256"
 verify_file_sha "Try Omarchy HDA no-catch-up pacing patch" \
   "$hda_no_catch_up_patch" "$hda_no_catch_up_patch_sha256"
 verify_file_sha "Try Omarchy SDL audio capture-thread patch" \
@@ -607,7 +613,7 @@ verify_file_sha "Try Omarchy SDL audio playback-thread patch" \
 verify_file_sha "Try Omarchy Darwin main-loop QoS patch" \
   "$main_loop_qos_patch" "$main_loop_qos_patch_sha256"
 
-log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, and release-key patches"
+log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, and side-buttons patches"
 patch -d "$source_dir" -p1 -f -i "$texture_patch"
 patch -d "$source_dir" -p1 -f -i "$gpu_fix_patch"
 patch -d "$source_dir" -p1 -f -i "$identity_patch"
@@ -649,6 +655,7 @@ patch -d "$source_dir" -p1 -f -i "$multi_display_patch"
 patch -d "$source_dir" -p1 -f -i "$guest_layout_patch"
 patch -d "$source_dir" -p1 -f -i "$host_shortcuts_patch"
 patch -d "$source_dir" -p1 -f -i "$release_key_patch"
+patch -d "$source_dir" -p1 -f -i "$side_buttons_patch"
 
 virgl_root="$dependency_root/virglrenderer/$virgl_version"
 angle_root="$dependency_root/angle/$angle_version"

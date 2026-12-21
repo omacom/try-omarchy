@@ -173,7 +173,7 @@ struct StartMenuLauncherTests {
     @Test("running settings drop below another app's window when they open it, and float again once key")
     func runningSettingsYieldToAnotherApp() {
         _ = NSApplication.shared
-        let menu = makeMenu(accessibilityStatus: { false })
+        let menu = makeMenu(accessibilityStatus: { .notGranted })
         defer { menu.dismiss() }
         menu.launchOmarchy()
         menu.virtualMachineDidStart {}
@@ -240,6 +240,7 @@ struct StartMenuLauncherTests {
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
         #expect(!menu.state.usesAllDisplays)
+        #expect(menu.state.displaysHaveSeparateSpaces)
         menu.actions.setUsesAllDisplays(true)
         #expect(usesAllDisplays)
         #expect(menu.state.usesAllDisplays)
@@ -264,14 +265,70 @@ struct StartMenuLauncherTests {
         #expect(!menu.state.videoAcceleration)
     }
 
+    @Test("turning on all displays turns on immersive mode, which it needs")
+    func allDisplaysTurnsOnImmersive() {
+        _ = NSApplication.shared
+        var immersive = false
+        let menu = makeMenu(immersiveMode: { immersive }, setImmersiveMode: { immersive = $0 })
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        menu.actions.setUsesAllDisplays(true)
+        #expect(immersive)
+        #expect(menu.state.immersive)
+    }
+
+    @Test("turning on all displays without separate Spaces guides to the setting", arguments: [false, true])
+    func allDisplaysSeparateSpaces(confirmed: Bool) {
+        _ = NSApplication.shared
+        var usesAllDisplays = false
+        var shown: [String] = []
+        var settingsOpened = 0
+        let menu = makeMenu(
+            usesAllDisplays: { usesAllDisplays },
+            displaysHaveSeparateSpaces: { false },
+            setUsesAllDisplays: { usesAllDisplays = $0 },
+            presentSeparateSpacesGuide: { alert, _, decide in
+                shown.append(alert.messageText)
+                decide(confirmed)
+            },
+            openSeparateSpacesSettings: { settingsOpened += 1 }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(!menu.state.displaysHaveSeparateSpaces)
+        menu.actions.setUsesAllDisplays(true)
+        #expect(shown == ["Turn on separate Spaces for your displays"])
+        #expect(usesAllDisplays == confirmed)
+        #expect(menu.state.usesAllDisplays == confirmed)
+        #expect(!menu.state.displaysHaveSeparateSpaces)
+        #expect(settingsOpened == (confirmed ? 1 : 0))
+
+        menu.actions.setUsesAllDisplays(false)
+        #expect(shown.count == 1)
+        #expect(!usesAllDisplays)
+    }
+
+    @Test("saved all displays reflects when separate Spaces is off")
+    func savedAllDisplaysWithoutSeparateSpaces() {
+        _ = NSApplication.shared
+        let menu = makeMenu(
+            usesAllDisplays: { true },
+            displaysHaveSeparateSpaces: { false }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.usesAllDisplays)
+        #expect(!menu.state.displaysHaveSeparateSpaces)
+    }
+
     @Test("returning to the launcher keeps its view and skips storage probes")
     func activationPreservesLauncher() throws {
         _ = NSApplication.shared
         var storageReads = 0
-        var granted = false
+        var trustState: AccessibilityTrustState = .notGranted
         let menu = makeMenu(
             storageState: { storageReads += 1; return .defaultLocation },
-            accessibilityStatus: { granted }
+            accessibilityStatus: { trustState }
         )
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
@@ -282,7 +339,7 @@ struct StartMenuLauncherTests {
         #expect(menu.state.attentionCount(for: .permissions) == 1)
 
         for _ in 0..<10 { menu.applicationDidBecomeActive() }
-        granted = true
+        trustState = .granted
         menu.applicationDidBecomeActive()
 
         #expect(storageReads == initialReads)
@@ -293,13 +350,37 @@ struct StartMenuLauncherTests {
         #expect(menu.state.attentionCount(for: .permissions) == 0)
     }
 
+    @Test("per-app-only accessibility keeps prompting with a warning until all apps are allowed")
+    func perAppOnlyAccessibilityKeepsPrompting() {
+        _ = NSApplication.shared
+        var trustState: AccessibilityTrustState = .perAppOnly
+        let menu = makeMenu(
+            accessibilityStatus: { trustState },
+            operatingSystemVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.accessibilityTitle == "System & App Protection Override")
+        #expect(!menu.state.accessibility.isGranted)
+        #expect(menu.state.accessibility.warning?.contains("Choose Apps") == true)
+        #expect(menu.state.pendingPermissions == [.accessibility])
+        #expect(menu.state.attentionCount(for: .permissions) == 1)
+
+        trustState = .granted
+        menu.applicationDidBecomeActive()
+        #expect(menu.state.accessibility.isGranted)
+        #expect(menu.state.accessibility.warning == nil)
+        #expect(menu.state.pendingPermissions.isEmpty)
+        #expect(menu.state.attentionCount(for: .permissions) == 0)
+    }
+
     @Test("the first launch with unanswered permissions offers them once before starting")
     func firstLaunchPermissionPrompt() {
         _ = NSApplication.shared
         var launchCount = 0
         var promptShown = false
         let menu = makeMenu(
-            accessibilityStatus: { false },
+            accessibilityStatus: { .notGranted },
             microphoneStatus: { .notDetermined },
             cameraStatus: { .denied },
             permissionPromptShown: { promptShown },
@@ -576,7 +657,8 @@ struct StartMenuLauncherTests {
         storageState: @escaping () -> StorageLocationMenuState = { .defaultLocation },
         canResetStorage: Bool = true,
         storageLocation: (() -> String?)? = nil,
-        accessibilityStatus: @escaping () -> Bool = { true },
+        accessibilityStatus: @escaping () -> AccessibilityTrustState = { .granted },
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         microphoneStatus: @escaping () -> MicrophoneAuthorizationState = { .authorized },
         cameraStatus: @escaping () -> CameraAuthorizationState = { .authorized },
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
@@ -586,18 +668,23 @@ struct StartMenuLauncherTests {
         setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
         networkPreferences: @escaping () -> VMNetworkPreferences = { VMNetworkPreferences() },
         networkService: NetworkServiceControls = .thisApp,
+        immersiveMode: @escaping () -> Bool = { true },
+        setImmersiveMode: @escaping (Bool) -> Void = { _ in },
         notchAvailable: @escaping () -> Bool = { false },
         usesNotch: @escaping () -> Bool = { true },
         setUsesNotch: @escaping (Bool) -> Void = { _ in },
         keyboardRouting: @escaping () -> KeyboardRoutingPreferences = { .defaults },
         saveKeyboardRouting: @escaping (KeyboardRoutingPreferences) -> Void = { _ in },
         usesAllDisplays: @escaping () -> Bool = { false },
+        displaysHaveSeparateSpaces: @escaping () -> Bool = { true },
         setUsesAllDisplays: @escaping (Bool) -> Void = { _ in },
         startAutomatically: @escaping () -> Bool = { false },
         setStartAutomatically: @escaping (Bool) -> String? = { _ in nil },
         presentStartupSaveError: @escaping (NSAlert, NSWindow) -> Void = { _, _ in },
         confirmAutomaticStartup: @escaping (NSAlert) -> NSApplication.ModalResponse = { _ in .alertFirstButtonReturn },
         presentSettingsResetConfirmation: @escaping (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void = { _, _, _ in },
+        presentSeparateSpacesGuide: @escaping (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void = { _, _, _ in },
+        openSeparateSpacesSettings: @escaping () -> Void = {},
         permissionPromptShown: @escaping () -> Bool = { true },
         setPermissionPromptShown: @escaping () -> Void = {},
         launch: @escaping () -> Void = {}
@@ -607,6 +694,7 @@ struct StartMenuLauncherTests {
         }
         return StartMenuWindow(
             accessibilityStatus: accessibilityStatus,
+            operatingSystemVersion: operatingSystemVersion,
             microphoneStatus: microphoneStatus,
             cameraStatus: cameraStatus,
             requestAccessibility: {},
@@ -631,20 +719,23 @@ struct StartMenuLauncherTests {
             setVideoAcceleration: setVideoAcceleration,
             networkPreferences: networkPreferences,
             networkService: networkService,
-            immersiveMode: { true },
-            setImmersiveMode: { _ in },
+            immersiveMode: immersiveMode,
+            setImmersiveMode: setImmersiveMode,
             notchAvailable: notchAvailable,
             usesNotch: usesNotch,
             setUsesNotch: setUsesNotch,
             keyboardRouting: keyboardRouting,
             saveKeyboardRouting: saveKeyboardRouting,
             usesAllDisplays: usesAllDisplays,
+            displaysHaveSeparateSpaces: displaysHaveSeparateSpaces,
             setUsesAllDisplays: setUsesAllDisplays,
             startAutomatically: startAutomatically,
             setStartAutomatically: setStartAutomatically,
             presentStartupSaveError: presentStartupSaveError,
             confirmAutomaticStartup: confirmAutomaticStartup,
             presentSettingsResetConfirmation: presentSettingsResetConfirmation,
+            presentSeparateSpacesGuide: presentSeparateSpacesGuide,
+            openSeparateSpacesSettings: openSeparateSpacesSettings,
             permissionPromptShown: permissionPromptShown,
             setPermissionPromptShown: setPermissionPromptShown,
             launch: launch

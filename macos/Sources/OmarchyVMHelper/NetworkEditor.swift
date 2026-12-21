@@ -28,16 +28,19 @@ final class NetworkEditor: NSObject {
     private let interfaces: [VMBridgeInterface]
     private let save: (VMNetworkPreferences) -> String?
     private let didClose: () -> Void
+    private let presentSaveError: @MainActor (NSAlert, NSWindow) -> Void
 
     init(preferences: VMNetworkPreferences, interfaces: [VMBridgeInterface],
          identity: VMNetworkIdentityAccess = .unavailable, service: NetworkServiceControls = .thisApp,
-         save: @escaping (VMNetworkPreferences) -> String?, didClose: @escaping () -> Void) {
+         save: @escaping (VMNetworkPreferences) -> String?, didClose: @escaping () -> Void,
+         presentSaveError: @escaping @MainActor (NSAlert, NSWindow) -> Void = { $0.beginSheetModal(for: $1) }) {
         self.identity = identity
         self.service = service
         self.savedPreferences = preferences
         self.interfaces = interfaces
         self.save = save
         self.didClose = didClose
+        self.presentSaveError = presentSaveError
         super.init()
         alert.messageText = "Networking"
         alert.icon = NativeSheetChrome.iconImage(symbol: "network", color: .systemBlue)
@@ -224,22 +227,31 @@ final class NetworkEditor: NSObject {
 
     func beginSheet(for window: NSWindow) {
         alert.beginSheetModal(for: window) { [self] response in
-            if response == .alertFirstButtonReturn {
-                let bridged = mode.indexOfSelectedItem == 1
-                let selected = interfaces.indices.contains(interface.indexOfSelectedItem)
-                    ? interfaces[interface.indexOfSelectedItem] : nil
-                let value = VMNetworkPreferences(mode: bridged ? .bridged : .nat,
-                    interface: selected?.name ?? savedPreferences.interface,
-                    wifiCompatibility: selected.map { VMNetworkPolicy.requiresWiFiCompatibility(isWiFi: $0.isWiFi, supported: VMNetworkPolicy.supportsWiFiCompatibility) } ?? savedPreferences.wifiCompatibility,
-                    bridgedSSH: ssh.state == .on)
-                if let error = save(value) {
-                    let problem = NSAlert()
-                    problem.messageText = "Networking could not be saved"
-                    problem.informativeText = error
-                    problem.beginSheetModal(for: window)
+            completeSheet(response: response, for: window)
+        }
+    }
+
+    func completeSheet(response: NSApplication.ModalResponse, for window: NSWindow) {
+        if response == .alertFirstButtonReturn {
+            let bridged = mode.indexOfSelectedItem == 1
+            let selected = interfaces.indices.contains(interface.indexOfSelectedItem)
+                ? interfaces[interface.indexOfSelectedItem] : nil
+            let value = VMNetworkPreferences(mode: bridged ? .bridged : .nat,
+                interface: selected?.name ?? savedPreferences.interface,
+                wifiCompatibility: selected.map { VMNetworkPolicy.requiresWiFiCompatibility(isWiFi: $0.isWiFi, supported: VMNetworkPolicy.supportsWiFiCompatibility) } ?? savedPreferences.wifiCompatibility,
+                bridgedSSH: ssh.state == .on)
+            if let error = save(value) {
+                let problem = NSAlert()
+                problem.messageText = "Networking could not be saved"
+                problem.informativeText = error
+                let present = presentSaveError
+                // Wait for the closing sheet to detach before presenting the error sheet.
+                Task { @MainActor in
+                    guard window.isVisible else { return }
+                    present(problem, window)
                 }
             }
-            didClose()
         }
+        didClose()
     }
 }

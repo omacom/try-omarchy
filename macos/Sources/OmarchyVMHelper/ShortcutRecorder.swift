@@ -105,7 +105,7 @@ final class ShortcutRecorder {
     }
 
     private func installTap() -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        guard AccessibilityTrust.isTrustedForAllApplications() else { return false }
         let mask = (UInt64(1) << CGEventType.keyDown.rawValue) | (UInt64(1) << CGEventType.keyUp.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cghidEventTap,

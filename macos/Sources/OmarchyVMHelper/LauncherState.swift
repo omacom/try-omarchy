@@ -76,6 +76,8 @@ final class LauncherState {
 
     // MARK: Settings
 
+    var accessibilityTitle = AccessibilityPermissionCopy.paneName()
+    var permissionsFooter = StartMenuPresentation.permissionsFooter()
     var accessibility = StartMenuPermissionPresentation(detail: "", isGranted: false, actionTitle: nil, action: nil)
     var microphone = StartMenuPermissionPresentation(detail: "", isGranted: false, actionTitle: nil, action: nil)
     var camera = StartMenuPermissionPresentation(detail: "", isGranted: false, actionTitle: nil, action: nil)
@@ -109,6 +111,7 @@ final class LauncherState {
     var keyboardRouting = StartMenuPresentation.keyboardRouting(.defaults)
     var keyboardRoutingIsDefault = true
     var usesAllDisplays = false
+    var displaysHaveSeparateSpaces = true
     var startAutomatically = false
 
     var productName = ProductName.defaultName

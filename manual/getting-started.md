@@ -36,7 +36,9 @@ All of these are optional. Omarchy starts without any of them.
 
 | Permission | What it's for |
 | --- | --- |
-| Accessibility | Lets Command shortcuts that macOS would take, such as Command-Space, reach Omarchy |
+| Accessibility (**Device Control and Data Access** on macOS 27.0–27.2; **System & App Protection Override** on macOS 27.3+) | Lets Command shortcuts that macOS would take, such as Command-Space, reach Omarchy |
 | Microphone | Lets Omarchy apps record. The Mac's microphone turns on only while one is recording |
 | Camera | Shows the Mac's camera to Omarchy. It turns on only while an app is using it |
 | Networking helper | Needed only for bridged networking. You approve it once in System Settings |
+
+On macOS 27.3 and newer, **Accessibility** is only for assistive apps, so Try Omarchy appears under **System Settings → Privacy & Security → System & App Protection Override**. Choose **Override System Protections** (**Control Your Entire Mac and All Apps**), not **Choose Apps**, and confirm each row in the sheet so **Allow** becomes clickable.

@@ -153,14 +153,16 @@ One small host-integration channel sits beside those devices. A virtio-serial
 port (`dev.tryomarchy.clipboard`) carries newline-delimited JSON between a
 Swift bridge on the Mac, which watches the `NSPasteboard` change count, and a
 Python agent in the Omarchy session, which uses wl-clipboard's data-control
-protocol. Text and PNG payloads flow both ways; each side remembers the
+protocol. The guest drains the watcher pipe without storing its contents before it requests the preferred clipboard format.
+Text and PNG payloads flow both ways; each side remembers the
 fingerprint of what it last wrote so the immediate echo is dropped. The marker
 is cleared as soon as the other side moves on to new content, and expires after
 a couple of seconds regardless, so a genuine repeat of the same content still flows.
 
 A separate virtio-serial port (`dev.tryomarchy.camera`) carries fixed-size
-1280×720 NV12 frames from an AVFoundation bridge in the signed Mac helper. The
-guest feeds those frames into an exclusive-capabilities `v4l2loopback` device,
+1280×720 NV12 frames from an AVFoundation bridge in the signed Mac helper.
+The helper packs the two pixel planes directly into each outgoing frame, skipping row padding.
+The guest feeds those frames into an exclusive-capabilities `v4l2loopback` device,
 `/dev/video42`, labeled **Mac Camera**. The guest subscribes to the loopback
 driver's client-usage events and requests capture only while a Linux application
 is reading the camera. Camera permission, capture failure, or device removal is

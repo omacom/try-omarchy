@@ -14,6 +14,7 @@ observe and replace the Hyprland selection without holding keyboard focus.
 from __future__ import annotations
 
 import base64
+from functools import partial
 import hashlib
 import json
 import os
@@ -136,11 +137,11 @@ class ClipboardSync:
         return True
 
 
-def read_bounded(descriptor: int, limit: int, timeout: float) -> bytes | None:
+def read_bounded(descriptor: int, limit: int, timeout: float, *, discard: bool = False) -> bytes | None:
     """Read a pipe until EOF in bounded chunks.
 
     Returns None once more than `limit` bytes arrive or `timeout` seconds
-    pass, so an enormous selection is never held in memory in full.
+    pass. In discard mode, reaching EOF returns empty bytes.
     """
     chunks: list[bytes] = []
     total = 0
@@ -158,7 +159,8 @@ def read_bounded(descriptor: int, limit: int, timeout: float) -> bytes | None:
         total += len(chunk)
         if total > limit:
             return None
-        chunks.append(chunk)
+        if not discard:
+            chunks.append(chunk)
 
 
 def wl_paste_selection() -> tuple[str, bytes] | None:
@@ -217,7 +219,7 @@ def emit_selection() -> int:
     # The watcher supplies the selection on stdin. Drain it before asking the
     # owner for its types/content again: an unread large selection can fill
     # the pipe and block the owner, including our second request to that owner.
-    if read_bounded(sys.stdin.fileno(), MAX_PAYLOAD_BYTES, 15) is None:
+    if read_bounded(sys.stdin.fileno(), MAX_PAYLOAD_BYTES, 15, discard=True) is None:
         log("watcher selection is too large or too slow; skipping")
         return 0
     selection = wl_paste_selection()
@@ -242,12 +244,30 @@ def wl_copy(mime: str, payload: bytes) -> None:
     )
 
 
+def write_all(descriptor: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    offset = 0
+    while offset < len(view):
+        offset += os.write(descriptor, view[offset:])
+
+
 def open_port() -> int:
     while True:
         try:
             return os.open(PORT, os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
         except FileNotFoundError:
             time.sleep(1)
+
+
+def take_lines(buffer: bytearray, chunk: bytes) -> list[bytes]:
+    end = chunk.rfind(b"\n")
+    if end < 0:
+        buffer.extend(chunk)
+        return []
+    buffer.extend(chunk[:end])
+    lines = buffer.split(b"\n")
+    buffer[:] = chunk[end + 1:]
+    return lines
 
 
 def parse_watch_line(line: bytes) -> tuple[str, bytes] | None:
@@ -278,11 +298,7 @@ def main() -> int:
 
     descriptor = open_port()
 
-    def send(payload: bytes) -> None:
-        offset = 0
-        while offset < len(payload):
-            offset += os.write(descriptor, payload[offset:])
-
+    send = partial(write_all, descriptor)
     sync = ClipboardSync(send, wl_copy)
     watcher = subprocess.Popen(
         ["wl-paste", "--watch", os.path.realpath(sys.argv[0]), "--emit"],
@@ -309,31 +325,27 @@ def main() -> int:
                     # Exit non-zero so systemd restarts this agent and it can
                     # re-sync once the launcher brings the host bridge back.
                     raise RuntimeError("host clipboard bridge disconnected")
-                port_buffer.extend(chunk)
-                if len(port_buffer) > MAX_LINE_BYTES:
-                    raise RuntimeError("host clipboard message exceeds the size limit")
-                while b"\n" in port_buffer:
-                    line, _, remainder = port_buffer.partition(b"\n")
-                    port_buffer = bytearray(remainder)
+                for line in take_lines(port_buffer, chunk):
+                    if len(line) > MAX_LINE_BYTES:
+                        raise RuntimeError("host clipboard message exceeds the size limit")
                     decoded = decode_message(line)
                     if decoded is not None:
                         sync.host_changed(*decoded)
+                if len(port_buffer) > MAX_LINE_BYTES:
+                    raise RuntimeError("host clipboard message exceeds the size limit")
             if watch_fd in ready:
                 try:
                     chunk = os.read(watch_fd, 65536)
                 except BlockingIOError:
                     chunk = b""
                 if chunk:
-                    watch_buffer.extend(chunk)
-                    if len(watch_buffer) > MAX_LINE_BYTES:
-                        log("guest selection exceeds the size limit; skipping")
-                        watch_buffer = bytearray()
-                    while b"\n" in watch_buffer:
-                        line, _, remainder = watch_buffer.partition(b"\n")
-                        watch_buffer = bytearray(remainder)
-                        parsed = parse_watch_line(line)
+                    for line in take_lines(watch_buffer, chunk):
+                        parsed = parse_watch_line(line) if len(line) <= MAX_LINE_BYTES else None
                         if parsed is not None:
                             sync.guest_changed(*parsed)
+                    if len(watch_buffer) > MAX_LINE_BYTES:
+                        log("guest selection exceeds the size limit; skipping")
+                        watch_buffer.clear()
     finally:
         if watcher.poll() is None:
             watcher.terminate()
