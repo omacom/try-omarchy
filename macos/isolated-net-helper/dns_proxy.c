@@ -1154,6 +1154,21 @@ static bool send_pending_to_resolver(struct dns_proxy *proxy, struct dns_pending
     return false;
 }
 
+static uint64_t resolver_attempt_timeout_ns(uint64_t created_ns, uint64_t attempt_ns,
+                                            uint64_t now_ns, size_t resolver_index,
+                                            size_t resolver_count) {
+    uint64_t timeout = DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+    if (resolver_index < resolver_count && attempt_ns >= created_ns && attempt_ns <= now_ns &&
+        attempt_ns - created_ns < DNS_PROXY_TIMEOUT_NS) {
+        uint64_t remaining = DNS_PROXY_TIMEOUT_NS - (attempt_ns - created_ns);
+        uint64_t share = remaining / (resolver_count - resolver_index);
+        if (share < timeout) {
+            timeout = share;
+        }
+    }
+    return timeout;
+}
+
 void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
                     dns_send_frame_cb send_cb, void *opaque) {
     if (!proxy) {
@@ -1166,8 +1181,11 @@ void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
         }
         bool total_expired = now_ns >= entry->created_ns &&
                              now_ns - entry->created_ns >= DNS_PROXY_TIMEOUT_NS;
+        uint64_t timeout = resolver_attempt_timeout_ns(entry->created_ns, entry->attempt_ns,
+                                                       now_ns, entry->resolver_index,
+                                                       proxy->resolver_count);
         bool attempt_expired = now_ns >= entry->attempt_ns &&
-                               now_ns - entry->attempt_ns >= DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+                               now_ns - entry->attempt_ns >= timeout;
         if (!total_expired && !attempt_expired) {
             continue;
         }
@@ -1185,8 +1203,13 @@ void dns_proxy_tick(struct dns_proxy *proxy, uint64_t now_ns,
         }
         bool total_expired = now_ns >= s->created_ns &&
                              now_ns - s->created_ns >= DNS_PROXY_TIMEOUT_NS;
+        uint64_t timeout = (s->state == DNS_TCP_UPSTREAM_IO)
+            ? resolver_attempt_timeout_ns(s->created_ns, s->attempt_ns,
+                                          now_ns, s->resolver_index,
+                                          proxy->resolver_count)
+            : DNS_PROXY_ATTEMPT_TIMEOUT_NS;
         bool attempt_expired = now_ns >= s->attempt_ns &&
-                               now_ns - s->attempt_ns >= DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+                               now_ns - s->attempt_ns >= timeout;
         if (s->state == DNS_TCP_UPSTREAM_IO) {
             if (total_expired || attempt_expired) {
                 tcp_fail_or_retry_upstream(proxy, s, now_ns, send_cb, opaque);

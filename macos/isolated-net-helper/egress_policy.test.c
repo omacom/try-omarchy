@@ -242,7 +242,7 @@ static void test_frame_classification(void) {
     len = build_ipv4_frame(buf, 5, 0, IPPROTO_TCP, "10.0.2.255", 40000, 80, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
 
-    /* Virtual DNS 10.0.2.3: ONLY unfragmented UDP/53 routed to DNS proxy */
+    /* Virtual DNS 10.0.2.3: unfragmented UDP/53 -> DNS proxy, unfragmented TCP/53 -> slirp Unix DNS proxy */
     len = build_ipv4_frame(buf, 5, 0, IPPROTO_UDP, "10.0.2.3", 40000, 53, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DNS_PROXY);
     len = build_ipv4_frame(buf, 5, 0x2000, IPPROTO_UDP, "10.0.2.3", 40000, 53, 0); /* MF fragment */
@@ -250,6 +250,8 @@ static void test_frame_classification(void) {
     len = build_ipv4_frame(buf, 5, 0, IPPROTO_UDP, "10.0.2.3", 40000, 80, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
     len = build_ipv4_frame(buf, 5, 0, IPPROTO_TCP, "10.0.2.3", 40000, 53, 0);
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_ALLOW_SLIRP);
+    len = build_ipv4_frame(buf, 5, 0x2000, IPPROTO_TCP, "10.0.2.3", 40000, 53, 0); /* MF fragment */
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
     len = build_ipv4_frame(buf, 5, 0, IPPROTO_TCP, "10.0.2.3", 40000, 80, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
