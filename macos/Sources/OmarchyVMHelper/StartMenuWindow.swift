@@ -999,12 +999,13 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     func changeVulkanAcceleration(_ isEnabled: Bool) {
         guard !controlsBusy, state.vulkanAccelerationSupported else { return }
         setVulkanAcceleration(isEnabled)
-        state.vulkanAcceleration = isEnabled
+        let persisted = vulkanAcceleration()
+        state.vulkanAcceleration = persisted
         NSAccessibility.post(
             element: NSApplication.shared,
             notification: .announcementRequested,
             userInfo: [
-                .announcement: StartMenuPresentation.vulkanAccelerationDetail(isEnabled: isEnabled),
+                .announcement: StartMenuPresentation.vulkanAccelerationDetail(isEnabled: persisted),
                 .priority: NSAccessibilityPriorityLevel.medium.rawValue,
             ]
         )

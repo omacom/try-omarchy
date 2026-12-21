@@ -660,6 +660,16 @@ struct StartMenuLauncherTests {
         #expect(supported.state.vulkanAcceleration)
         #expect(saved == [true])
 
+        let failedSave = makeMenu(
+            vulkanAcceleration: { false },
+            vulkanAccelerationSupported: { true },
+            setVulkanAcceleration: { _ in }
+        )
+        defer { failedSave.dismiss() }
+        failedSave.prepareForPresentation(visibleFrame: nil)
+        failedSave.changeVulkanAcceleration(true)
+        #expect(!failedSave.state.vulkanAcceleration)
+
         var unsupportedSaves = 0
         let unsupported = makeMenu(
             vulkanAcceleration: { true },

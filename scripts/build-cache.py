@@ -123,7 +123,7 @@ def package_dependencies(root: Path) -> str:
         recipe = (root / "guest/package/try-omarchy/PKGBUILD").read_text()
     except OSError:
         return "<missing>"
-    arrays = re.findall(r"^((?:opt)?depends)=\((.*?)\)", recipe, re.M | re.S)
+    arrays = re.findall(r"^((?:opt)?depends)=\(((?:[^()']|'[^']*')*)\)", recipe, re.M | re.S)
     lines = []
     for name, body in arrays:
         items = re.findall(r"'([^']*)'", body)

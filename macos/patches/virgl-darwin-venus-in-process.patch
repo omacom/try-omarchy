@@ -2,7 +2,7 @@ diff --git a/src/proxy/proxy_renderer.c b/src/proxy/proxy_renderer.c
 index 2c2d04b..24784ae 100644
 --- a/src/proxy/proxy_renderer.c
 +++ b/src/proxy/proxy_renderer.c
-@@ -16,6 +16,11 @@ int
+@@ -16,5 +16,10 @@ int
  proxy_renderer_init(const struct proxy_renderer_cbs *cbs, uint32_t flags)
  {
     bool in_process = !(flags & VIRGL_RENDERER_RENDER_SERVER);
@@ -13,4 +13,3 @@ index 2c2d04b..24784ae 100644
 +#endif
  
     assert(flags & VIRGL_RENDERER_NO_VIRGL);
- 

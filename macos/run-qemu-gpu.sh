@@ -589,8 +589,8 @@ case ${OMARCHY_QEMU_GPU_VULKAN:-0} in
     done
     ((virgl_vulkan_ready)) ||
       fail "the bundled VirGL renderer lacks Vulkan acceleration; run make runtime"
-    max_ipa_bits=$("$native_bridge" --host-max-ipa-bits 2>/dev/null) || max_ipa_bits=40
-    [[ $max_ipa_bits =~ ^[0-9]+$ ]] && ((max_ipa_bits >= 32 && max_ipa_bits <= 48)) || max_ipa_bits=40
+    max_ipa_bits=$("$native_bridge" --host-max-ipa-bits 2>/dev/null) || max_ipa_bits=36
+    [[ $max_ipa_bits =~ ^[0-9]+$ ]] && ((max_ipa_bits >= 32 && max_ipa_bits <= 48)) || max_ipa_bits=36
     vulkan_hostmem_mib=4096
     if ((memory_mib >= 16384)); then
       vulkan_hostmem_mib=16384
