@@ -409,13 +409,21 @@ enum egress_frame_action egress_classify_guest_frame(const uint8_t *frame, size_
         uint32_t dst_host = read_be32(ip + 16);
         uint32_t dst_be = htonl(dst_host);
 
-        /* Virtual DNS server 10.0.2.3: allow only unfragmented UDP/53 to our DNS proxy. */
+        /* Virtual DNS server 10.0.2.3: allow unfragmented UDP/53 to our DNS proxy,
+         * and unfragmented TCP/53 to libslirp's Unix-forwarded filtered TCP DNS proxy. */
         if (dst_host == 0x0a000203U) {
-            if (is_fragment || proto != IPPROTO_UDP || tot_len < 28) {
+            if (is_fragment) {
                 return EGRESS_FRAME_DROP;
             }
-            uint16_t dst_port = read_be16(ip + 22);
-            return dst_port == 53 ? EGRESS_FRAME_DNS_PROXY : EGRESS_FRAME_DROP;
+            if (proto == IPPROTO_UDP && tot_len >= 28) {
+                uint16_t dst_port = read_be16(ip + 22);
+                return dst_port == 53 ? EGRESS_FRAME_DNS_PROXY : EGRESS_FRAME_DROP;
+            }
+            if (proto == IPPROTO_TCP && tot_len >= 40) {
+                uint16_t dst_port = read_be16(ip + 22);
+                return dst_port == 53 ? EGRESS_FRAME_ALLOW_SLIRP : EGRESS_FRAME_DROP;
+            }
+            return EGRESS_FRAME_DROP;
         }
 
         /* Virtual DHCP server 10.0.2.2 or 255.255.255.255: allow only unfragmented DHCP (68 -> 67). */

@@ -271,21 +271,53 @@ static void test_resolver_fallback_and_servfail(void) {
     e->question_end = qlen;
 
     struct captured_reply cap = {0};
-    /* Before 1st attempt timeout: still on resolver 0 */
-    dns_proxy_tick(proxy, t + DNS_PROXY_ATTEMPT_TIMEOUT_NS - 1, capture_reply_cb, &cap);
+    uint64_t step = DNS_PROXY_TIMEOUT_NS / 4;
+    /* Before 1st resolver's shared budget elapses: still on resolver 0 */
+    dns_proxy_tick(proxy, t + step - 1, capture_reply_cb, &cap);
     assert(cap.count == 0 && e->active && e->resolver_index == 0);
 
-    /* Step through resolvers 1, 2, 3 (all 4 resolvers must get an attempt before SERVFAIL!) */
+    /* Step through resolvers 1, 2, 3 within the 3-second total budget, and verify 4th answers! */
     for (size_t expected = 1; expected < 4; ++expected) {
-        t += DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+        t += step;
         dns_proxy_tick(proxy, t, capture_reply_cb, &cap);
         assert(cap.count == 0);
         assert(e->active);
         assert(e->resolver_index == expected);
+        struct sockaddr_in client;
+        socklen_t client_len = sizeof(client);
+        struct pollfd ready = { .fd = dummy_fds[expected], .events = POLLIN };
+        assert(poll(&ready, 1, 1000) == 1);
+        uint8_t inq[512];
+        assert(recvfrom(dummy_fds[expected], inq, sizeof(inq), 0,
+                        (struct sockaddr *)&client, &client_len) == (ssize_t)qlen);
+        if (expected == 3) {
+            uint8_t response[512], address[] = {1, 1, 1, 1};
+            size_t rlen = build_response_with_rr(response, inq, qlen, 1, address, sizeof(address), false);
+            assert(sendto(dummy_fds[expected], response, rlen, 0,
+                          (struct sockaddr *)&client, client_len) == (ssize_t)rlen);
+            ready.fd = e->fd;
+            assert(poll(&ready, 1, 1000) == 1);
+            dns_proxy_handle_readable(proxy, 0, t, NULL, capture_reply_cb, &cap);
+            assert(!e->active && cap.count == 1 && cap.len == 42 + rlen);
+            const uint8_t *dns_ok = cap.frame + 14 + 20 + 8;
+            assert(dns_ok[0] == 0x42 && dns_ok[1] == 0x42 && (dns_ok[3] & 0x0f) == 0);
+        }
     }
 
-    /* After resolver #4 (index 3) times out: SERVFAIL (RCODE=2) emitted and slot freed */
-    t += DNS_PROXY_ATTEMPT_TIMEOUT_NS;
+    /* Also verify total expiry across all 4 silent resolvers emits SERVFAIL (RCODE=2). */
+    memset(&cap, 0, sizeof(cap));
+    e->active = true;
+    e->fd = -1;
+    t = 10000;
+    e->created_ns = t;
+    e->attempt_ns = t;
+    e->resolver_index = 0;
+    for (size_t expected = 1; expected < 4; ++expected) {
+        t += step;
+        dns_proxy_tick(proxy, t, capture_reply_cb, &cap);
+        assert(cap.count == 0 && e->active && e->resolver_index == expected);
+    }
+    t = 10000 + DNS_PROXY_TIMEOUT_NS;
     dns_proxy_tick(proxy, t, capture_reply_cb, &cap);
     assert(cap.count == 1);
     assert(!e->active);
