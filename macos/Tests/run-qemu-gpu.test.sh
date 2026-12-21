@@ -640,6 +640,12 @@ output=$(launch)
 assert_contains "$output" "-machine virt,gic-version=3,highmem-mmio-size=16G "
 assert_contains "$output" "venus=true,blob=true,hostmem=8192M,romfile="
 
+# A failed or malformed IPA probe falls back conservatively to 36 bits.
+launch_env=(OMARCHY_QEMU_GPU_VULKAN=1 OMARCHY_QEMU_GPU_MEMORY_MIB=8192 FAKE_MAX_IPA_BITS=invalid)
+output=$(launch)
+assert_contains "$output" "-machine virt,gic-version=3,highmem-mmio-size=16G "
+assert_contains "$output" "venus=true,blob=true,hostmem=8192M,romfile="
+
 # Missing KosmicKrisp driver or VirGL/QEMU Venus hooks are refused.
 rm -f "$resources/runtime/lib/libvulkan_kosmickrisp.dylib"
 launch_env=(OMARCHY_QEMU_GPU_VULKAN=1)

@@ -173,6 +173,8 @@ int main(void) {
   r = epd(inst, &count, devs);
   if (r != 0 || count == 0) { fprintf(stderr, "no Vulkan devices (%d)\n", r); di(inst, NULL); return 1; }
   int found = 0;
+  char found_name[256] = {0};
+  uint32_t found_api = 0;
   for (uint32_t i = 0; i < count; i++) {
     VkPhysicalDeviceProperties props;
     memset(&props, 0, sizeof(props));
@@ -183,22 +185,24 @@ int main(void) {
       VkDeviceCreateInfo dci = { .sType = 3, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
       VkDevice dev = NULL;
       r = cd(devs[i], &dci, NULL, &dev);
-      if (r != 0 || !dev) { fprintf(stderr, "vkCreateDevice failed on %s: %d\n", props.deviceName, r); di(inst, NULL); return 1; }
-      printf("PASS %s (%u.%u.%u)\n", props.deviceName,
-             props.apiVersion >> 22, (props.apiVersion >> 12) & 0x3ff, props.apiVersion & 0xfff);
+      if (r != 0 || !dev) { fprintf(stderr, "vkCreateDevice failed on %s: %d\n", props.deviceName, r); di(inst, NULL); dlclose(h); return 1; }
+      snprintf(found_name, sizeof(found_name), "%s", props.deviceName);
+      found_api = props.apiVersion;
       dd(dev, NULL);
       found = 1;
       break;
     }
   }
   di(inst, NULL);
+  dlclose(h);
   if (!found) { fprintf(stderr, "no Virtio-GPU Venus device found among %u devices\n", count); return 1; }
+  printf("PASS %s (%u.%u.%u)\n", found_name,
+         found_api >> 22, (found_api >> 12) & 0x3ff, found_api & 0xfff);
   return 0;
 }
 EOF
   if as_user cc -O2 -o /tmp/venus-smoke /tmp/venus-smoke.c -ldl 2>/tmp/venus-smoke.log; then
-    venus_out=$(as_user /tmp/venus-smoke 2>&1)
-    if grep -q '^PASS ' <<<"$venus_out"; then
+    if venus_out=$(as_user /tmp/venus-smoke 2>&1) && [[ $venus_out == PASS\ * ]]; then
       ok "Vulkan Venus enumerates and creates a device: ${venus_out#PASS }"
     else
       bad "Vulkan Venus smoke test failed"

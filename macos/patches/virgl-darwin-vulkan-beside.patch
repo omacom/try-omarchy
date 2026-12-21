@@ -1,6 +1,6 @@
 --- a/src/venus/vkr_library.c
 +++ b/src/venus/vkr_library.c
-@@ -43,15 +43,127 @@
+@@ -43,15 +43,130 @@
  #define LIBVULKAN  "libvulkan.so"
  #endif
  
@@ -31,6 +31,7 @@
 +      gipa ? (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance") : NULL;
 +   if (!create_instance) {
 +      vkr_log("vulkan driver %s has no vkCreateInstance", dylib);
++      dlclose(handle);
 +      return false;
 +   }
 +   const VkApplicationInfo app = {
@@ -45,6 +46,7 @@
 +   VkResult result = create_instance(&info, NULL, &instance);
 +   if (result != VK_SUCCESS) {
 +      vkr_log("vulkan driver %s: vkCreateInstance failed (%d)", dylib, result);
++      dlclose(handle);
 +      return false;
 +   }
 +   PFN_vkEnumeratePhysicalDevices enumerate =
@@ -56,6 +58,7 @@
 +      result = enumerate(instance, &count, NULL);
 +   if (destroy)
 +      destroy(instance, NULL);
++   dlclose(handle);
 +   if (!enumerate || result != VK_SUCCESS || !count) {
 +      vkr_log("vulkan driver %s has no device", dylib);
 +      return false;

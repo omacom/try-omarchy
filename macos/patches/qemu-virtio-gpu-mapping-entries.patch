@@ -11,7 +11,7 @@ index ba6af7c..aba99f1 100644
  int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
                                    uint32_t nr_entries, uint32_t offset,
                                    struct virtio_gpu_ctrl_command *cmd,
-@@ -884,10 +886,11 @@ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
+@@ -884,9 +886,10 @@ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
      size_t esize, s;
      int e, v;
  
@@ -25,4 +25,3 @@ index ba6af7c..aba99f1 100644
 +                      __func__, nr_entries, VIRTIO_GPU_MAX_MAPPING_ENTRIES);
          return -1;
      }
- 
