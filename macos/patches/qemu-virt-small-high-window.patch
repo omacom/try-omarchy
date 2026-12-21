@@ -1,0 +1,41 @@
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -2574,7 +2574,12 @@
+         error_report("maxmem/slots too huge");
+         exit(EXIT_FAILURE);
+     }
+-    if (base < vms->memmap[VIRT_MEM].base + LEGACY_RAMLIMIT_BYTES) {
++    /*
++     * Place a high PCIe window smaller than the 512 GiB default right above RAM
++     * so it fits inside Apple M1/M2's 36-bit HVF IPA space (64 GiB).
++     */
++    if (base < vms->memmap[VIRT_MEM].base + LEGACY_RAMLIMIT_BYTES &&
++        extended_memmap[VIRT_HIGH_PCIE_MMIO].size >= DEFAULT_HIGH_PCIE_MMIO_SIZE) {
+         base = vms->memmap[VIRT_MEM].base + LEGACY_RAMLIMIT_BYTES;
+     }
+ 
+@@ -3391,11 +3396,8 @@
+         return;
+     }
+ 
+-    if (size < DEFAULT_HIGH_PCIE_MMIO_SIZE) {
+-        char *sz = size_to_str(DEFAULT_HIGH_PCIE_MMIO_SIZE);
+-        error_setg(errp, "highmem-mmio-size cannot be set to a lower value "
+-                         "than the default (%s)", sz);
+-        g_free(sz);
++    if (size < GiB) {
++        error_setg(errp, "highmem-mmio-size cannot be smaller than 1 GiB");
+         return;
+     }
+ 
+@@ -4267,7 +4269,9 @@
+                                    NULL, NULL);
+     object_class_property_set_description(oc, "highmem-mmio-size",
+                                           "Set the high memory region size "
+-                                          "for PCI MMIO");
++                                          "for PCI MMIO (at least 1 GiB; "
++                                          "below 512 GiB it sits right "
++                                          "above RAM)");
+ 
+     object_class_property_add(oc, "virtio-mmio-transports", "uint8",
+                                    virt_get_virtio_transports,

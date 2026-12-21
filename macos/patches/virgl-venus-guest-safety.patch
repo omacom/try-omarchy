@@ -1,0 +1,85 @@
+--- a/src/venus/vkr_common.c
++++ b/src/venus/vkr_common.c
+@@ -273,6 +273,43 @@ object_array_fini(struct object_array *arr)
+    free(arr->handle_storage);
+ }
+ 
++static int
++object_id_compare(const void *a, const void *b)
++{
++   const vkr_object_id x = *(const vkr_object_id *)a;
++   const vkr_object_id y = *(const vkr_object_id *)b;
++   return x < y ? -1 : x > y;
++}
++
++static bool
++object_array_ids_unique(struct vkr_context *ctx,
++                        uint32_t count,
++                        VkObjectType obj_type,
++                        size_t handle_size,
++                        const void *obj_id_handles)
++{
++   if (count < 2)
++      return true;
++   vkr_object_id *ids = malloc(sizeof(*ids) * count);
++   if (!ids)
++      return false;
++   for (uint32_t i = 0; i < count; i++) {
++      const void *obj_id_handle = (const char *)obj_id_handles + handle_size * i;
++      ids[i] = vkr_cs_handle_load_id((const void **)obj_id_handle, obj_type);
++   }
++   qsort(ids, count, sizeof(*ids), object_id_compare);
++   for (uint32_t i = 1; i < count; i++) {
++      if (ids[i] == ids[i - 1]) {
++         vkr_log("duplicate object id %" PRIu64 " in object array", ids[i]);
++         vkr_context_set_fatal(ctx);
++         free(ids);
++         return false;
++      }
++   }
++   free(ids);
++   return true;
++}
++
+ bool
+ object_array_init(struct vkr_context *ctx,
+                   struct object_array *arr,
+@@ -282,6 +319,9 @@ object_array_init(struct vkr_context *ctx,
+                   size_t handle_size,
+                   const void *obj_id_handles)
+ {
++   if (!object_array_ids_unique(ctx, count, obj_type, handle_size, obj_id_handles))
++      return false;
++
+    arr->count = count;
+ 
+    arr->objects = malloc(sizeof(*arr->objects) * count);
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -616,8 +616,10 @@ vkr_context_ring_monitor_init(struct vkr_context *ctx, uint32_t report_period_us
+    ctx->ring_monitor.report_period_us = report_period_us;
+    ctx->ring_monitor.started = true;
+    ret = thrd_create(&ctx->ring_monitor.thread, vkr_context_ring_monitor_thread, ctx);
+-   if (ret != thrd_success)
++   if (ret != thrd_success) {
++      ctx->ring_monitor.started = false;
+       goto err_monitor_thrd_create;
++   }
+ 
+    return true;
+ 
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -588,7 +588,11 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
+    const VkImportSemaphoreResourceInfoMESA *res_info = args->pImportSemaphoreResourceInfo;
+ 
+    /* resourceId 0 is for importing a signaled payload to sync_fd fence */
+-   assert(!res_info->resourceId);
++   if (res_info->resourceId) {
++      vkr_log("vkImportSemaphoreResourceMESA: unsupported resourceId %u", res_info->resourceId);
++      vkr_context_set_fatal(ctx);
++      return;
++   }
+ 
+    const VkImportSemaphoreFdInfoKHR import_info = {
+       .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,

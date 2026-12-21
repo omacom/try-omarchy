@@ -1,0 +1,130 @@
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -43,15 +43,127 @@
+ #define LIBVULKAN  "libvulkan.so"
+ #endif
+ 
++#ifdef __APPLE__
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++
++static bool
++vkr_library_driver_works(const char *dir, const char *dylib)
++{
++   char path[PATH_MAX];
++   int written = snprintf(path, sizeof(path), "%s/%s", dir, dylib);
++   if (written <= 0 || (size_t)written >= sizeof(path))
++      return false;
++
++   void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++   if (!handle) {
++      vkr_log("vulkan driver %s does not load: %s", dylib, dlerror());
++      return false;
++   }
++   PFN_vkGetInstanceProcAddr gipa =
++      (PFN_vkGetInstanceProcAddr)dlsym(handle, "vk_icdGetInstanceProcAddr");
++   PFN_vkCreateInstance create_instance =
++      gipa ? (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance") : NULL;
++   if (!create_instance) {
++      vkr_log("vulkan driver %s has no vkCreateInstance", dylib);
++      return false;
++   }
++   const VkApplicationInfo app = {
++      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++      .apiVersion = VK_API_VERSION_1_1,
++   };
++   const VkInstanceCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++      .pApplicationInfo = &app,
++   };
++   VkInstance instance = VK_NULL_HANDLE;
++   VkResult result = create_instance(&info, NULL, &instance);
++   if (result != VK_SUCCESS) {
++      vkr_log("vulkan driver %s: vkCreateInstance failed (%d)", dylib, result);
++      return false;
++   }
++   PFN_vkEnumeratePhysicalDevices enumerate =
++      (PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
++   PFN_vkDestroyInstance destroy =
++      (PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
++   uint32_t count = 0;
++   if (enumerate)
++      result = enumerate(instance, &count, NULL);
++   if (destroy)
++      destroy(instance, NULL);
++   if (!enumerate || result != VK_SUCCESS || !count) {
++      vkr_log("vulkan driver %s has no device", dylib);
++      return false;
++   }
++   return true;
++}
++
++/* Load the bundled Vulkan loader beside libvirglrenderer and, unless
++ * VK_DRIVER_FILES or VK_ICD_FILENAMES is already set, select the bundled
++ * KosmicKrisp ICD on macOS 26 and newer. Never fall back to system paths. */
++static void *
++vkr_library_open_beside(void)
++{
++   Dl_info info;
++   char dir[PATH_MAX], path[PATH_MAX], json[PATH_MAX];
++   int written;
++
++   if (!dladdr((const void *)vkr_library_open_beside, &info) || !info.dli_fname)
++      return NULL;
++   written = snprintf(dir, sizeof(dir), "%s", info.dli_fname);
++   if (written <= 0 || (size_t)written >= sizeof(dir))
++      return NULL;
++   char *slash = strrchr(dir, '/');
++   if (!slash)
++      return NULL;
++   *slash = '\0';
++
++   if (!getenv("VK_DRIVER_FILES") && !getenv("VK_ICD_FILENAMES")) {
++      int major = 0;
++      char version[32] = { 0 };
++      size_t len = sizeof(version) - 1;
++      if (sysctlbyname("kern.osproductversion", version, &len, NULL, 0) == 0)
++         major = atoi(version);
++      if (major < 26) {
++         vkr_log("bundled KosmicKrisp Vulkan driver requires macOS 26 or newer");
++         return NULL;
++      }
++      written = snprintf(json, sizeof(json),
++                         "%s/../share/vulkan/icd.d/kosmickrisp_mesa_icd.json", dir);
++      if (written <= 0 || (size_t)written >= sizeof(json) ||
++          access(json, R_OK) != 0 ||
++          !vkr_library_driver_works(dir, "libvulkan_kosmickrisp.dylib")) {
++         vkr_log("bundled KosmicKrisp Vulkan driver is unavailable");
++         return NULL;
++      }
++      setenv("VK_DRIVER_FILES", json, 0);
++      vkr_log("vulkan driver: %s", json);
++   }
++
++   written = snprintf(path, sizeof(path), "%s/%s", dir, LIBVULKAN1);
++   if (written <= 0 || (size_t)written >= sizeof(path))
++      return NULL;
++   return dlopen(path, RTLD_NOW | RTLD_LOCAL);
++}
++#endif
++
+ bool
+ vkr_library_load(struct vulkan_library *lib)
+ {
+    if (lib->handle)
+       return true;
+ 
++#ifdef __APPLE__
++   lib->handle = vkr_library_open_beside();
++#else
+    lib->handle = dlopen(LIBVULKAN1, RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+       lib->handle = dlopen(LIBVULKAN, RTLD_NOW | RTLD_LOCAL);
++#endif
+    if (lib->handle == NULL) {
+       vkr_log("failed to open libvulkan: %s", dlerror());
+       return false;

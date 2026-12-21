@@ -66,11 +66,21 @@ minimum_versions() {
   '
 }
 
+# libvulkan_kosmickrisp.dylib requires Metal 4 (macOS 26+) and is loaded on
+# demand by the Vulkan loader when Vulkan GPU acceleration is enabled.
+image_minimum_macos_version() {
+  case "${1##*/}" in
+    libvulkan_kosmickrisp.dylib) printf '%s\n' 26.0 ;;
+    *) printf '%s\n' "$minimum_macos_version" ;;
+  esac
+}
+
 image_count=0
 while IFS= read -r -d '' image; do
   description=$(file -b "$image") || fail "could not inspect file type: $image"
   [[ $description == *Mach-O* ]] || continue
   ((image_count += 1))
+  image_minimum=$(image_minimum_macos_version "$image")
 
   versions=$(minimum_versions "$image") || \
     fail "could not inspect minimum macOS versions: $image"
@@ -78,14 +88,14 @@ while IFS= read -r -d '' image; do
   while IFS= read -r version; do
     [[ $version =~ ^[0-9]+([.][0-9]+)*$ ]] || \
       fail "invalid minimum macOS version '$version' in $image"
-    if version_is_newer "$version" "$minimum_macos_version"; then
-      fail "$image requires macOS $version; the release minimum is $minimum_macos_version"
+    if version_is_newer "$version" "$image_minimum"; then
+      fail "$image requires macOS $version; the release minimum is $image_minimum"
     fi
   done <<<"$versions"
 
   strong_imports=$(xcrun nm -u -W -j --add-dyldinfo -arch all "$image" 2>/dev/null) || \
     fail "could not inspect strong imports: $image"
-  if version_is_newer 15.4 "$minimum_macos_version" &&
+  if version_is_newer 15.4 "$image_minimum" &&
      grep -Fxq '_strchrnul' <<<"$strong_imports"; then
     fail "$image strongly imports _strchrnul, which is unavailable before macOS 15.4"
   fi
