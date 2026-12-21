@@ -24,7 +24,7 @@ SHELL_TEST_TARGETS := $(addprefix test-shell-,$(SHELL_TESTS))
 .DEFAULT_GOAL := help
 .PHONY: help doctor test guest guest-package refresh runtime firmware app kit build run run-ephemeral reset version-preflight package package-preflight release release-preflight publish clean clean-all clean-guest
 .PHONY: test-all test-contracts test-guest test-swift test-fido-simulated test-shell $(SHELL_TEST_TARGETS)
-.PHONY: test-upstream test-guest-install test-kit e2e
+.PHONY: test-upstream test-guest-install test-kit test-app-updates e2e
 
 help:
 	@printf '%s\n' \
@@ -37,6 +37,7 @@ help:
 	  '  make test-upstream  Check the guest package against the current Omarchy (network)' \
 	  '  make test-guest-install  Install, upgrade and remove the guest package (Docker, network)' \
 	  '  make test-kit       Check the kit make kit built (KIT_DIR=DIR checks another)' \
+	  '  make test-app-updates  Check the updater in the built app (UPDATES_APP=APP checks another)' \
 	  '  make e2e            Boot a disposable VM in the app and check it end to end' \
 	  '  make build          Build only changed guest, runtime, and app inputs' \
 	  '  make build FORCE=1  Rebuild every component (the guest takes the newest Omarchy edge)' \
@@ -94,6 +95,7 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-host-keys.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-host-shortcuts.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-release-key.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-side-buttons.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-media-keys.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-korean-caps-lock.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-minimum-guest-size.py"
@@ -125,8 +127,8 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-package-dmg.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-split-factory-image.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-pack-app-icon.py"
-	@$(ROOT)/macos/Tests/macos-compatibility.test.sh
-	@$(ROOT)/macos/Tests/runtime-relocation.test.sh
+	@"$(ROOT)/macos/Tests/macos-compatibility.test.sh"
+	@"$(ROOT)/macos/Tests/runtime-relocation.test.sh"
 
 test-guest:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/guest/package/tests/test_package.py"
@@ -152,6 +154,11 @@ KIT_DIR ?= $(DIST)/kit.noindex
 test-kit:
 	@"$(ROOT)/tests/kit/check.sh" "$(KIT_DIR)"
 
+# The updater a built app carries (tests/app-updates/check.sh).
+UPDATES_APP ?= $(APP)
+test-app-updates:
+	@"$(ROOT)/tests/app-updates/check.sh" "$(UPDATES_APP)"
+
 # A disposable VM in the built app, first boot to second boot (tests/e2e/run.sh).
 E2E_ARGS ?=
 e2e:
@@ -164,8 +171,8 @@ test-guest-install:
 	@"$(ROOT)/guest/tests/package-check.sh" --base "$(BASE)" --cache "$(ROOT)/.build/pacman-cache"
 
 test-swift:
-	@mkdir -p $(ROOT)/macos/.build/module-cache/swift $(ROOT)/macos/.build/module-cache/clang
-	@cd $(ROOT)/macos && SWIFT_MODULECACHE_PATH=$(ROOT)/macos/.build/module-cache/swift CLANG_MODULE_CACHE_PATH=$(ROOT)/macos/.build/module-cache/clang swift test --disable-sandbox
+	@mkdir -p "$(ROOT)/macos/.build/module-cache/swift" "$(ROOT)/macos/.build/module-cache/clang"
+	@cd "$(ROOT)/macos" && SWIFT_MODULECACHE_PATH="$(ROOT)/macos/.build/module-cache/swift" CLANG_MODULE_CACHE_PATH="$(ROOT)/macos/.build/module-cache/clang" swift test --disable-sandbox
 
 test-shell: $(SHELL_TEST_TARGETS)
 
@@ -224,13 +231,13 @@ refresh:
 	@$(MAKE) --no-print-directory build
 
 run: app
-	@$(ROOT)/macos/open-qemu-gpu.sh
+	@"$(ROOT)/macos/open-qemu-gpu.sh"
 
 run-ephemeral: app
-	@$(ROOT)/macos/open-qemu-gpu.sh --ephemeral
+	@"$(ROOT)/macos/open-qemu-gpu.sh" --ephemeral
 
 reset: app
-	@$(ROOT)/macos/open-qemu-gpu.sh --reset-storage
+	@"$(ROOT)/macos/open-qemu-gpu.sh" --reset-storage
 
 version-preflight:
 	@python3 "$(ROOT)/scripts/app_version.py" --root "$(ROOT)" --require-release
@@ -241,7 +248,7 @@ package-preflight: version-preflight
 
 package: package-preflight
 	@$(MAKE) --no-print-directory guest runtime firmware
-	@$(ROOT)/macos/build-app.sh \
+	@"$(ROOT)/macos/build-app.sh" \
 	  --configuration production \
 	  --dmg \
 	  --kit \

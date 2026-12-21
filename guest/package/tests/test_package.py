@@ -653,15 +653,24 @@ class HyprlandLayoutEvents(unittest.TestCase):
 
     HARNESS = r"""
 local reports, timers, handlers = 0, {}, {}
+local cursor_invisible = false
+local config_writes, refresh_pending = 0, false
 local real_open = io.open
 io.open = function(path, ...)
   if path == "/run/try-omarchy/cmdline" then
-    return { read = function() return "omarchy.qemu_virgl=1" end, close = function() end }
+    return { read = function() return arg[2] end, close = function() end }
   end
   return real_open(path, ...)
 end
 hl = {
-  config = function() end,
+  config = function(config)
+    if config.cursor then cursor_invisible = config.cursor.invisible end
+    config_writes = config_writes + 1
+    refresh_pending = true
+  end,
+  get_config = function(key)
+    if key == "cursor.invisible" then return cursor_invisible end
+  end,
   on = function(name, fn) handlers[name] = handlers[name] or {}; table.insert(handlers[name], fn) end,
   exec_cmd = function(command)
     if command == "/usr/lib/try-omarchy/display-report" then reports = reports + 1 end
@@ -671,6 +680,15 @@ hl = {
 o = { exec_on_start = function() end }
 dofile(arg[1])
 local function fire(name) for _, fn in ipairs(handlers[name] or {}) do fn() end end
+local function run_refreshes()
+  local refreshes = 0
+  while refresh_pending do
+    assert(refreshes < 2, "config.props_refreshed keeps scheduling itself")
+    refreshes = refreshes + 1
+    refresh_pending = false
+    fire("config.props_refreshed")
+  end
+end
 local function run_timers()
   local due = timers
   timers = {}
@@ -679,21 +697,35 @@ local function run_timers()
     timer.fn()
   end
 end
-for _, name in ipairs(arg) do
+local function record()
+  io.write(reports, " ", tostring(cursor_invisible), " ", config_writes, "\n")
+end
+record()
+for i = 3, #arg do
+  local name = arg[i]
   if name == "timers" then run_timers()
-  elseif name ~= arg[1] then fire(name) end
-  if name ~= arg[1] then io.write(name, "=", reports, "\n") end
+  elseif name == "refresh" then run_refreshes()
+  elseif name == "reveal" then hl.config({ cursor = { invisible = false } })
+  else fire(name) end
+  record()
 end
 """
 
-    def run_events(self, *events):
+    def run_profile(self, *events, cmdline="omarchy.qemu_virgl=1"):
         self.assertIsNotNone(LUA, "TRY_OMARCHY_REQUIRE_LUA is set but no Lua interpreter is installed")
         with tempfile.TemporaryDirectory() as directory:
             harness = Path(directory) / "harness.lua"
             harness.write_text(self.HARNESS)
-            result = subprocess.run([LUA, str(harness), str(FILES / "usr/share/try-omarchy/hyprland.lua"), *events],
-                                    capture_output=True, text=True, check=True)
-        return [int(line.split("=")[1]) for line in result.stdout.splitlines()]
+            result = subprocess.run([LUA, str(harness), str(FILES / "usr/share/try-omarchy/hyprland.lua"), cmdline, *events],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [line.split() for line in result.stdout.splitlines()]
+
+    def run_events(self, *events):
+        return [int(reports) for reports, _, _ in self.run_profile(*events)[1:]]
+
+    def cursor_states(self, *events, **options):
+        return [invisible == "true" for _, invisible, _ in self.run_profile(*events, **options)]
 
     def test_each_layout_event_reports_and_only_the_last_timer_looks_again(self):
         self.assertEqual(self.run_events(
@@ -703,6 +735,20 @@ end
 
     def test_other_events_do_not_report(self):
         self.assertEqual(self.run_events("window.destroy", "timers"), [0, 0])
+
+    def test_virgl_hides_an_early_screensaver_reveal(self):
+        self.assertEqual(self.cursor_states("window.destroy", "reveal", "timers"),
+                         [True, True, False, True])
+
+    def test_virgl_hides_a_lock_reveal_after_the_window_timer(self):
+        _, invisible, writes = zip(*self.run_profile("window.destroy", "timers", "reveal", "refresh"))
+        self.assertEqual(invisible, ("true", "true", "true", "false", "true"))
+        self.assertEqual(tuple(map(int, writes)), (1, 2, 3, 4, 5))
+
+    def test_non_virgl_leaves_the_cursor_visible_after_lock(self):
+        self.assertEqual(self.cursor_states("window.destroy", "timers", "reveal", "refresh",
+                                            cmdline="omarchy.qemu_virgl=0"),
+                         [False, False, False, False, False])
 
 
 class SshAccess(unittest.TestCase):
@@ -1390,6 +1436,225 @@ class AudioBridge(unittest.TestCase):
             self.assertEqual(mirror.retry_timeout(), 0.0)
             mirror.run_due()
             self.assertEqual((len(calls), mirror.retry_delay), (5, 1))
+
+    def _fake_pipewire(self, initial_modules=None):
+        next_id = [100]
+        modules = dict(initial_modules or {})
+        transport = {"sink": "alsa_output.pci-0", "source": "alsa_input.pci-0"}
+        defaults = {"sink": None, "source": None}
+        calls = []
+
+        def pactl(*arguments, check=True):
+            calls.append(arguments)
+            command = arguments[0]
+            if arguments == ("list", "short", "modules"):
+                return "\n".join(f"{mid}\t{mod}\t{args}" for mid, (mod, args) in modules.items())
+            if arguments == ("list", "short", "sinks"):
+                sinks = [f"1\t{transport['sink']}"]
+                for mid, (mod, args) in modules.items():
+                    if mod == "module-remap-sink":
+                        name = next(a.split("=", 1)[1] for a in args.split() if a.startswith("sink_name="))
+                        sinks.append(f"{mid}\t{name}")
+                return "\n".join(sinks)
+            if arguments == ("list", "short", "sources"):
+                sources = [f"2\t{transport['source']}", f"3\t{transport['sink']}.monitor"]
+                for mid, (mod, args) in modules.items():
+                    if mod == "module-remap-source":
+                        name = next(a.split("=", 1)[1] for a in args.split() if a.startswith("source_name="))
+                        sources.append(f"{mid}\t{name}")
+                return "\n".join(sources)
+            if command == "load-module":
+                mid = str(next_id[0])
+                next_id[0] += 1
+                modules[mid] = (arguments[1], " ".join(arguments[2:]))
+                return mid
+            if command == "unload-module":
+                modules.pop(arguments[1], None)
+                return ""
+            if command == "set-default-sink":
+                defaults["sink"] = arguments[1]
+                return ""
+            if command == "set-default-source":
+                defaults["source"] = arguments[1]
+                return ""
+            if command == "get-default-sink":
+                return defaults["sink"] or "@DEFAULT_SINK@"
+            if command == "get-default-source":
+                return defaults["source"] or "@DEFAULT_SOURCE@"
+            raise AssertionError(f"unexpected pactl call: {arguments!r}")
+
+        return pactl, modules, transport, defaults, calls
+
+    # Adding, removing or renaming one Mac device must leave unaffected sinks
+    # and sources loaded so WirePlumber does not pause active playback (#422).
+    def test_catalog_change_preserves_unaffected_endpoints(self):
+        bridge = load(FILES / "usr/bin/omarchy-native-audio-bridge", "audio_bridge")
+        pactl, modules, _, _, calls = self._fake_pipewire()
+        mirror = bridge.PipeWireMirror(lambda message: None)
+
+        speakers = {"deviceUID": "mac-speakers", "name": "MacBook Pro Speakers"}
+        builtin_mic = {"deviceUID": "mac-mic", "name": "MacBook Pro Microphone"}
+        iphone_mic = {"deviceUID": "iphone-mic", "name": "iPhone Microphone"}
+
+        with mock.patch.object(bridge, "run_pactl", pactl):
+            mirror.apply({
+                "type": "catalog",
+                "outputs": [speakers],
+                "inputs": [builtin_mic],
+                "selectedOutputUID": None,
+                "selectedInputUID": None,
+            })
+            initial_ids = dict(modules)
+            self.assertEqual(len(initial_ids), 4)
+
+            # Adding an unrelated input loads only that input and unloads nothing.
+            calls.clear()
+            mirror.apply({
+                "type": "catalog",
+                "outputs": [speakers],
+                "inputs": [builtin_mic, iphone_mic],
+                "selectedOutputUID": None,
+                "selectedInputUID": None,
+            })
+            unloads = [c for c in calls if c[0] == "unload-module"]
+            loads = [c for c in calls if c[0] == "load-module"]
+            self.assertEqual(unloads, [])
+            self.assertEqual(len(loads), 1)
+            self.assertEqual(loads[0][1], "module-remap-source")
+            for mid, spec in initial_ids.items():
+                self.assertEqual(modules.get(mid), spec)
+            iphone_id = next(mid for mid in modules if mid not in initial_ids)
+
+            # Removing that input unloads only it and loads nothing.
+            calls.clear()
+            mirror.apply({
+                "type": "catalog",
+                "outputs": [speakers],
+                "inputs": [builtin_mic],
+                "selectedOutputUID": None,
+                "selectedInputUID": None,
+            })
+            unloads = [c for c in calls if c[0] == "unload-module"]
+            loads = [c for c in calls if c[0] == "load-module"]
+            self.assertEqual(unloads, [("unload-module", iphone_id)])
+            self.assertEqual(loads, [])
+            self.assertEqual(modules, initial_ids)
+
+            # Renaming one output replaces only that output's module.
+            speakers_name = bridge.endpoint_name("output", "mac-speakers")
+            speakers_id = next(mid for mid, (_, args) in modules.items() if f"sink_name={speakers_name}" in args)
+            calls.clear()
+            mirror.apply({
+                "type": "catalog",
+                "outputs": [{"deviceUID": "mac-speakers", "name": "Built-in Speakers"}],
+                "inputs": [builtin_mic],
+                "selectedOutputUID": None,
+                "selectedInputUID": None,
+            })
+            unloads = [c for c in calls if c[0] == "unload-module"]
+            loads = [c for c in calls if c[0] == "load-module"]
+            self.assertEqual(unloads, [("unload-module", speakers_id)])
+            self.assertEqual(len(loads), 1)
+            self.assertIn("Built-in Speakers", " ".join(loads[0]))
+            for mid, spec in initial_ids.items():
+                if mid != speakers_id:
+                    self.assertEqual(modules.get(mid), spec)
+
+    def test_reconcile_recovers_missing_module_and_cleans_stale_ones(self):
+        bridge = load(FILES / "usr/bin/omarchy-native-audio-bridge", "audio_bridge")
+        stale = {"55": ("module-remap-sink", "master=alsa_output.pci-0 sink_name=omarchy_host_output_stale")}
+        pactl, modules, transport, _, calls = self._fake_pipewire(initial_modules=stale)
+        sent = []
+        mirror = bridge.PipeWireMirror(sent.append)
+        catalog = {
+            "type": "catalog",
+            "outputs": [{"deviceUID": "mac-speakers", "name": "MacBook Pro Speakers"}],
+            "inputs": [{"deviceUID": "mac-mic", "name": "MacBook Pro Microphone"}],
+            "selectedOutputUID": None,
+            "selectedInputUID": None,
+        }
+
+        with mock.patch.object(bridge, "run_pactl", pactl):
+            mirror.apply(catalog)
+            self.assertNotIn("55", modules)
+            self.assertEqual(len(modules), 4)
+
+            # Lose one module externally: only the missing endpoint is reloaded.
+            speakers_name = bridge.endpoint_name("output", "mac-speakers")
+            speakers_id = next(mid for mid, (_, args) in modules.items() if f"sink_name={speakers_name}" in args)
+            surviving = {mid: spec for mid, spec in modules.items() if mid != speakers_id}
+            modules.pop(speakers_id)
+
+            mirror.handle_event(f"Event 'remove' on module #{speakers_id}")
+            mirror.run_pending()
+            self.assertEqual(sent, [{"type": "get-catalog"}])
+
+            calls.clear()
+            mirror.apply(catalog)
+            self.assertEqual([c for c in calls if c[0] == "unload-module"], [])
+            loads = [c for c in calls if c[0] == "load-module"]
+            self.assertEqual(len(loads), 1)
+            self.assertIn(f"sink_name={speakers_name}", " ".join(loads[0]))
+            for mid, spec in surviving.items():
+                self.assertEqual(modules.get(mid), spec)
+
+            # Transport sink change reloads outputs only; inputs stay untouched.
+            input_ids = {mid: spec for mid, spec in modules.items() if spec[0] == "module-remap-source"}
+            output_ids = {mid for mid, spec in modules.items() if spec[0] == "module-remap-sink"}
+            transport["sink"] = "alsa_output.pci-1"
+            mirror.inventory = None
+            calls.clear()
+            mirror.apply(catalog)
+            self.assertEqual({c[1] for c in calls if c[0] == "unload-module"}, output_ids)
+            for mid, spec in input_ids.items():
+                self.assertEqual(modules.get(mid), spec)
+            for mid, (mod, args) in modules.items():
+                if mod == "module-remap-sink":
+                    self.assertIn("master=alsa_output.pci-1", args)
+
+    def test_retry_recreates_missing_endpoint_after_failed_reconcile(self):
+        bridge = load(FILES / "usr/bin/omarchy-native-audio-bridge", "audio_bridge")
+        pactl, modules, _, _, calls = self._fake_pipewire()
+        fail_next_load = [False]
+
+        def flaky_pactl(*arguments, check=True):
+            if arguments[0] == "load-module" and fail_next_load[0]:
+                fail_next_load[0] = False
+                raise RuntimeError("pactl load-module: timed out")
+            return pactl(*arguments, check=check)
+
+        mirror = bridge.PipeWireMirror(lambda message: None)
+        catalog = {
+            "type": "catalog",
+            "outputs": [{"deviceUID": "mac-speakers", "name": "MacBook Pro Speakers"}],
+            "inputs": [{"deviceUID": "mac-mic", "name": "MacBook Pro Microphone"}],
+            "selectedOutputUID": None,
+            "selectedInputUID": None,
+        }
+
+        with mock.patch.object(bridge, "run_pactl", flaky_pactl):
+            mirror.apply(catalog)
+            speakers_name = bridge.endpoint_name("output", "mac-speakers")
+            speakers_id = next(mid for mid, (_, args) in modules.items() if f"sink_name={speakers_name}" in args)
+            surviving = {mid: spec for mid, spec in modules.items() if mid != speakers_id}
+            modules.pop(speakers_id)
+
+            fail_next_load[0] = True
+            with self.assertRaises(RuntimeError):
+                mirror.apply(catalog)
+            self.assertNotIn(speakers_name, mirror.endpoints)
+            self.assertIsNone(mirror.inventory)
+
+            calls.clear()
+            mirror.apply(catalog)
+            self.assertEqual([c for c in calls if c[0] == "unload-module"], [])
+            loads = [c for c in calls if c[0] == "load-module"]
+            self.assertEqual(len(loads), 1)
+            self.assertIn(f"sink_name={speakers_name}", " ".join(loads[0]))
+            self.assertIn(speakers_name, mirror.endpoints)
+            self.assertEqual(len(modules), 4)
+            for mid, spec in surviving.items():
+                self.assertEqual(modules.get(mid), spec)
 
 
 class ClipboardBridge(unittest.TestCase):
@@ -2135,9 +2400,13 @@ class Ghostty(unittest.TestCase):
         environment = (FILES / "usr/lib/environment.d/90-try-omarchy.conf").read_text()
         self.assertNotIn("\nPATH=", environment)
         self.assertIn("XDG_DATA_DIRS=/usr/share/try-omarchy/xdg:", environment)
-        profile = FILES / "etc/profile.d/try-omarchy.sh"
-        twice = subprocess.run(["/bin/sh", "-c", f". {profile}; . {profile}; echo $PATH"], capture_output=True,
-                               text=True, check=True, env={**os.environ, "PATH": "/usr/bin:/bin"})
+        with tempfile.TemporaryDirectory(prefix="try-omarchy profile ") as directory:
+            profile = Path(directory) / "try-omarchy.sh"
+            shutil.copyfile(FILES / "etc/profile.d/try-omarchy.sh", profile)
+            twice = subprocess.run(
+                ["/bin/sh", "-c", '. "$1" && . "$1" && printf "%s\\n" "$PATH"', "sh", str(profile)],
+                capture_output=True, text=True, check=True, env={**os.environ, "PATH": "/usr/bin:/bin"},
+            )
         self.assertEqual(twice.stdout.strip(), "/usr/lib/try-omarchy/bin:/usr/bin:/bin")
         entry = configparser.ConfigParser(interpolation=None, strict=False)
         entry.optionxform = str
