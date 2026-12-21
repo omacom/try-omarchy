@@ -314,9 +314,11 @@ enum StartMenuPresentation {
             : "Full Screen stays below the notch, like other Mac apps."
     }
 
-    static func displaysDetail(isEnabled: Bool) -> String {
-        isEnabled
-            ? "Full Screen covers every display, arranged as in System Settings. Displays need separate Spaces."
-            : "Full Screen uses one display."
+    static func displaysDetail(isEnabled: Bool, displaysHaveSeparateSpaces: Bool) -> String {
+        guard isEnabled else { return "Full Screen uses one display." }
+        guard displaysHaveSeparateSpaces else {
+            return "Uses one display until “Displays have separate Spaces” is on in macOS Desktop & Dock. Log out to apply."
+        }
+        return "Full Screen covers every display, arranged as in System Settings."
     }
 }
