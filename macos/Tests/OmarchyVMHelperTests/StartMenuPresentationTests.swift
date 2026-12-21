@@ -265,11 +265,11 @@ struct StartMenuPresentationTests {
         #expect(StartMenuPresentation.vulkanAccelerationDetail(isEnabled: true)
             == "Forwards Vulkan graphics and GPU compute to Apple Silicon via KosmicKrisp.")
         #expect(StartMenuPresentation.vulkanAccelerationDetail(isEnabled: false)
-            == "Vulkan apps and local GPU compute use the CPU.")
+            == "Vulkan GPU acceleration is off.")
         #expect(StartMenuPresentation.vulkanAccelerationDetail(
             isEnabled: true,
             unavailableReason: "Requires macOS 26 or newer."
-        ) == "Requires macOS 26 or newer. Vulkan apps and local GPU compute use the CPU.")
+        ) == "Requires macOS 26 or newer.")
     }
 
 }
