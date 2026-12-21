@@ -17,6 +17,7 @@
 
 #if defined(__APPLE__) && !defined(VT_SYNTAX_TEST_ONLY)
 #include <IOSurface/IOSurface.h>
+#include <OpenGL/OpenGL.h>
 #include <VideoToolbox/VideoToolbox.h>
 #endif
 
@@ -146,12 +147,17 @@ static bool test_rbsp_ebsp_roundtrip(void)
         vt_ebsp_reader_init(&r, ebsp + 1u, ebsp_len - 1u);
         CHECK(vt_ebsp_get_se(&r) == INT32_MAX && !r.eof,
               "se(v) clamps UINT32_MAX to INT32_MAX without overflow");
-        CHECK(vt_ebsp_get_se(&r) == -INT32_MAX && !r.eof,
-              "se(v) decodes UINT32_MAX - 1 to -INT32_MAX");
+        CHECK_GOTO(vt_ebsp_get_se(&r) == -INT32_MAX && !r.eof,
+              "se(v) decodes UINT32_MAX - 1 to -INT32_MAX", out_rbsp_check);
+        vt_rbsp_init(&w, rbsp, sizeof(rbsp));
+        vt_rbsp_put_u(&w, 1u, 33u);
+        CHECK_GOTO(w.overflow, "vt_rbsp_put_u rejects num_bits > 32 via overflow", out_rbsp_check);
     }
 
     puts("PASS: RBSP->EBSP 0x000003 emulation prevention and EBSP Exp-Golomb reader roundtrip");
     return true;
+out_rbsp_check:
+    return false;
 }
 
 static void decode_h264_scaling_list(struct vt_ebsp_reader *r,
@@ -1180,8 +1186,58 @@ static void GLAPIENTRY stub_gen_names(GLsizei count, GLuint *names)
         names[i] = (GLuint)(i + 1);
 }
 
+static unsigned stub_fbo_gen_count = 0;
+static unsigned stub_fbo_del_count = 0;
+
+static void GLAPIENTRY stub_gen_fbos(GLsizei count, GLuint *names)
+{
+    stub_fbo_gen_count += (unsigned)count;
+    for (GLsizei i = 0; i < count; i++)
+        names[i] = (GLuint)(i + 1);
+}
+
+static void GLAPIENTRY stub_delete_fbos(GLsizei count, UNUSED const GLuint *names)
+{
+    stub_fbo_del_count += (unsigned)count;
+}
+
 static void GLAPIENTRY stub_bind_name(UNUSED GLenum target, UNUSED GLuint name) {}
 static void GLAPIENTRY stub_delete_names(UNUSED GLsizei count, UNUSED const GLuint *names) {}
+static void GLAPIENTRY stub_bind_buffer(UNUSED GLenum target, UNUSED GLuint buffer) {}
+static void *GLAPIENTRY stub_map_buffer_range(UNUSED GLenum target, UNUSED GLintptr offset,
+                                              UNUSED GLsizeiptr length, UNUSED GLbitfield access)
+{
+    return NULL;
+}
+static GLboolean GLAPIENTRY stub_unmap_buffer(UNUSED GLenum target) { return GL_TRUE; }
+static void GLAPIENTRY stub_buffer_sub_data(UNUSED GLenum target, UNUSED GLintptr offset,
+                                            UNUSED GLsizeiptr size, UNUSED const void *data) {}
+static void GLAPIENTRY stub_active_texture(UNUSED GLenum texture) {}
+static GLboolean GLAPIENTRY stub_is_enabled(UNUSED GLenum cap) { return GL_FALSE; }
+static void GLAPIENTRY stub_get_booleanv(UNUSED GLenum pname, GLboolean *params)
+{
+    params[0] = GL_TRUE;
+    params[1] = GL_TRUE;
+    params[2] = GL_TRUE;
+    params[3] = GL_TRUE;
+}
+static void GLAPIENTRY stub_enable_disable(UNUSED GLenum cap) {}
+static void GLAPIENTRY stub_color_mask(UNUSED GLboolean r, UNUSED GLboolean g,
+                                       UNUSED GLboolean b, UNUSED GLboolean a) {}
+static void GLAPIENTRY stub_pixel_storei(UNUSED GLenum pname, UNUSED GLint param) {}
+static void GLAPIENTRY stub_finish(void) {}
+static bool stub_get_tex_active = false;
+static void GLAPIENTRY stub_get_tex_image(UNUSED GLenum target, UNUSED GLint level,
+                                          GLenum format, UNUSED GLenum type,
+                                          void *pixels)
+{
+    if (!pixels || !stub_get_tex_active)
+        return;
+    if (format == GL_RED)
+        memset(pixels, 0x80u, 64u * 64u);
+    else if (format == GL_RG)
+        memset(pixels, 0x80u, 32u * 32u * 2u);
+}
 static GLenum GLAPIENTRY stub_fb_status(UNUSED GLenum target) { return GL_FRAMEBUFFER_UNSUPPORTED; }
 static void GLAPIENTRY stub_tex_image_2d(UNUSED GLenum target, UNUSED GLint level, UNUSED GLint internal_format,
                                          UNUSED GLsizei width, UNUSED GLsizei height, UNUSED GLint border,
@@ -1207,13 +1263,26 @@ static void install_gl_stubs(void)
     epoxy_glGetFloatv = stub_get_float;
     epoxy_glGetError = stub_get_error;
     epoxy_glGenTextures = stub_gen_names;
-    epoxy_glGenFramebuffers = stub_gen_names;
+    epoxy_glGenFramebuffers = stub_gen_fbos;
     epoxy_glGenRenderbuffers = stub_gen_names;
     epoxy_glBindTexture = stub_bind_name;
     epoxy_glBindFramebuffer = stub_bind_name;
     epoxy_glBindRenderbuffer = stub_bind_name;
+    epoxy_glBindBufferARB = stub_bind_buffer;
+    epoxy_glMapBufferRange = stub_map_buffer_range;
+    epoxy_glUnmapBuffer = stub_unmap_buffer;
+    epoxy_glBufferSubData = stub_buffer_sub_data;
+    epoxy_glActiveTexture = stub_active_texture;
+    epoxy_glIsEnabled = stub_is_enabled;
+    epoxy_glGetBooleanv = stub_get_booleanv;
+    epoxy_glEnable = stub_enable_disable;
+    epoxy_glDisable = stub_enable_disable;
+    epoxy_glColorMask = stub_color_mask;
+    epoxy_glPixelStorei = stub_pixel_storei;
+    epoxy_glGetTexImage = stub_get_tex_image;
+    epoxy_glFinish = stub_finish;
     epoxy_glDeleteTextures = stub_delete_names;
-    epoxy_glDeleteFramebuffers = stub_delete_names;
+    epoxy_glDeleteFramebuffers = stub_delete_fbos;
     epoxy_glDeleteRenderbuffers = stub_delete_names;
     epoxy_glCheckFramebufferStatus = stub_fb_status;
     epoxy_glTexImage2D = stub_tex_image_2d;
@@ -2074,6 +2143,8 @@ static bool run_apple_roundtrip_case(enum pipe_video_profile profile,
                                                 num_slices, slice_ptrs, slice_sizes) == 0,
                    "decode_bitstream raw VCL IDR slice", out);
         CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_buf) == 0, "decode end_frame", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_buf) != 0,
+                   "duplicate decode end_frame without begin_frame is rejected", out);
     }
 
     CHECK_GOTO(rt_state.decode_called &&
@@ -2103,6 +2174,369 @@ out:
     return ok;
 }
 
+static bool test_vrend_video_resource_validation(void)
+{
+    bool ok = false;
+    struct vrend_context ctx;
+    struct vrend_video_context *vctx = NULL;
+    struct vrend_resource tex_res;
+    struct vrend_resource bs_res;
+    struct vrend_resource desc_res;
+    struct vrend_resource dest_res;
+    struct vrend_resource feed_res;
+    struct vrend_resource short_feed_res;
+    uint8_t bs_bytes[16] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21 };
+    uint8_t bogus_ptr_buf[32];
+    union virgl_picture_desc desc_bytes;
+    uint8_t dest_bytes[64];
+    uint8_t feed_bytes[16];
+    uint8_t short_feed_bytes[16];
+    struct iovec bs_iov = { .iov_base = bs_bytes, .iov_len = sizeof(bs_bytes) };
+    struct iovec desc_iov = { .iov_base = &desc_bytes, .iov_len = sizeof(desc_bytes) };
+    struct iovec dest_iov = { .iov_base = dest_bytes, .iov_len = sizeof(dest_bytes) };
+    struct iovec feed_iov = { .iov_base = feed_bytes, .iov_len = sizeof(feed_bytes) };
+    struct iovec short_feed_iov = { .iov_base = short_feed_bytes, .iov_len = 2u };
+    uint32_t plane_handles[2] = { 10u, 11u };
+    uint32_t handle_val;
+    uint32_t sz_val;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&tex_res, 0, sizeof(tex_res));
+    memset(&bs_res, 0, sizeof(bs_res));
+    memset(&desc_res, 0, sizeof(desc_res));
+    memset(&dest_res, 0, sizeof(dest_res));
+    memset(&feed_res, 0, sizeof(feed_res));
+    memset(&short_feed_res, 0, sizeof(short_feed_res));
+    memset(&desc_bytes, 0, sizeof(desc_bytes));
+    memset(bogus_ptr_buf, 0x5au, sizeof(bogus_ptr_buf));
+    memset(dest_bytes, 0, sizeof(dest_bytes));
+    memset(feed_bytes, 0xeeu, sizeof(feed_bytes));
+    memset(short_feed_bytes, 0xeeu, sizeof(short_feed_bytes));
+
+    install_gl_stubs();
+    CHECK_GOTO(vrend_video_init(-1) == 0, "vrend_video_init(-1) for resource validation", out);
+
+    ctx.res_hash = vrend_ctx_resource_init_table();
+    CHECK_GOTO(ctx.res_hash != NULL, "init ctx res_hash", out);
+    vctx = vrend_video_create_context(&ctx);
+    CHECK_GOTO(vctx != NULL, "create vrend_video_context", out);
+
+    tex_res.base.target = PIPE_TEXTURE_2D;
+    tex_res.base.width0 = 256u;
+    tex_res.base.height0 = 256u;
+    tex_res.base.format = PIPE_FORMAT_R8_UNORM;
+    tex_res.target = GL_TEXTURE_2D;
+    tex_res.gl_id = 42u;
+    tex_res.storage_bits = VREND_STORAGE_GL_TEXTURE;
+    tex_res.iov = &dest_iov;
+    tex_res.num_iovs = 1u;
+
+    bs_res.base.target = PIPE_BUFFER;
+    bs_res.base.width0 = sizeof(bs_bytes);
+    bs_res.iov = &bs_iov;
+    bs_res.num_iovs = 1u;
+    bs_res.ptr = (char *)bogus_ptr_buf;
+
+    desc_bytes.h264.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH;
+    desc_res.base.target = PIPE_BUFFER;
+    desc_res.base.width0 = sizeof(desc_bytes);
+    desc_res.iov = &desc_iov;
+    desc_res.num_iovs = 1u;
+
+    dest_res.base.target = PIPE_BUFFER;
+    dest_res.base.width0 = sizeof(dest_bytes);
+    dest_res.iov = &dest_iov;
+    dest_res.num_iovs = 1u;
+
+    feed_res.base.target = PIPE_BUFFER;
+    feed_res.base.width0 = sizeof(feed_bytes);
+    feed_res.iov = &feed_iov;
+    feed_res.num_iovs = 1u;
+    feed_res.ptr = (char *)bogus_ptr_buf;
+
+    short_feed_res.base.target = PIPE_BUFFER;
+    short_feed_res.base.width0 = sizeof(short_feed_bytes);
+    short_feed_res.iov = &short_feed_iov;
+    short_feed_res.num_iovs = 1u;
+
+    vrend_ctx_resource_insert(ctx.res_hash, 10u, &tex_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 11u, &tex_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 20u, &bs_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 21u, &desc_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 22u, &dest_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 23u, &feed_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 24u, &short_feed_res);
+
+    CHECK_GOTO(vrend_video_create_codec(vctx, 1u,
+                                        PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                        PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                        PIPE_VIDEO_CHROMA_FORMAT_420,
+                                        41u, 128u, 128u, 2u, 0u) == 0,
+               "create decode codec", out);
+    CHECK_GOTO(vrend_video_create_codec(vctx, 2u,
+                                        PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH,
+                                        PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                        PIPE_VIDEO_CHROMA_FORMAT_420,
+                                        41u, 128u, 128u, 2u, 0u) == 0,
+               "create encode codec", out);
+
+#ifdef __APPLE__
+    stub_fbo_gen_count = 0;
+    stub_fbo_del_count = 0;
+#endif
+    CHECK_GOTO(vrend_video_create_buffer(vctx, 100u, PIPE_FORMAT_NV12,
+                                         128u, 128u, plane_handles, 2u) == 0,
+               "create video buffer", out);
+#ifdef __APPLE__
+    CHECK_GOTO(stub_fbo_gen_count == 0u,
+               "vrend_video_create_buffer on Apple does not allocate persistent context FBOs", out);
+#endif
+
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 1u, 100u) == 0, "begin decode frame", out);
+
+    handle_val = 10u;
+    sz_val = 8u;
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 1u, 100u, 21u, 1u, &handle_val, &sz_val) != 0,
+               "reject non-PIPE_BUFFER bitstream handle", out);
+
+    handle_val = 20u;
+    sz_val = sizeof(bs_bytes) + 1u;
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 1u, 100u, 21u, 1u, &handle_val, &sz_val) != 0,
+               "reject bitstream size exceeding iov/width0", out);
+
+    handle_val = 20u;
+    sz_val = 8u;
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 1u, 100u, 10u, 1u, &handle_val, &sz_val) != 0,
+               "reject non-PIPE_BUFFER decode descriptor handle", out);
+
+    handle_val = 20u;
+    sz_val = 8u;
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 1u, 100u, 21u, 1u, &handle_val, &sz_val) == 0,
+               "accept valid PIPE_BUFFER bitstream and descriptor", out);
+    CHECK_GOTO(bogus_ptr_buf[0] == 0x5au && bogus_ptr_buf[7] == 0x5au,
+               "decode does not write into res->ptr without VREND_STORAGE_HOST_SYSTEM_MEMORY", out);
+
+    bs_res.iov = NULL;
+    bs_res.num_iovs = 0u;
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 1u, 100u, 21u, 1u, &handle_val, &sz_val) != 0,
+               "reject PIPE_BUFFER bitstream without iov or VREND_STORAGE_HOST_SYSTEM_MEMORY", out);
+
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 2u, 100u) == 0, "begin encode frame", out);
+
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 2u, 100u, 22u, 21u, 10u) != 0,
+               "reject non-PIPE_BUFFER encode feedback handle", out);
+
+    memset(feed_bytes, 0xeeu, sizeof(feed_bytes));
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 2u, 100u, 10u, 21u, 23u) != 0,
+               "reject non-PIPE_BUFFER encode dest handle", out);
+    CHECK_GOTO(feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_FAILURE &&
+               feed_bytes[4] == 0u && feed_bytes[5] == 0u &&
+               feed_bytes[6] == 0u && feed_bytes[7] == 0u,
+               "rejected non-PIPE_BUFFER dest writes FAILURE feedback", out);
+    CHECK_GOTO(bogus_ptr_buf[0] == 0x5au,
+               "feedback write does not touch res->ptr without VREND_STORAGE_HOST_SYSTEM_MEMORY", out);
+
+    memset(short_feed_bytes, 0xeeu, sizeof(short_feed_bytes));
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 2u, 100u, 22u, 10u, 24u) != 0,
+               "reject non-PIPE_BUFFER encode descriptor handle", out);
+    CHECK_GOTO(short_feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_FAILURE &&
+               short_feed_bytes[1] == 0u &&
+               short_feed_bytes[2] == 0xeeu &&
+               short_feed_bytes[3] == 0xeeu,
+               "short feed_res iov clamps feedback write without overflow", out);
+
+    vrend_video_destroy_context(vctx);
+    vctx = NULL;
+#ifdef __APPLE__
+    CHECK_GOTO(stub_fbo_del_count == 0u,
+               "vrend_video_destroy_context on Apple does not delete FBO IDs from ctx0", out);
+#endif
+
+    puts("PASS: vrend_video validates PIPE_BUFFER targets, iov bounds, host_ptr bits, and Apple FBO lifecycle");
+    ok = true;
+out:
+    if (vctx)
+        vrend_video_destroy_context(vctx);
+    if (ctx.res_hash)
+        vrend_ctx_resource_fini_table(ctx.res_hash);
+    vrend_video_fini();
+    return ok;
+}
+
+static bool test_apple_vrend_encode_completed_hardening(void)
+{
+    bool ok = false;
+    CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
+        (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatObj pix = NULL;
+    GLint npix = 0;
+    CGLContextObj cgl_ctx = NULL;
+    struct vrend_context ctx;
+    struct vrend_video_context *vctx = NULL;
+    struct vrend_resource y_tex, uv_tex, fake_tex, desc_res, dest_res, feed_res;
+    union virgl_picture_desc enc_desc;
+    uint8_t dest_bytes[65536];
+    uint8_t fake_tex_bytes[64];
+    uint8_t feed_bytes[16];
+    struct iovec desc_iov = { .iov_base = &enc_desc, .iov_len = sizeof(enc_desc) };
+    struct iovec dest_iov = { .iov_base = dest_bytes, .iov_len = sizeof(dest_bytes) };
+    struct iovec fake_tex_iov = { .iov_base = fake_tex_bytes, .iov_len = sizeof(fake_tex_bytes) };
+    struct iovec feed_iov = { .iov_base = feed_bytes, .iov_len = sizeof(feed_bytes) };
+    uint32_t plane_handles[2] = { 30u, 31u };
+
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) {
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but VideoToolbox hardware decode unavailable", out);
+        puts("SKIP: VideoToolbox unavailable; skipping encode_completed hardening test");
+        return true;
+    }
+
+    if (CGLChoosePixelFormat(attrs, &pix, &npix) != kCGLNoError || !pix ||
+        CGLCreateContext(pix, NULL, &cgl_ctx) != kCGLNoError || !cgl_ctx) {
+        if (pix)
+            CGLReleasePixelFormat(pix);
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but CGL context creation failed", out);
+        puts("SKIP: headless CGL context unavailable; skipping encode_completed hardening test");
+        return true;
+    }
+    CGLReleasePixelFormat(pix);
+    CGLSetCurrentContext(cgl_ctx);
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&y_tex, 0, sizeof(y_tex));
+    memset(&uv_tex, 0, sizeof(uv_tex));
+    memset(&fake_tex, 0, sizeof(fake_tex));
+    memset(&desc_res, 0, sizeof(desc_res));
+    memset(&dest_res, 0, sizeof(dest_res));
+    memset(&feed_res, 0, sizeof(feed_res));
+    memset(&enc_desc, 0, sizeof(enc_desc));
+    memset(dest_bytes, 0, sizeof(dest_bytes));
+    memset(fake_tex_bytes, 0xa5u, sizeof(fake_tex_bytes));
+    memset(feed_bytes, 0xeeu, sizeof(feed_bytes));
+
+    install_gl_stubs();
+    stub_get_tex_active = true;
+    CHECK_GOTO(vrend_video_init(-1) == 0, "vrend_video_init(-1) for encode_completed hardening", out);
+
+    ctx.res_hash = vrend_ctx_resource_init_table();
+    CHECK_GOTO(ctx.res_hash != NULL, "init ctx res_hash", out);
+    vctx = vrend_video_create_context(&ctx);
+    CHECK_GOTO(vctx != NULL, "create vrend_video_context", out);
+
+    /* Deliberately smaller 64x64 / 32x32 textures than the 128x128 encoder IOSurface. */
+    y_tex.base.target = PIPE_TEXTURE_2D;
+    y_tex.base.width0 = 64u;
+    y_tex.base.height0 = 64u;
+    y_tex.base.format = PIPE_FORMAT_R8_UNORM;
+    y_tex.target = GL_TEXTURE_2D;
+    y_tex.gl_id = 101u;
+    y_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    uv_tex.base.target = PIPE_TEXTURE_2D;
+    uv_tex.base.width0 = 32u;
+    uv_tex.base.height0 = 32u;
+    uv_tex.base.format = PIPE_FORMAT_R8G8_UNORM;
+    uv_tex.target = GL_TEXTURE_2D;
+    uv_tex.gl_id = 102u;
+    uv_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    fake_tex.base.target = PIPE_TEXTURE_2D;
+    fake_tex.base.width0 = sizeof(fake_tex_bytes);
+    fake_tex.base.height0 = 1u;
+    fake_tex.base.format = PIPE_FORMAT_R8_UNORM;
+    fake_tex.target = GL_TEXTURE_2D;
+    fake_tex.gl_id = 103u;
+    fake_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+    fake_tex.iov = &fake_tex_iov;
+    fake_tex.num_iovs = 1u;
+
+    enc_desc.h264_enc.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+    enc_desc.h264_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
+    enc_desc.h264_enc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+    enc_desc.h264_enc.rate_ctrl[0].target_bitrate = 1000000u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_num = 30u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_den = 1u;
+    enc_desc.h264_enc.intra_idr_period = 30u;
+    enc_desc.h264_enc.quant_i_frames = 24u;
+    enc_desc.h264_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+
+    desc_res.base.target = PIPE_BUFFER;
+    desc_res.base.width0 = sizeof(enc_desc);
+    desc_res.iov = &desc_iov;
+    desc_res.num_iovs = 1u;
+
+    dest_res.base.target = PIPE_BUFFER;
+    dest_res.base.width0 = sizeof(dest_bytes);
+    dest_res.iov = &dest_iov;
+    dest_res.num_iovs = 1u;
+
+    feed_res.base.target = PIPE_BUFFER;
+    feed_res.base.width0 = sizeof(feed_bytes);
+    feed_res.iov = &feed_iov;
+    feed_res.num_iovs = 1u;
+
+    vrend_ctx_resource_insert(ctx.res_hash, 30u, &y_tex);
+    vrend_ctx_resource_insert(ctx.res_hash, 31u, &uv_tex);
+    vrend_ctx_resource_insert(ctx.res_hash, 32u, &desc_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 33u, &dest_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 34u, &feed_res);
+
+    CHECK_GOTO(vrend_video_create_codec(vctx, 3u,
+                                        PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+                                        PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                        PIPE_VIDEO_CHROMA_FORMAT_420,
+                                        41u, 128u, 128u, 2u, 0u) == 0,
+               "create encode codec for encode_completed hardening", out);
+    CHECK_GOTO(vrend_video_create_buffer(vctx, 101u, PIPE_FORMAT_NV12,
+                                         128u, 128u, plane_handles, 2u) == 0,
+               "create encode buffer for encode_completed hardening", out);
+
+    /* Case 1: swap dest handle to a PIPE_TEXTURE_2D before end_frame. */
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 3u, 101u) == 0, "begin encode frame 1", out);
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 3u, 101u, 33u, 32u, 34u) == 0,
+               "encode_bitstream with partial 64x64 source texture succeeds", out);
+    vrend_ctx_resource_remove(ctx.res_hash, 33u);
+    vrend_ctx_resource_insert(ctx.res_hash, 33u, &fake_tex);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 3u, 101u) == 0, "end encode frame 1", out);
+    CHECK_GOTO(feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_FAILURE &&
+               fake_tex_bytes[0] == 0xa5u && fake_tex_bytes[63] == 0xa5u,
+               "encode_completed rejects swapped non-PIPE_BUFFER dest and writes FAILURE feedback", out);
+
+    /* Case 2: valid dest_res with short feed_res iov (2 bytes) clamps feedback safely. */
+    vrend_ctx_resource_remove(ctx.res_hash, 33u);
+    vrend_ctx_resource_insert(ctx.res_hash, 33u, &dest_res);
+    feed_iov.iov_len = 2u;
+    memset(feed_bytes, 0xeeu, sizeof(feed_bytes));
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 3u, 101u) == 0, "begin encode frame 2", out);
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 3u, 101u, 33u, 32u, 34u) == 0,
+               "encode_bitstream frame 2", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 3u, 101u) == 0, "end encode frame 2", out);
+    CHECK_GOTO(feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_SUCCESS &&
+               feed_bytes[1] == 0u &&
+               feed_bytes[2] == 0xeeu &&
+               dest_bytes[0] == 0u && dest_bytes[1] == 0u &&
+               dest_bytes[2] == 0u && dest_bytes[3] == 1u,
+               "encode_completed writes Annex-B to dest and clamps short feed_res iov safely", out);
+
+    puts("PASS: vrend_video_encode_completed rejects swapped non-PIPE_BUFFER dest, handles partial textures, and clamps feed_res iov");
+    ok = true;
+out:
+    stub_get_tex_active = false;
+    if (vctx)
+        vrend_video_destroy_context(vctx);
+    if (ctx.res_hash)
+        vrend_ctx_resource_fini_table(ctx.res_hash);
+    vrend_video_fini();
+    if (cgl_ctx) {
+        CGLSetCurrentContext(NULL);
+        CGLReleaseContext(cgl_ctx);
+    }
+    return ok;
+}
+
 static bool test_apple_videotoolbox_roundtrip(void)
 {
     return run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
@@ -2128,6 +2562,8 @@ int main(void)
 #ifndef VT_SYNTAX_TEST_ONLY
     ok = ok && test_caps_and_resource_limits();
 #ifdef __APPLE__
+    ok = ok && test_vrend_video_resource_validation();
+    ok = ok && test_apple_vrend_encode_completed_hardening();
     ok = ok && test_apple_videotoolbox_roundtrip();
 #endif
 #endif
