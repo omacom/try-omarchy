@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static size_t encode_name(const char *domain, uint8_t *out) {
@@ -941,7 +942,16 @@ static void test_async_tcp_close_does_not_block(void) {
     wait_async_closed(1);
     assert(fcntl(fd2, F_GETFD) == -1 && errno == EBADF);
 
-    /* 2. Retry path on resolver timeout also closes old upstream_fd asynchronously without blocking */
+    /* Release stalled fd1 and verify it closes cleanly before proceeding. */
+    pthread_mutex_lock(&g_close_mu);
+    g_stalled_fd = -1;
+    pthread_cond_broadcast(&g_close_cv);
+    pthread_mutex_unlock(&g_close_mu);
+    wait_async_closed(2);
+    assert(fcntl(fd1, F_GETFD) == -1 && errno == EBADF);
+
+    /* 2. Retry path on resolver timeout closes old upstream_fd asynchronously without blocking.
+     *    Stall fd_retry BEFORE ticking so the replacement socket cannot reuse its fd number. */
     memcpy(&proxy->resolvers[0].addr, &ssin, sizeof(ssin));
     proxy->resolvers[0].addrlen = sizeof(ssin);
     assert(send(sp[1], wire, 2 + q2_len, 0) == (ssize_t)(2 + q2_len));
@@ -950,28 +960,98 @@ static void test_async_tcp_close_does_not_block(void) {
     assert(silent_conn >= 0);
     int fd_retry = proxy->tcp_sessions[0].upstream_fd;
     assert(fd_retry >= 0);
+
+    pthread_mutex_lock(&g_close_mu);
+    g_stalled_fd = fd_retry;
+    pthread_mutex_unlock(&g_close_mu);
+
     dns_proxy_tick(proxy, 2000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS, NULL, NULL);
     assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
     assert(proxy->tcp_sessions[0].resolver_index == 1);
-    assert(proxy->tcp_sessions[0].upstream_fd != fd_retry);
-    wait_async_closed(2);
-    assert(fcntl(fd_retry, F_GETFD) == -1 && errno == EBADF);
+    assert(proxy->tcp_sessions[0].upstream_fd >= 0 &&
+           proxy->tcp_sessions[0].upstream_fd != fd_retry);
     drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2000 + DNS_PROXY_ATTEMPT_TIMEOUT_NS, r2, r2_len);
     gn = recv_tcp_dns_frame(sp[1], gbuf, sizeof(gbuf));
     assert(gn == 2 + r2_len);
     wait_async_closed(3);
-    close(silent_conn);
-    close(sp[1]);
-    dns_proxy_tcp_handle_guest(proxy, 0, 3000, &nets);
-    assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
 
-    /* 3. Release stalled fd1 and verify dns_proxy_cleanup joins/drains cleanly with zero leaks */
+    /* Release stalled fd_retry now that no new fd will be allocated before checking EBADF. */
     pthread_mutex_lock(&g_close_mu);
     g_stalled_fd = -1;
     pthread_cond_broadcast(&g_close_cv);
     pthread_mutex_unlock(&g_close_mu);
     wait_async_closed(4);
-    assert(fcntl(fd1, F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(fd_retry, F_GETFD) == -1 && errno == EBADF);
+
+    close(silent_conn);
+    close(sp[1]);
+    dns_proxy_tcp_handle_guest(proxy, 0, 3000, &nets);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
+
+    /* 3. Back-to-back closes while a single worker is sleeping and stalls on the first fd:
+     *    idle_workers < count must spawn worker #2 so the second fd closes promptly. */
+    {
+        struct dns_proxy *proxy2 = calloc(1, sizeof(*proxy2));
+        assert(proxy2 != NULL);
+        dns_proxy_init(proxy2);
+        dns_proxy_set_tcp_close_fn(proxy2, gated_tcp_close);
+
+        int warm[2];
+        assert(pipe(warm) == 0);
+        close(warm[0]);
+        proxy2->tcp_sessions[0].state = DNS_TCP_READ_GUEST;
+        proxy2->tcp_sessions[0].guest_fd = -1;
+        proxy2->tcp_sessions[0].upstream_fd = warm[1];
+        proxy2->tcp_sessions[0].idle_since_ns = 1000;
+        dns_proxy_tick(proxy2, 1000 + DNS_PROXY_TCP_IDLE_TIMEOUT_NS, NULL, NULL);
+        wait_async_closed(5);
+
+        /* Wait until worker #1 is back asleep (idle_workers == 1, worker_count == 1). */
+        for (int spin = 0; spin < 500; ++spin) {
+            pthread_mutex_lock(&proxy2->close_pool.mu);
+            bool ready = (proxy2->close_pool.worker_count == 1 &&
+                          proxy2->close_pool.idle_workers == 1);
+            pthread_mutex_unlock(&proxy2->close_pool.mu);
+            if (ready) break;
+            usleep(1000);
+        }
+        pthread_mutex_lock(&proxy2->close_pool.mu);
+        assert(proxy2->close_pool.worker_count == 1 && proxy2->close_pool.idle_workers == 1);
+        pthread_mutex_unlock(&proxy2->close_pool.mu);
+
+        int pa[2], pb[2];
+        assert(pipe(pa) == 0 && pipe(pb) == 0);
+        close(pa[0]);
+        close(pb[0]);
+        pthread_mutex_lock(&g_close_mu);
+        g_stalled_fd = pa[1];
+        pthread_mutex_unlock(&g_close_mu);
+
+        proxy2->tcp_sessions[0].state = DNS_TCP_READ_GUEST;
+        proxy2->tcp_sessions[0].guest_fd = -1;
+        proxy2->tcp_sessions[0].upstream_fd = pa[1];
+        proxy2->tcp_sessions[0].idle_since_ns = 2000;
+        proxy2->tcp_sessions[1].state = DNS_TCP_READ_GUEST;
+        proxy2->tcp_sessions[1].guest_fd = -1;
+        proxy2->tcp_sessions[1].upstream_fd = pb[1];
+        proxy2->tcp_sessions[1].idle_since_ns = 2000;
+        dns_proxy_tick(proxy2, 2000 + DNS_PROXY_TCP_IDLE_TIMEOUT_NS, NULL, NULL);
+
+        wait_async_closed(6);
+        assert(fcntl(pb[1], F_GETFD) == -1 && errno == EBADF);
+        pthread_mutex_lock(&proxy2->close_pool.mu);
+        assert(proxy2->close_pool.worker_count >= 2);
+        pthread_mutex_unlock(&proxy2->close_pool.mu);
+
+        pthread_mutex_lock(&g_close_mu);
+        g_stalled_fd = -1;
+        pthread_cond_broadcast(&g_close_cv);
+        pthread_mutex_unlock(&g_close_mu);
+        wait_async_closed(7);
+        assert(fcntl(pa[1], F_GETFD) == -1 && errno == EBADF);
+        dns_proxy_cleanup(proxy2);
+        free(proxy2);
+    }
 
     /* 4. Bounded backlog fallback: stalling all workers caps queued fds and falls back synchronously */
     pthread_mutex_lock(&g_close_mu);
@@ -1008,6 +1088,11 @@ static void test_async_tcp_close_does_not_block(void) {
 }
 
 int main(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 1024) {
+        rl.rlim_cur = rl.rlim_max < 1024 ? rl.rlim_max : 1024;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
     test_query_validation();
     test_response_rebinding_and_scrubbing();
     test_resolver_fallback_and_servfail();
