@@ -185,9 +185,14 @@ struct StartMenuPresentationTests {
 
     @Test("displays guidance says how many displays Full Screen covers")
     func displaysGuidance() {
-        #expect(StartMenuPresentation.displaysDetail(isEnabled: true)
-            == "Full Screen covers every display, arranged as in System Settings. Displays need separate Spaces.")
-        #expect(StartMenuPresentation.displaysDetail(isEnabled: false) == "Full Screen uses one display.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: true)
+            == "Full Screen covers every display, arranged as in System Settings.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: false)
+            == "Uses one display until “Displays have separate Spaces” is on in macOS Desktop & Dock. Log out to apply.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: false, displaysHaveSeparateSpaces: true)
+            == "Full Screen uses one display.")
+        #expect(StartMenuPresentation.displaysDetail(isEnabled: false, displaysHaveSeparateSpaces: false)
+            == "Full Screen uses one display.")
     }
 
     @Test("camera notch guidance says where Full Screen ends")
