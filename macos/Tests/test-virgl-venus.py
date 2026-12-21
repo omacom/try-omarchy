@@ -17,7 +17,6 @@ BOTTLES = ROOT / "macos/pinned-runtime-bottles.sh"
 COMPAT = ROOT / "macos/verify-macos-compatibility.sh"
 MANIFEST = ROOT / "macos/runtime-files.txt"
 REGRESSIONS = ROOT / "macos/Tests/virgl/run-regressions.py"
-VENUS_OBJC_TEST = ROOT / "macos/Tests/virgl/test-venus-darwin.m"
 
 QEMU_VENUS_PATCHES = (
     ("hvf_blob_subregion_patch", "qemu-hvf-virgl-blob-subregion.patch"),
@@ -74,10 +73,14 @@ class VirGLVenusContractTests(unittest.TestCase):
         self.assertIn("kosmickrisp_deployment_target=26.0", builder)
         self.assertIn("mesa_version=26.3.2", builder)
 
-    def test_virgl_regressions_runner_executes_venus_darwin_test(self) -> None:
-        self.assertTrue(VENUS_OBJC_TEST.is_file())
+    def test_virgl_regressions_runner_executes_venus_tests(self) -> None:
         regressions = REGRESSIONS.read_text(encoding="utf-8")
-        self.assertIn('run_test("test-venus-darwin", "vrend_metal.m")', regressions)
+        for test, source in (
+            ("test-venus-darwin.m", "vrend_metal.m"),
+            ("test-venus-sockets.c", "render_socket.c"),
+        ):
+            self.assertTrue(REGRESSIONS.with_name(test).is_file())
+            self.assertIn(f'run_test("{Path(test).stem}", "{source}")', regressions)
 
     def test_bottles_and_runtime_manifest_pin_vulkan_loader_and_build_tools(self) -> None:
         manifest = MANIFEST.read_text(encoding="ascii").splitlines()
