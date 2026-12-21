@@ -56,6 +56,101 @@ python3 "$root/scripts/kit_signature.py" verify ${signature_options[@]+"${signat
 "$scratch/unpacked/$kit_name/Contents/Resources/runtime/bin/Try Omarchy" --version >/dev/null ||
   fail "the archive's QEMU does not start with its libraries"
 
+# Lockdown Mode binaries, entitlements, and offline sandboxed helper lifecycle.
+lockdown_qemu="$scratch/unpacked/$kit_name/Contents/Resources/runtime/bin/Try Omarchy Lockdown"
+lockdown_ents=$(codesign -d --entitlements :- "$lockdown_qemu" 2>/dev/null || true)
+grep -q 'com.apple.security.hypervisor' <<<"$lockdown_ents" ||
+  fail "Try Omarchy Lockdown is missing com.apple.security.hypervisor"
+! grep -q 'com.apple.security.device.audio-input' <<<"$lockdown_ents" ||
+  fail "Try Omarchy Lockdown must not carry com.apple.security.device.audio-input"
+"$lockdown_qemu" --version >/dev/null ||
+  fail "the archive's lockdown QEMU does not start with its libraries"
+
+mkdir -m 700 "$scratch/isolated-net"
+python3 -I - \
+  "$scratch/unpacked/$kit_name/Contents/Resources/runtime/bin/omarchy-isolated-net" \
+  "$scratch/unpacked/$kit_name/Contents/Resources/runtime" \
+  "$scratch/unpacked/$kit_name/Contents/Resources/sandbox/isolated-net.sb" \
+  "$scratch/isolated-net" <<'PY' || fail "the archive's sandboxed isolated-net helper failed its lifecycle check"
+import os, socket, struct, subprocess, sys, time
+
+helper, runtime_dir, profile, net_dir = [os.path.realpath(p) for p in sys.argv[1:5]]
+sock_path = os.path.join(net_dir, "isolated-net.sock")
+proc = subprocess.Popen([
+    "/usr/bin/sandbox-exec", "-f", profile,
+    "-D", f"HELPER_BIN={helper}",
+    "-D", f"RUNTIME_DIR={runtime_dir}",
+    "-D", f"NET_DIR={net_dir}",
+    "--", helper, "--socket", sock_path,
+], stderr=subprocess.PIPE)
+try:
+    for _ in range(100):
+        if os.path.exists(sock_path):
+            break
+        assert proc.poll() is None, f"helper exited early: {proc.stderr.read().decode()}"
+        time.sleep(0.05)
+    assert os.path.exists(sock_path), "helper did not create socket"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.settimeout(3.0)
+
+    def ip4_cksum(hdr):
+        c = sum(struct.unpack("!10H", hdr))
+        while c >> 16:
+            c = (c & 0xffff) + (c >> 16)
+        return (~c) & 0xffff
+
+    def send_recv(frame):
+        s.sendall(struct.pack("!I", len(frame)) + frame)
+        raw = b""
+        while len(raw) < 4:
+            chunk = s.recv(4 - len(raw))
+            assert chunk, "EOF waiting for frame length"
+            raw += chunk
+        flen = struct.unpack("!I", raw)[0]
+        body = b""
+        while len(body) < flen:
+            chunk = s.recv(flen - len(body))
+            assert chunk, "EOF waiting for frame body"
+            body += chunk
+        return body
+
+    # 1. DHCP DISCOVER -> OFFER 10.0.2.15 with DNS 10.0.2.3
+    guest_mac = bytes.fromhex("525400123456")
+    dhcp = bytearray(300)
+    dhcp[0], dhcp[1], dhcp[2] = 1, 1, 6
+    dhcp[4:8] = b"\x11\x22\x33\x44"
+    dhcp[28:34] = guest_mac
+    dhcp[236:240] = b"\x63\x82\x53\x63"
+    opts = bytes([53, 1, 1, 55, 3, 1, 3, 6, 255])
+    dhcp[240:240 + len(opts)] = opts
+    udp = struct.pack("!HHHH", 68, 67, 8 + len(dhcp), 0) + bytes(dhcp)
+    ip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0,
+                               b"\x00\x00\x00\x00", b"\xff\xff\xff\xff"))
+    struct.pack_into("!H", ip, 10, ip4_cksum(ip))
+    offer = send_recv(b"\xff\xff\xff\xff\xff\xff" + guest_mac + b"\x08\x00" + bytes(ip) + udp)
+    yiaddr = ".".join(str(b) for b in offer[14 + 20 + 8 + 16:14 + 20 + 8 + 20])
+    assert yiaddr == "10.0.2.15", f"unexpected DHCP offer IP: {yiaddr}"
+
+    # 2. Localhost DNS query -> synthetic NXDOMAIN (rcode=3), offline
+    q = struct.pack("!HHHHHH", 0x55aa, 0x0100, 1, 0, 0, 0) + b"\x09localhost\x00" + struct.pack("!HH", 1, 1)
+    udp = struct.pack("!HHHH", 54321, 53, 8 + len(q), 0) + q
+    ip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 2, 0, 64, 17, 0,
+                               socket.inet_aton("10.0.2.15"), socket.inet_aton("10.0.2.3")))
+    struct.pack_into("!H", ip, 10, ip4_cksum(ip))
+    dns_reply = send_recv(bytes.fromhex("52550a000203") + guest_mac + b"\x08\x00" + bytes(ip) + udp)
+    rtx, rflags = struct.unpack("!HH", dns_reply[14 + 20 + 8:14 + 20 + 8 + 4])
+    assert rtx == 0x55aa and (rflags & 0x0f) == 3, f"unexpected localhost DNS reply: {rtx:#x} {rflags:#x}"
+
+    # 3. Closing QEMU stream socket causes helper to exit cleanly
+    s.close()
+    assert proc.wait(timeout=5) == 0, f"helper exited with {proc.returncode}"
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=5)
+PY
+
 python3 -I -c 'import plistlib, sys; assert plistlib.load(open(sys.argv[1], "rb")) == {
     "CFBundleExecutable": "omarchy-vm-helper", "CFBundlePackageType": "BNDL",
     "LSUIElement": True, "NSHighResolutionCapable": True}' "$contents/Info.plist" ||
@@ -85,8 +180,9 @@ grep -aq "$service" "$resources/network/omarchy-network-client" &&
   ! grep -aq 'dev[.]tryomarchy[.]network' "$resources/network/omarchy-network-client" ||
   fail "the kit's networking client does not ask for the kit's service"
 
-for file in runtime/bin/"Try Omarchy" runtime/bin/zstd scripts/run-qemu-gpu.sh firmware/edk2-aarch64-code.fd \
-  guest/factory.json guest/download.json guest/packages.txt guest/SHA256SUMS TryOmarchy.icns; do
+for file in runtime/bin/"Try Omarchy" runtime/bin/"Try Omarchy Lockdown" runtime/bin/omarchy-isolated-net \
+  runtime/bin/zstd sandbox/qemu-lockdown.sb sandbox/isolated-net.sb scripts/run-qemu-gpu.sh \
+  firmware/edk2-aarch64-code.fd guest/factory.json guest/download.json guest/packages.txt guest/SHA256SUMS TryOmarchy.icns; do
   [[ -f $resources/$file && ! -L $resources/$file ]] || fail "the kit has no $file"
 done
 shopt -s nullglob
