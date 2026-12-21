@@ -207,10 +207,11 @@ provisioning and at every graphical login, `user-setup` places one loader at
 `~/.local/state/omarchy/toggles/hypr/zz-try-omarchy.lua`. Omarchy loads that
 directory after the user's own configuration on every reload. The loader runs
 `/usr/share/try-omarchy/hyprland.lua`, which the package owns. That file
-hides the guest cursor (Cocoa draws the Mac's) and hides it again whenever a
-window closes, since Omarchy's screensaver shows it as it exits. It also keeps
-the mode in sync with the window through EDID, and applies the pinch and Apple
-keyboard input rules.
+hides the guest cursor on VirGL (Cocoa draws the Mac's). It hides it again when
+a window closes or a Hyprland configuration change reveals it, including when
+Omarchy locks while the screensaver is running. It also keeps the mode in sync
+with the window through EDID, and applies the pinch and Apple keyboard input
+rules.
 
 The session's `environment.d` sets `AQ_NO_ATOMIC=1`, so Hyprland's Aquamarine
 backend drives virtio-gpu through the legacy DRM interface. Its atomic commits
