@@ -13,6 +13,9 @@
 #define DNS_PROXY_MAX_UDP_PAYLOAD 1450
 #define DNS_PROXY_MAX_TCP_PAYLOAD 16384
 #define DNS_PROXY_MAX_TCP_SESSIONS 16
+#define DNS_PROXY_TCP_GUEST_BUF 4096
+#define DNS_PROXY_TCP_MAX_QUERIES 64
+#define DNS_PROXY_TCP_IDLE_TIMEOUT_NS (10000ULL * 1000000ULL)
 #define DNS_PROXY_ATTEMPT_TIMEOUT_NS (1500ULL * 1000000ULL)
 #define DNS_PROXY_TIMEOUT_NS (3000ULL * 1000000ULL)
 
@@ -69,15 +72,19 @@ enum dns_tcp_state {
 struct dns_tcp_session {
     enum dns_tcp_state state;
     bool udp_upgrade;
+    bool guest_eof;
     int guest_fd;
     int upstream_fd;
     uint64_t created_ns;
     uint64_t attempt_ns;
+    uint64_t idle_since_ns;
+    uint32_t queries_served;
     size_t resolver_index;
     uint16_t guest_txid;
     uint16_t upstream_txid;
+    uint8_t guest_rx_buf[DNS_PROXY_TCP_GUEST_BUF];
+    size_t guest_rx_len;
     uint8_t query_buf[2 + DNS_PROXY_MAX_UDP_PAYLOAD];
-    size_t query_got;
     size_t query_need;
     size_t query_sent;
     size_t question_end;

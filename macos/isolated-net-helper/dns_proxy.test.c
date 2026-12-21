@@ -365,6 +365,63 @@ static size_t build_large_response(uint8_t *out, const uint8_t *q, size_t qlen,
     return pos;
 }
 
+static size_t recv_tcp_dns_frame(int fd, uint8_t *out, size_t cap) {
+    size_t got = 0;
+    while (got < 2) {
+        ssize_t n = recv(fd, out + got, 2 - got, 0);
+        assert(n > 0);
+        got += (size_t)n;
+    }
+    uint16_t plen = (uint16_t)(((uint16_t)out[0] << 8) | out[1]);
+    assert((size_t)2 + plen <= cap);
+    while (got < (size_t)2 + plen) {
+        ssize_t n = recv(fd, out + got, (2 + plen) - got, 0);
+        assert(n > 0);
+        got += (size_t)n;
+    }
+    return got;
+}
+
+static void drive_tcp_upstream_reply(struct dns_proxy *proxy, size_t slot, int srv,
+                                     const struct egress_host_nets *nets, uint64_t now_ns,
+                                     const uint8_t *resp_template, size_t resp_len) {
+    assert(proxy->tcp_sessions[slot].state == DNS_TCP_UPSTREAM_IO);
+    int conn = accept(srv, NULL, NULL);
+    assert(conn >= 0);
+    struct pollfd pfd = {.fd = proxy->tcp_sessions[slot].upstream_fd, .events = POLLOUT};
+    assert(poll(&pfd, 1, 2000) == 1);
+    dns_proxy_tcp_handle_upstream(proxy, slot, now_ns, nets, NULL, NULL);
+
+    uint8_t up_in[2 + 512];
+    size_t ugot = recv_tcp_dns_frame(conn, up_in, sizeof(up_in));
+    assert(ugot >= 14);
+    uint16_t up_txid = (uint16_t)((up_in[2] << 8) | up_in[3]);
+
+    uint8_t up_resp[2 + 4096];
+    assert(resp_len <= 4096);
+    memcpy(up_resp + 2, resp_template, resp_len);
+    up_resp[2] = (uint8_t)(up_txid >> 8);
+    up_resp[3] = (uint8_t)(up_txid & 0xffU);
+    up_resp[0] = (uint8_t)(resp_len >> 8);
+    up_resp[1] = (uint8_t)(resp_len & 0xffU);
+    assert(send(conn, up_resp, 2 + resp_len, 0) == (ssize_t)(2 + resp_len));
+    close(conn);
+
+    for (int spin = 0; spin < 50 &&
+         (proxy->tcp_sessions[slot].state == DNS_TCP_UPSTREAM_IO ||
+          proxy->tcp_sessions[slot].state == DNS_TCP_WRITE_GUEST); ++spin) {
+        if (proxy->tcp_sessions[slot].state == DNS_TCP_UPSTREAM_IO) {
+            struct pollfd upfd = {.fd = proxy->tcp_sessions[slot].upstream_fd, .events = POLLIN};
+            (void)poll(&upfd, 1, 500);
+            dns_proxy_tcp_handle_upstream(proxy, slot, now_ns, nets, NULL, NULL);
+            break;
+        }
+        if (proxy->tcp_sessions[slot].state == DNS_TCP_WRITE_GUEST) {
+            dns_proxy_tcp_handle_guest(proxy, slot, now_ns, nets);
+        }
+    }
+}
+
 static void test_large_tcp_dns_and_tc_upgrade(void) {
     struct egress_host_nets nets;
     egress_host_nets_init(&nets);
@@ -413,7 +470,7 @@ static void test_large_tcp_dns_and_tc_upgrade(void) {
     proxy->resolvers[0].addrlen = sizeof(sin);
     proxy->resolvers_loaded_ns = 1000;
 
-    /* 2a. Localhost over TCP -> NXDOMAIN immediately */
+    /* 2a. Localhost over TCP -> NXDOMAIN immediately, keeps TCP open until guest closes */
     int sp[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
     assert(dns_proxy_accept_tcp(proxy, sp[0], 1000));
@@ -424,12 +481,15 @@ static void test_large_tcp_dns_and_tc_upgrade(void) {
     memcpy(wire + 2, lq, lqlen);
     assert(send(sp[1], wire, 2 + lqlen, 0) == (ssize_t)(2 + lqlen));
     dns_proxy_tcp_handle_guest(proxy, 0, 1000, &nets);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
     uint8_t rbuf[512];
-    ssize_t rn = recv(sp[1], rbuf, sizeof(rbuf), 0);
+    size_t rn = recv_tcp_dns_frame(sp[1], rbuf, sizeof(rbuf));
     assert(rn >= 14);
     assert(rbuf[2] == 0x33 && rbuf[3] == 0x44);
     assert((rbuf[5] & 0x0f) == 3 /* NXDOMAIN */);
     close(sp[1]);
+    dns_proxy_tcp_handle_guest(proxy, 0, 1000, &nets);
+    assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
 
     /* 2b. Large (> 2 KiB) public answer & large rebinding answer through TCP proxy */
     for (int test_bad = 0; test_bad < 2; ++test_bad) {
@@ -440,50 +500,13 @@ static void test_large_tcp_dns_and_tc_upgrade(void) {
         memcpy(qwire + 2, q, qlen);
         assert(send(sp[1], qwire, 2 + qlen, 0) == (ssize_t)(2 + qlen));
         dns_proxy_tcp_handle_guest(proxy, 0, 2000, &nets);
-        assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
+        drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2000,
+                                 test_bad ? large_bad : large_ok,
+                                 test_bad ? bad_len : ok_len);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
 
-        int conn = accept(srv, NULL, NULL);
-        assert(conn >= 0);
-        /* Wait for non-blocking connect to complete, then drive upstream write */
-        struct pollfd pfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLOUT};
-        assert(poll(&pfd, 1, 2000) == 1);
-        dns_proxy_tcp_handle_upstream(proxy, 0, 2000, &nets, NULL, NULL);
-        uint8_t up_in[512];
-        size_t ugot = 0;
-        while (ugot < 2 + qlen) {
-            ssize_t n = recv(conn, up_in + ugot, (2 + qlen) - ugot, 0);
-            assert(n > 0);
-            ugot += (size_t)n;
-        }
-        uint16_t up_txid = (uint16_t)((up_in[2] << 8) | up_in[3]);
-
-        uint8_t up_resp[2 + 4096];
-        size_t rlen = test_bad ? bad_len : ok_len;
-        memcpy(up_resp + 2, test_bad ? large_bad : large_ok, rlen);
-        up_resp[2] = (uint8_t)(up_txid >> 8);
-        up_resp[3] = (uint8_t)(up_txid & 0xffU);
-        up_resp[0] = (uint8_t)(rlen >> 8);
-        up_resp[1] = (uint8_t)(rlen & 0xffU);
-        assert(send(conn, up_resp, 2 + rlen, 0) == (ssize_t)(2 + rlen));
-        close(conn);
-
-        for (int spin = 0; spin < 50 && proxy->tcp_sessions[0].state != DNS_TCP_INACTIVE; ++spin) {
-            if (proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO) {
-                struct pollfd upfd = {.fd = proxy->tcp_sessions[0].upstream_fd, .events = POLLIN};
-                (void)poll(&upfd, 1, 500);
-                dns_proxy_tcp_handle_upstream(proxy, 0, 2000, &nets, NULL, NULL);
-            }
-            if (proxy->tcp_sessions[0].state == DNS_TCP_WRITE_GUEST) {
-                dns_proxy_tcp_handle_guest(proxy, 0, 2000, &nets);
-            }
-        }
         uint8_t g_out[4096];
-        size_t g_got = 0;
-        for (;;) {
-            ssize_t n = recv(sp[1], g_out + g_got, sizeof(g_out) - g_got, 0);
-            if (n <= 0) break;
-            g_got += (size_t)n;
-        }
+        size_t g_got = recv_tcp_dns_frame(sp[1], g_out, sizeof(g_out));
         assert(g_got >= 14);
         assert(g_out[2] == 0x88 && g_out[3] == 0x11);
         if (test_bad) {
@@ -492,6 +515,135 @@ static void test_large_tcp_dns_and_tc_upgrade(void) {
             assert((g_out[5] & 0x0f) == 0 /* NOERROR */);
             assert(g_got == 2 + ok_len);
         }
+        close(sp[1]);
+        dns_proxy_tcp_handle_guest(proxy, 0, 2000, &nets);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
+    }
+
+    /* 2c. Two pipelined queries (A + AAAA) sent in a SINGLE write() + SHUT_WR on one TCP connection */
+    {
+        uint8_t qa[512], qaaaa[512];
+        size_t qa_len = build_query(qa, 0x1111, "example.com", 1, 1);
+        size_t qaaaa_len = build_query(qaaaa, 0x2222, "example.com", 28, 1);
+        uint8_t ra[512], raaaa[512];
+        uint8_t pub6[16];
+        assert(inet_pton(AF_INET6, "2606:4700:4700::1111", pub6) == 1);
+        size_t ra_len = build_response_with_rr(ra, qa, qa_len, 1, pub4, 4, false);
+        size_t raaaa_len = build_response_with_rr(raaaa, qaaaa, qaaaa_len, 28, pub6, 16, false);
+
+        uint8_t pipelined[4 + 1024];
+        size_t plen = 0;
+        pipelined[plen++] = (uint8_t)(qa_len >> 8);
+        pipelined[plen++] = (uint8_t)(qa_len & 0xffU);
+        memcpy(pipelined + plen, qa, qa_len); plen += qa_len;
+        pipelined[plen++] = (uint8_t)(qaaaa_len >> 8);
+        pipelined[plen++] = (uint8_t)(qaaaa_len & 0xffU);
+        memcpy(pipelined + plen, qaaaa, qaaaa_len); plen += qaaaa_len;
+
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        assert(dns_proxy_accept_tcp(proxy, sp[0], 2500));
+        assert(send(sp[1], pipelined, plen, 0) == (ssize_t)plen);
+        assert(shutdown(sp[1], SHUT_WR) == 0);
+
+        /* First recv reads BOTH queries + EOF; starts query 1 immediately */
+        dns_proxy_tcp_handle_guest(proxy, 0, 2500, &nets);
+        assert(proxy->tcp_sessions[0].guest_eof);
+        assert(proxy->tcp_sessions[0].guest_rx_len == 2 + qaaaa_len);
+
+        /* Completing query 1 flushes reply 1 AND immediately starts pipelined query 2! */
+        drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2500, ra, ra_len);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_UPSTREAM_IO);
+        assert(proxy->tcp_sessions[0].guest_rx_len == 0);
+
+        /* Completing query 2 flushes reply 2 AND closes session cleanly (guest_eof && rx_len == 0) */
+        drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2500, raaaa, raaaa_len);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
+
+        uint8_t g1[512], g2[512];
+        size_t n1 = recv_tcp_dns_frame(sp[1], g1, sizeof(g1));
+        size_t n2 = recv_tcp_dns_frame(sp[1], g2, sizeof(g2));
+        assert(n1 == 2 + ra_len && g1[2] == 0x11 && g1[3] == 0x11 && (g1[5] & 0x0f) == 0);
+        assert(n2 == 2 + raaaa_len && g2[2] == 0x22 && g2[3] == 0x22 && (g2[5] & 0x0f) == 0);
+        uint8_t eof_byte;
+        assert(recv(sp[1], &eof_byte, 1, 0) == 0);
+        close(sp[1]);
+    }
+
+    /* 2d. Sequential queries on one persistent TCP connection:
+     *     localhost (NXDOMAIN) -> public A (NOERROR) -> rebind A (REFUSED) -> public AAAA (NOERROR)
+     *     followed by idle timeout closing the connection cleanly. */
+    {
+        uint8_t qa[512], qrebind[512], qaaaa[512];
+        size_t qa_len = build_query(qa, 0x4101, "example.com", 1, 1);
+        size_t qreb_len = build_query(qrebind, 0x4102, "rebind.example.com", 1, 1);
+        size_t qaaaa_len = build_query(qaaaa, 0x4103, "example.com", 28, 1);
+        uint8_t ra[512], rreb[512], raaaa[512];
+        uint8_t pub6[16];
+        assert(inet_pton(AF_INET6, "2606:4700:4700::1111", pub6) == 1);
+        size_t ra_len = build_response_with_rr(ra, qa, qa_len, 1, pub4, 4, false);
+        size_t rreb_len = build_response_with_rr(rreb, qrebind, qreb_len, 1, priv4, 4, false);
+        size_t raaaa_len = build_response_with_rr(raaaa, qaaaa, qaaaa_len, 28, pub6, 16, false);
+
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        assert(dns_proxy_accept_tcp(proxy, sp[0], 2600));
+
+        /* Query 1: localhost -> NXDOMAIN */
+        assert(send(sp[1], wire, 2 + lqlen, 0) == (ssize_t)(2 + lqlen));
+        dns_proxy_tcp_handle_guest(proxy, 0, 2600, &nets);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
+        size_t gn = recv_tcp_dns_frame(sp[1], rbuf, sizeof(rbuf));
+        assert(gn >= 14 && rbuf[2] == 0x33 && rbuf[3] == 0x44 && (rbuf[5] & 0x0f) == 3);
+
+        /* Query 2: public A -> NOERROR */
+        uint8_t w2[2 + 512];
+        w2[0] = (uint8_t)(qa_len >> 8); w2[1] = (uint8_t)(qa_len & 0xffU);
+        memcpy(w2 + 2, qa, qa_len);
+        assert(send(sp[1], w2, 2 + qa_len, 0) == (ssize_t)(2 + qa_len));
+        dns_proxy_tcp_handle_guest(proxy, 0, 2700, &nets);
+        drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2700, ra, ra_len);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
+        gn = recv_tcp_dns_frame(sp[1], rbuf, sizeof(rbuf));
+        assert(gn == 2 + ra_len && rbuf[2] == 0x41 && rbuf[3] == 0x01 && (rbuf[5] & 0x0f) == 0);
+
+        /* Query 3: rebinding 127.0.0.1 -> REFUSED (connection stays alive!) */
+        w2[0] = (uint8_t)(qreb_len >> 8); w2[1] = (uint8_t)(qreb_len & 0xffU);
+        memcpy(w2 + 2, qrebind, qreb_len);
+        assert(send(sp[1], w2, 2 + qreb_len, 0) == (ssize_t)(2 + qreb_len));
+        dns_proxy_tcp_handle_guest(proxy, 0, 2800, &nets);
+        drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2800, rreb, rreb_len);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
+        gn = recv_tcp_dns_frame(sp[1], rbuf, sizeof(rbuf));
+        assert(gn >= 14 && rbuf[2] == 0x41 && rbuf[3] == 0x02 && (rbuf[5] & 0x0f) == 5);
+
+        /* Query 4: public AAAA -> NOERROR */
+        w2[0] = (uint8_t)(qaaaa_len >> 8); w2[1] = (uint8_t)(qaaaa_len & 0xffU);
+        memcpy(w2 + 2, qaaaa, qaaaa_len);
+        assert(send(sp[1], w2, 2 + qaaaa_len, 0) == (ssize_t)(2 + qaaaa_len));
+        dns_proxy_tcp_handle_guest(proxy, 0, 2900, &nets);
+        drive_tcp_upstream_reply(proxy, 0, srv, &nets, 2900, raaaa, raaaa_len);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
+        gn = recv_tcp_dns_frame(sp[1], rbuf, sizeof(rbuf));
+        assert(gn == 2 + raaaa_len && rbuf[2] == 0x41 && rbuf[3] == 0x03 && (rbuf[5] & 0x0f) == 0);
+
+        /* Idle timeout closes persistent connection cleanly */
+        dns_proxy_tick(proxy, 2900 + DNS_PROXY_TCP_IDLE_TIMEOUT_NS - 1, NULL, NULL);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_READ_GUEST);
+        dns_proxy_tick(proxy, 2900 + DNS_PROXY_TCP_IDLE_TIMEOUT_NS, NULL, NULL);
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
+        close(sp[1]);
+    }
+
+    /* 2e. Per-connection query cap (DNS_PROXY_TCP_MAX_QUERIES) closes cleanly after cap */
+    {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        assert(dns_proxy_accept_tcp(proxy, sp[0], 2950));
+        for (uint32_t i = 0; i < DNS_PROXY_TCP_MAX_QUERIES; ++i) {
+            assert(send(sp[1], wire, 2 + lqlen, 0) == (ssize_t)(2 + lqlen));
+            dns_proxy_tcp_handle_guest(proxy, 0, 2950, &nets);
+            size_t gn = recv_tcp_dns_frame(sp[1], rbuf, sizeof(rbuf));
+            assert(gn >= 14 && (rbuf[5] & 0x0f) == 3);
+        }
+        assert(proxy->tcp_sessions[0].state == DNS_TCP_INACTIVE);
         close(sp[1]);
     }
 

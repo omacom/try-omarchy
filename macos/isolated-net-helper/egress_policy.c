@@ -470,13 +470,25 @@ enum egress_frame_action egress_classify_guest_frame(const uint8_t *frame, size_
         uint8_t next_hdr = ip6[6];
         const uint8_t *dst = ip6 + 24;
 
-        /* Virtual IPv6 DNS server fec0::3: allow only UDP/53 to our DNS proxy. */
+        /* Virtual IPv6 DNS server fec0::3: allow unfragmented UDP/53 to our DNS proxy,
+         * unfragmented TCP/53 to libslirp's Unix-forwarded filtered TCP DNS proxy,
+         * and unicast NDP NS/NA (135/136) for neighbor reachability. */
         if (ipv6_is_virtual_dns(dst)) {
-            if (next_hdr != IPPROTO_UDP || payload_len < 8) {
-                return EGRESS_FRAME_DROP;
+            if (next_hdr == IPPROTO_UDP && payload_len >= 8) {
+                uint16_t dst_port = read_be16(ip6 + 42);
+                return dst_port == 53 ? EGRESS_FRAME_DNS_PROXY : EGRESS_FRAME_DROP;
             }
-            uint16_t dst_port = read_be16(ip6 + 42);
-            return dst_port == 53 ? EGRESS_FRAME_DNS_PROXY : EGRESS_FRAME_DROP;
+            if (next_hdr == IPPROTO_TCP && payload_len >= 20) {
+                uint16_t dst_port = read_be16(ip6 + 42);
+                return dst_port == 53 ? EGRESS_FRAME_ALLOW_SLIRP : EGRESS_FRAME_DROP;
+            }
+            if (next_hdr == IPPROTO_ICMPV6 && payload_len >= 8) {
+                uint8_t icmp6_type = ip6[40];
+                return (icmp6_type == 135 || icmp6_type == 136)
+                    ? EGRESS_FRAME_ALLOW_SLIRP
+                    : EGRESS_FRAME_DROP;
+            }
+            return EGRESS_FRAME_DROP;
         }
 
         /* Allow NDP (RS/NS/NA) to virtual router and solicited-node multicast. */

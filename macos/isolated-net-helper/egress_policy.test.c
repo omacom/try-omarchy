@@ -281,7 +281,19 @@ static void test_frame_classification(void) {
     /* IPv6 virtual & public checks */
     len = build_ipv6_frame(buf, IPPROTO_UDP, "fec0::3", 40000, 53, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DNS_PROXY);
+    len = build_ipv6_frame(buf, IPPROTO_TCP, "fec0::3", 40000, 53, 0);
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_ALLOW_SLIRP);
+    len = build_ipv6_frame(buf, 44 /* Fragment Header */, "fec0::3", 40000, 53, 0);
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
+    len = build_ipv6_frame(buf, IPPROTO_UDP, "fec0::3", 40000, 80, 0);
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
     len = build_ipv6_frame(buf, IPPROTO_TCP, "fec0::3", 40000, 80, 0);
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
+    len = build_ipv6_frame(buf, IPPROTO_ICMPV6, "fec0::3", 0, 0, 135); /* unicast NUD NS */
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_ALLOW_SLIRP);
+    len = build_ipv6_frame(buf, IPPROTO_ICMPV6, "fec0::3", 0, 0, 128); /* Echo blocked */
+    assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
+    len = build_ipv6_frame(buf, IPPROTO_TCP, "fec0::2", 40000, 53, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);
     len = build_ipv6_frame(buf, IPPROTO_TCP, "fec0::2", 40000, 80, 0);
     assert(egress_classify_guest_frame(buf, len, &nets) == EGRESS_FRAME_DROP);

@@ -515,7 +515,8 @@ int main(int argc, char **argv) {
 
     st->dns_tcp_listen_fd = bind_unix_listener(st->dns_tcp_path, DNS_PROXY_MAX_TCP_SESSIONS);
     if (st->dns_tcp_listen_fd < 0 ||
-        slirp_add_unix(st->slirp, st->dns_tcp_path, &cfg.vnameserver, 53) != 0) {
+        slirp_add_unix(st->slirp, st->dns_tcp_path, &cfg.vnameserver, 53) != 0 ||
+        slirp_add_unix6(st->slirp, st->dns_tcp_path, &cfg.vnameserver6, 53) != 0) {
         fprintf(stderr, "[isolated-net] failed to initialize filtered DNS-over-TCP socket\n");
         if (st->dns_tcp_listen_fd >= 0) close(st->dns_tcp_listen_fd);
         unlink(st->dns_tcp_path);
@@ -543,6 +544,12 @@ int main(int argc, char **argv) {
         uint64_t now = monotonic_ns();
         egress_host_nets_maybe_refresh(&st->host_nets, now, HOST_NETS_REFRESH_NS);
         dns_proxy_tick(&st->dns, now, queue_frame_to_qemu, st);
+        for (size_t i = 0; i < DNS_PROXY_MAX_TCP_SESSIONS; ++i) {
+            const struct dns_tcp_session *s = &st->dns.tcp_sessions[i];
+            if (s->state == DNS_TCP_READ_GUEST && (s->guest_rx_len > 0 || s->guest_eof)) {
+                dns_proxy_tcp_handle_guest(&st->dns, i, now, &st->host_nets);
+            }
+        }
         run_timers(st, now);
 
         st->pollfd_count = 0;
