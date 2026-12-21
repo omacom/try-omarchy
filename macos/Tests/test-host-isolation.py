@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build patched libslirp and run the host-isolation packet tests."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import urllib.parse
 import urllib.request
 
 NATIVE = Path(__file__).resolve().parents[1]
@@ -27,6 +29,17 @@ SLIRP_PATCHES = (
     "libslirp-ipv4-udp-translation.patch",
     "libslirp-darwin-async-close.patch",
     "libslirp-host-isolation.patch",
+)
+BOTTLES = (
+    ("glib", "glib--2.88.3.arm64_sequoia.bottle.1.tar.gz",
+     "ca168ac34920f6ee13187d8e88af7d55c50b582fa78a5511e15fe9dd875e8b40",
+     "glib/2.88.3"),
+    ("gettext", "gettext--1.0.arm64_sequoia.bottle.1.tar.gz",
+     "dde3cd0db0d7549fadf762b901f8c548dae99e3c592a6e6d41f60e1436253e5e",
+     "gettext/1.0"),
+    ("pcre2", "pcre2--10.47_1.arm64_sequoia.bottle.tar.gz",
+     "bef2e718b92e5e819a51723157e60eceb76acc4efb0894a10c315cd36abca13c",
+     "pcre2/10.47_1"),
 )
 
 
@@ -51,30 +64,84 @@ def added_file(name):
     return "".join(result)
 
 
-def obtain_slirp_archive(directory):
-    cached = DOWNLOADS / SLIRP_ARCHIVE
-    target = Path(directory) / SLIRP_ARCHIVE
-    if cached.is_file() and sha256(cached) == SLIRP_SHA256:
+def obtain_cached(name, expected, directory, fetch):
+    cached = DOWNLOADS / name
+    target = Path(directory) / name
+    if cached.is_file() and sha256(cached) == expected:
         shutil.copy2(cached, target)
         return target
-    urllib.request.urlretrieve(SLIRP_URL, target)
-    if sha256(target) != SLIRP_SHA256:
-        raise AssertionError("libslirp source checksum mismatch")
+    fetch(target)
+    if sha256(target) != expected:
+        raise AssertionError(f"{name} checksum mismatch")
     return target
 
 
-def glib_flags():
-    pkg = subprocess.run(
-        ["pkg-config", "--cflags", "--libs", "glib-2.0"],
-        check=False, capture_output=True, text=True,
-    )
-    if pkg.returncode == 0 and pkg.stdout.strip():
-        libdir = subprocess.run(
-            ["pkg-config", "--variable=libdir", "glib-2.0"],
-            check=True, capture_output=True, text=True,
-        ).stdout.strip()
-        return pkg.stdout.split(), libdir
-    raise AssertionError("glib-2.0 is required to run the host-isolation packet tests")
+def obtain_slirp_archive(directory):
+    def fetch(target):
+        urllib.request.urlretrieve(SLIRP_URL, target)
+
+    return obtain_cached(SLIRP_ARCHIVE, SLIRP_SHA256, directory, fetch)
+
+
+def obtain_bottle(formula, name, expected, directory):
+    def fetch(target):
+        query = urllib.parse.urlencode({
+            "service": "ghcr.io",
+            "scope": f"repository:homebrew/core/{formula}:pull",
+        })
+        with urllib.request.urlopen(f"https://ghcr.io/token?{query}") as response:
+            token = json.load(response)["token"]
+        request = urllib.request.Request(
+            f"https://ghcr.io/v2/homebrew/core/{formula}/blobs/sha256:{expected}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(request) as response, open(target, "wb") as out:
+            shutil.copyfileobj(response, out)
+
+    return obtain_cached(name, expected, directory, fetch)
+
+
+def relocate(dylib, replacements):
+    subprocess.run(["install_name_tool", "-id", str(dylib), str(dylib)],
+                   check=True, stderr=subprocess.DEVNULL)
+    for old, new in replacements:
+        subprocess.run(["install_name_tool", "-change", old, str(new), str(dylib)],
+                       check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(dylib)],
+                   check=True, stderr=subprocess.DEVNULL)
+
+
+def supply_glib(directory):
+    root = Path(directory)
+    root.mkdir()
+    paths = {}
+    for formula, name, expected, prefix in BOTTLES:
+        archive = obtain_bottle(formula, name, expected, root)
+        with tarfile.open(archive) as tar:
+            tar.extractall(root)
+        paths[formula] = root / prefix
+    glib = paths["glib"]
+    gettext = paths["gettext"]
+    pcre2 = paths["pcre2"]
+    relocate(gettext / "lib/libintl.8.dylib", ())
+    relocate(pcre2 / "lib/libpcre2-8.0.dylib", ())
+    relocate(glib / "lib/libglib-2.0.0.dylib", (
+        ("@@HOMEBREW_PREFIX@@/opt/gettext/lib/libintl.8.dylib",
+         gettext / "lib/libintl.8.dylib"),
+        ("@@HOMEBREW_PREFIX@@/opt/pcre2/lib/libpcre2-8.0.dylib",
+         pcre2 / "lib/libpcre2-8.0.dylib"),
+    ))
+    cflags = [
+        f"-I{glib / 'include/glib-2.0'}",
+        f"-I{glib / 'lib/glib-2.0/include'}",
+        f"-I{pcre2 / 'include'}",
+        f"-I{gettext / 'include'}",
+        f"-L{glib / 'lib'}", "-lglib-2.0",
+        f"-L{gettext / 'lib'}", "-lintl",
+        f"-L{pcre2 / 'lib'}", "-lpcre2-8",
+    ]
+    libdirs = [glib / "lib", gettext / "lib", pcre2 / "lib"]
+    return cflags, libdirs
 
 
 class HostIsolationPatchTests(unittest.TestCase):
@@ -103,9 +170,9 @@ class HostIsolationPatchTests(unittest.TestCase):
         self.assertIn("virtual nameserver DNS was blocked", source)
         self.assertIn("host forward did not reach the guest", source)
 
-        glib_cflags, glib_libdir = glib_flags()
         with tempfile.TemporaryDirectory(prefix="omarchy-host-isolation-") as temporary:
             root = Path(temporary)
+            glib_cflags, glib_libdirs = supply_glib(root / "bottles")
             archive = obtain_slirp_archive(root)
             with tarfile.open(archive) as tar:
                 tar.extractall(root)
@@ -146,7 +213,9 @@ class HostIsolationPatchTests(unittest.TestCase):
                 check=True,
             )
             env = os.environ.copy()
-            env["DYLD_LIBRARY_PATH"] = f"{root}:{glib_libdir}"
+            env["DYLD_LIBRARY_PATH"] = ":".join(
+                [str(root), *(str(path) for path in glib_libdirs)]
+            )
             subprocess.run([str(binary)], check=True, env=env)
 
 
