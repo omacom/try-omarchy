@@ -19,6 +19,7 @@ struct LauncherActions {
     var configureNetwork: () -> Void = {}
     var configurePortForwarding: () -> Void = {}
     var configureResources: () -> Void = {}
+    var setVideoAcceleration: (Bool) -> Void = { _ in }
     var manageStorage: () -> Void = {}
     var openStorageLocation: () -> Void = {}
     var setImmersive: (Bool) -> Void = { _ in }
@@ -751,6 +752,20 @@ private struct VirtualMachineSection: View {
                     .disabled(!state.settingsEnabled)
             }
 
+            SettingRow(
+                icon: SettingIcon("film", .indigo),
+                title: "Video Acceleration",
+                badge: "Beta",
+                detail: [StartMenuPresentation.videoAccelerationDetail(isEnabled: state.videoAcceleration)]
+            ) {
+                LauncherSwitch(
+                    "Video Acceleration",
+                    isOn: state.videoAcceleration,
+                    set: actions.setVideoAcceleration
+                )
+                .disabled(!state.settingsEnabled)
+            }
+
             if let storage = state.storage {
                 SettingRow(
                     icon: SettingIcon(storage.isExternal ? "externaldrive.fill" : "internaldrive.fill", .gray),
@@ -784,7 +799,7 @@ private struct VirtualMachineSection: View {
                 }
             }
         } footer: {
-            SectionNote("Resource changes apply the next time Omarchy starts. Omarchy updates itself inside the VM with omarchy update.")
+            SectionNote("Changes apply the next time Omarchy starts. Omarchy updates itself inside the VM with omarchy update.")
         }
     }
 }

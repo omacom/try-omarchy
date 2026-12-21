@@ -252,4 +252,12 @@ struct StartMenuPresentationTests {
             == "Full Screen stays below the notch, like other Mac apps.")
     }
 
+    @Test("video acceleration guidance distinguishes VideoToolbox and CPU codecs")
+    func videoAccelerationGuidance() {
+        #expect(StartMenuPresentation.videoAccelerationDetail(isEnabled: true)
+            == "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding.")
+        #expect(StartMenuPresentation.videoAccelerationDetail(isEnabled: false)
+            == "Video decoding and encoding use the CPU.")
+    }
+
 }

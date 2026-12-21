@@ -137,8 +137,8 @@ launch_env=(
   OMARCHY_QEMU_GPU_IMMERSIVE=0
 )
 [[ -z $package ]] || launch_env+=(OMARCHY_SHELL_INSTALL_PACKAGE="$package")
-# The VM's size follows the launcher's own settings when they are set.
-for setting in OMARCHY_QEMU_GPU_MEMORY_MIB OMARCHY_QEMU_GPU_CPUS; do
+# The VM's size and optional GPU features follow the launcher's own settings when they are set.
+for setting in OMARCHY_QEMU_GPU_MEMORY_MIB OMARCHY_QEMU_GPU_CPUS OMARCHY_QEMU_GPU_VIDEO; do
   [[ -z ${!setting:-} ]] || launch_env+=("$setting=${!setting}")
 done
 launcher_args=()
@@ -260,7 +260,7 @@ fi
 
 # After the session: the desktop bridges follow graphical-session.target.
 log "Mac integrations"
-guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" 2>&1 | record
+guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "${OMARCHY_QEMU_GPU_VIDEO:-0}" 2>&1 | record
 [[ $(cat "$share/e2e-from-guest.txt" 2>/dev/null) == "$share_token" ]] && pass "the Mac reads what the guest wrote to the share" ||
   miss "the Mac does not see the guest's file in the shared folder"
 # The app pauses QEMU across a Mac sleep and posts the wake after cont; the

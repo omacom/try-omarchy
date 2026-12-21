@@ -99,6 +99,7 @@ struct QEMUGPURuntimeEnvironmentTests {
             VMResourceLaunchConfiguration.cpuEnvironmentKey,
             VMResourceLaunchConfiguration.memoryEnvironmentKey,
             VMResourceLaunchConfiguration.diskEnvironmentKey,
+            VideoAccelerationLaunchConfiguration.environmentKey,
             QEMUGPURuntimeEnvironment.inspectOnlyKey,
             QEMUGPURuntimeEnvironment.dryRunKey,
             QEMUGPURuntimeEnvironment.factoryCacheKey,

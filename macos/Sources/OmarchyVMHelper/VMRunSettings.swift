@@ -20,6 +20,7 @@ struct VMRunLaunchSettings {
         FullscreenLaunchConfiguration.immersiveEnvironmentKey,
         FullscreenLaunchConfiguration.notchEnvironmentKey,
         FullscreenLaunchConfiguration.displaysEnvironmentKey,
+        VideoAccelerationLaunchConfiguration.environmentKey,
         VMResourceLaunchConfiguration.memoryEnvironmentKey,
         VMResourceLaunchConfiguration.cpuEnvironmentKey,
         VMResourceLaunchConfiguration.diskEnvironmentKey,
@@ -117,6 +118,10 @@ struct VMRunLaunchSettings {
         resolved = KeyboardRoutingLaunchConfiguration.make(
             baseEnvironment: resolved,
             preferences: KeyboardRoutingPreferenceStore(storage: stored).load()
+        ).environment
+        resolved = VideoAccelerationLaunchConfiguration.make(
+            baseEnvironment: resolved,
+            preferences: VideoAccelerationPreferenceStore(storage: stored).load()
         ).environment
         if let resources = VMResourcePreferenceStore(storage: stored).load() {
             resolved = VMResourceLaunchConfiguration.make(
@@ -217,6 +222,7 @@ final class VMRunSettingsWindow {
         let networkStore = VMNetworkPreferenceStore(storage: settings)
         let fullscreenStore = FullscreenPreferenceStore(storage: settings)
         let keyboardRoutingStore = KeyboardRoutingPreferenceStore(storage: settings)
+        let videoAccelerationStore = VideoAccelerationPreferenceStore(storage: settings)
         let resourceStore = VMResourcePreferenceStore(storage: settings)
         let limits = VMResourceLimits.current
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
@@ -255,6 +261,7 @@ final class VMRunSettingsWindow {
                 try? VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
                 FullscreenPreferenceStore(storage: settings).save(.defaults)
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
+                VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
             },
             sharedFolderStatus: {
@@ -294,6 +301,10 @@ final class VMRunSettingsWindow {
             resourceLimits: limits,
             minimumDiskGiB: { Self.minimumDiskGiB(stateRoot: stateRoot) },
             saveResources: { resourceStore.save($0) },
+            videoAcceleration: { videoAccelerationStore.load().isEnabled },
+            setVideoAcceleration: { isEnabled in
+                videoAccelerationStore.save(VideoAccelerationPreferences(isEnabled: isEnabled))
+            },
             networkPreferences: { networkStore.load() },
             saveNetworkPreferences: { preferences in
                 do { try networkStore.save(preferences); return nil } catch { return error.localizedDescription }

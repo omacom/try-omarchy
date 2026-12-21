@@ -56,6 +56,10 @@ Set CPU cores, memory and the maximum disk size in **Resources → Configure…*
 - **Memory** defaults to 8 GiB on Macs with 16 GiB or more, and 4 GiB otherwise. At least 4 GiB always stays with macOS. Memory Omarchy isn't using goes back to macOS.
 - **Disk** defaults to 64 GiB. It takes space on the Mac only as Omarchy fills it. You can make it bigger later, but not smaller.
 
+## Video acceleration
+
+Turn on **Virtual Machine → Video Acceleration** (Beta) to use macOS VideoToolbox for H.264 and HEVC decoding and encoding in apps that use VA-API instead of the CPU. Changes apply at the next launch.
+
 ## Starting over
 
 - **Reset settings:** **Virtual Machine → Reset Settings…** returns every setting to its default. The VM is not touched.

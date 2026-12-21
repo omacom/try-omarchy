@@ -95,10 +95,14 @@ multi_display_patch="$native_dir/patches/qemu-cocoa-multi-display.patch"
 guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
 host_shortcuts_patch="$native_dir/patches/qemu-cocoa-host-shortcuts.patch"
 release_key_patch="$native_dir/patches/qemu-cocoa-release-key.patch"
+virgl_video_patch="$native_dir/patches/qemu-virgl-video.patch"
 side_buttons_patch="$native_dir/patches/qemu-cocoa-side-buttons.patch"
 virgl_native_patch="$native_dir/patches/virgl-native-opengl.patch"
 virgl_upload_flush_patch="$native_dir/patches/virgl-ctx0-upload-flush.patch"
 virgl_core_profile_bit_patch="$native_dir/patches/virgl-core-profile-bit.patch"
+virgl_videotoolbox_patch="$native_dir/patches/virgl-videotoolbox.patch"
+virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writemask.patch"
+virgl_2d_view_array_sampler_patch="$native_dir/patches/virgl-2d-view-array-sampler.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
 pinned_bottles="$native_dir/pinned-runtime-bottles.sh"
 
@@ -133,9 +137,13 @@ shared_folder_patch_sha256=41247692501655393ae3a40f56915472ab29b6e89c5173e33db1f
 memory_reclaim_patch_sha256=5d422130996b99145d017d4429df660a07c757388ef7d52cba389766c18b0acf
 mapped_sections_patch_sha256=2991378d565faeaf114bb5948bfa9ad05c39b078e4e1f4c2a674c3283800fab0
 fence_poll_patch_sha256=1ac407bdb617dfc52d004d0ebd0d07641d920f7d3a9756223c6426a207fb1499
+virgl_video_patch_sha256=d7682253994826b551cf840f66f7eca67d24feffde71a7379c9b44a1b8327911
 virgl_native_patch_sha256=692ed73cf88780b4c0e04c56e3cfb21cec761768dea909d755624e07d82fc60c
 virgl_upload_flush_patch_sha256=e5de1617bfeeb2e0ea0fa5cc5c4192f34c896c86efc51e0f68cfa14057afcac0
 virgl_core_profile_bit_patch_sha256=4a701285eaa7c1139167369bd9574d8cbb9ed477c165ec420d5f431f03dc672d
+virgl_videotoolbox_patch_sha256=1bd8c112f066c090c6a99f36ed3db55024969afb1e63028954fc8cf583ab3933
+virgl_tex_swizzle_writemask_patch_sha256=61cf6727b69e9ccd59ecbea41542980052e9ac82bb8acfdc4c096d839f232852
+virgl_2d_view_array_sampler_patch_sha256=2422b4e93420163df8e8e11047b950bbfae58bdd81a73946aff80fb592ae3984
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
 usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa47373b00ae697ec
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
@@ -322,6 +330,14 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing Cocoa host-shortcuts patch: $host_shortcuts_patch"
 [[ -f $release_key_patch && ! -L $release_key_patch ]] || \
   die "missing Cocoa release-key patch: $release_key_patch"
+[[ -f $virgl_video_patch && ! -L $virgl_video_patch ]] || \
+  die "missing VirGL video acceleration patch: $virgl_video_patch"
+[[ -f $virgl_videotoolbox_patch && ! -L $virgl_videotoolbox_patch ]] || \
+  die "missing VideoToolbox video acceleration patch: $virgl_videotoolbox_patch"
+[[ -f $virgl_tex_swizzle_writemask_patch && ! -L $virgl_tex_swizzle_writemask_patch ]] || \
+  die "missing TEX swizzle writemask patch: $virgl_tex_swizzle_writemask_patch"
+[[ -f $virgl_2d_view_array_sampler_patch && ! -L $virgl_2d_view_array_sampler_patch ]] || \
+  die "missing 2D view array sampler patch: $virgl_2d_view_array_sampler_patch"
 [[ -f $side_buttons_patch && ! -L $side_buttons_patch ]] || \
   die "missing Cocoa side-buttons patch: $side_buttons_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
@@ -566,6 +582,8 @@ verify_file_sha "Try Omarchy HVF mapped-sections patch" \
   "$mapped_sections_patch" "$mapped_sections_patch_sha256"
 verify_file_sha "Try Omarchy Darwin GPU fence polling patch" \
   "$fence_poll_patch" "$fence_poll_patch_sha256"
+verify_file_sha "Try Omarchy VirGL video acceleration patch" \
+  "$virgl_video_patch" "$virgl_video_patch_sha256"
 verify_file_sha "Try Omarchy Darwin strchrnul compatibility patch" \
   "$strchrnul_patch" "$strchrnul_patch_sha256"
 verify_file_sha "Try Omarchy USB exact-bus patch" \
@@ -618,6 +636,7 @@ patch -d "$source_dir" -p1 -f -i "$strchrnul_patch"
 patch -d "$source_dir" -p1 -f -i "$memory_reclaim_patch"
 patch -d "$source_dir" -p1 -f -i "$mapped_sections_patch"
 patch -d "$source_dir" -p1 -f -i "$fence_poll_patch"
+patch -d "$source_dir" -p1 -f -i "$virgl_video_patch"
 patch -d "$source_dir" -p1 -f -i "$pinch_patch"
 patch -d "$source_dir" -p1 -f -i "$precise_scroll_patch"
 patch -d "$source_dir" -p1 -f -i "$iso_swap_patch"
@@ -758,6 +777,12 @@ verify_file_sha "Context 0 upload flush patch" "$virgl_upload_flush_patch" "$vir
 patch -d "$virgl_source" -p1 -f -i "$virgl_upload_flush_patch"
 verify_file_sha "Core profile capability bit patch" "$virgl_core_profile_bit_patch" "$virgl_core_profile_bit_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_core_profile_bit_patch"
+verify_file_sha "VideoToolbox video acceleration patch" "$virgl_videotoolbox_patch" "$virgl_videotoolbox_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_videotoolbox_patch"
+verify_file_sha "TEX swizzle writemask patch" "$virgl_tex_swizzle_writemask_patch" "$virgl_tex_swizzle_writemask_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_tex_swizzle_writemask_patch"
+verify_file_sha "2D view array sampler patch" "$virgl_2d_view_array_sampler_patch" "$virgl_2d_view_array_sampler_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_2d_view_array_sampler_patch"
 virgl_build="$virgl_source/build"
 meson="$tool_root/$meson_root/meson.py"
 # Optimize the graphics command path while retaining assertions and diagnostics.
@@ -771,21 +796,29 @@ env MACOSX_DEPLOYMENT_TARGET="$macos_deployment_target" \
   LDFLAGS="-mmacosx-version-min=$macos_deployment_target -Wl,-headerpad_max_install_names" \
   python3 "$meson" setup "$virgl_build" "$virgl_source" \
     --prefix="$virgl_root" --libdir=lib --buildtype=debugoptimized -Db_ndebug=false --wrap-mode=nodownload \
-    -Ddrm-renderers=[] -Dvenus=true -Dtests=false -Dvideo=false -Dtracing=none
+    -Ddrm-renderers=[] -Dvenus=true -Dtests=false -Dvideo=true -Dtracing=none
 "$ninja" ${ninja_jobs[@]+"${ninja_jobs[@]}"} -C "$virgl_build"
 # These test the actual shader generator and blend-state transitions, without a VM.
 env DYLD_LIBRARY_PATH="$private_libraries" \
   python3 "$virgl_tap/tests/run-driver-regressions.py" \
     "$virgl_build" "$work_dir/virgl-regressions" -- \
     "-L$epoxy_root/lib" -lepoxy \
-    -framework Metal -framework CoreFoundation -lobjc \
+    -framework Metal -framework CoreFoundation \
+    -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework OpenGL \
+    -lobjc \
     "-Wl,-rpath,$epoxy_root/lib" "-Wl,-rpath,$angle_root/lib"
 # Probe real format-selection code with controlled GL availability and failures.
-env DYLD_LIBRARY_PATH="$private_libraries" \
+require_vt=${OMARCHY_REQUIRE_VT:-}
+if [[ -z $require_vt && $(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 1) == 0 ]]; then
+  require_vt=1
+fi
+env DYLD_LIBRARY_PATH="$private_libraries" OMARCHY_REQUIRE_VT="${require_vt:-0}" \
   python3 "$native_dir/Tests/virgl/run-regressions.py" \
     "$virgl_build" "$work_dir/virgl-regressions" -- \
     "-L$epoxy_root/lib" -lepoxy \
-    -framework Metal -framework CoreFoundation -lobjc \
+    -framework Metal -framework CoreFoundation \
+    -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework OpenGL \
+    -lobjc \
     "-Wl,-rpath,$epoxy_root/lib" "-Wl,-rpath,$angle_root/lib"
 python3 "$meson" install -C "$virgl_build" --no-rebuild
 require_private_pkg_version virglrenderer 1.3.0

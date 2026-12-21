@@ -246,6 +246,25 @@ struct StartMenuLauncherTests {
         #expect(menu.state.usesAllDisplays)
     }
 
+    @Test("the video acceleration setting is off by default and saves its choice")
+    func videoAccelerationSetting() {
+        _ = NSApplication.shared
+        var videoAcceleration = false
+        let menu = makeMenu(
+            videoAcceleration: { videoAcceleration },
+            setVideoAcceleration: { videoAcceleration = $0 }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(!menu.state.videoAcceleration)
+        menu.actions.setVideoAcceleration(true)
+        #expect(videoAcceleration)
+        #expect(menu.state.videoAcceleration)
+        menu.actions.setVideoAcceleration(false)
+        #expect(!videoAcceleration)
+        #expect(!menu.state.videoAcceleration)
+    }
+
     @Test("turning on all displays turns on immersive mode, which it needs")
     func allDisplaysTurnsOnImmersive() {
         _ = NSApplication.shared
@@ -612,6 +631,7 @@ struct StartMenuLauncherTests {
             resetSettings: { resets += 1 },
             presentSettingsResetConfirmation: { alert, _, decide in
                 shown.append(alert.messageText)
+                #expect(alert.informativeText.contains("Video Acceleration"))
                 decide(confirmed)
             }
         )
@@ -644,6 +664,8 @@ struct StartMenuLauncherTests {
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
         usbState: @escaping () -> USBDeviceMenuState = { .disabled },
         resetSettings: @escaping () -> Void = {},
+        videoAcceleration: @escaping () -> Bool = { false },
+        setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
         networkPreferences: @escaping () -> VMNetworkPreferences = { VMNetworkPreferences() },
         networkService: NetworkServiceControls = .thisApp,
         immersiveMode: @escaping () -> Bool = { true },
@@ -693,6 +715,8 @@ struct StartMenuLauncherTests {
             connectedUSBDevices: { [] },
             saveUSBDevice: { _ in },
             portForwardingStatus: { [] },
+            videoAcceleration: videoAcceleration,
+            setVideoAcceleration: setVideoAcceleration,
             networkPreferences: networkPreferences,
             networkService: networkService,
             immersiveMode: immersiveMode,

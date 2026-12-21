@@ -415,4 +415,10 @@ enum StartMenuPresentation {
         }
         return "Full Screen covers every display, arranged as in System Settings."
     }
+
+    static func videoAccelerationDetail(isEnabled: Bool) -> String {
+        isEnabled
+            ? "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding."
+            : "Video decoding and encoding use the CPU."
+    }
 }
