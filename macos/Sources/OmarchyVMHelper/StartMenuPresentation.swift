@@ -424,10 +424,10 @@ enum StartMenuPresentation {
 
     static func vulkanAccelerationDetail(isEnabled: Bool, unavailableReason: String? = nil) -> String {
         if let unavailableReason {
-            return "\(unavailableReason) Vulkan apps and local GPU compute use the CPU."
+            return unavailableReason
         }
         return isEnabled
             ? "Forwards Vulkan graphics and GPU compute to Apple Silicon via KosmicKrisp."
-            : "Vulkan apps and local GPU compute use the CPU."
+            : "Vulkan GPU acceleration is off."
     }
 }
