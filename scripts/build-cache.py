@@ -147,9 +147,11 @@ def component_files(root: Path, component: str) -> list[Path]:
             root / "macos/pinned-runtime-bottles.sh",
             root / "macos/prepare-qemu-gpu-runtime.sh",
             root / "macos/qemu-hvf.entitlements",
+            root / "macos/qemu-hvf-lockdown.entitlements",
             root / "macos/runtime-files.txt",
             root / "macos/verify-macos-compatibility.sh",
         ]
+        paths.extend(regular_files(root / "macos/isolated-net-helper"))
         paths.extend(regular_files(root / "macos/patches"))
         paths.extend(regular_files(root / "macos/Tests/virgl"))
         return sorted(paths)
@@ -450,6 +452,10 @@ def validate_app(root: Path, previous: dict[str, Any] | None) -> dict[str, Any]:
         app / "Contents/MacOS/omarchy-vm-helper",
         app / "Contents/Resources/TryOmarchy.icns",
         app / "Contents/Resources/runtime/bin/Try Omarchy",
+        app / "Contents/Resources/runtime/bin/Try Omarchy Lockdown",
+        app / "Contents/Resources/runtime/bin/omarchy-isolated-net",
+        app / "Contents/Resources/sandbox/qemu-lockdown.sb",
+        app / "Contents/Resources/sandbox/isolated-net.sb",
         app / "Contents/Resources/guest/factory.json",
         app / f"Contents/Resources/guest/{GUEST_FACTORY_DISK}",
         app / "Contents/Resources/firmware/edk2-aarch64-code.fd",

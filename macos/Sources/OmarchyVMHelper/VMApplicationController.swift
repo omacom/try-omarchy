@@ -57,6 +57,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let fullscreenPreferenceStore: FullscreenPreferenceStore
     private let keyboardRoutingPreferenceStore: KeyboardRoutingPreferenceStore
     private let videoAccelerationPreferenceStore: VideoAccelerationPreferenceStore
+    private let lockdownPreferenceStore: LockdownPreferenceStore
     private let startupPreferenceStore: StartupPreferenceStore
     private let resourcePreferenceStore: VMResourcePreferenceStore
     private let resourceLimits: VMResourceLimits
@@ -67,6 +68,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let bundledMetrics: BundledGuestMetrics?
     private var startMenuWindow: StartMenuWindow?
     private var settingsBridge: NativeSettingsBridge?
+    private var launchedLockdown: LockdownPreferences?
     private let disposableWorkspace = DisposableVMWorkspace()
     private var isDisposable: Bool { initialArguments.first == QEMUGPUStorageOption.ephemeral.rawValue }
     private var settingsReturnApplication: NSRunningApplication?
@@ -130,6 +132,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         self.fullscreenPreferenceStore = FullscreenPreferenceStore(storage: vmSettings)
         self.keyboardRoutingPreferenceStore = KeyboardRoutingPreferenceStore(storage: vmSettings)
         self.videoAccelerationPreferenceStore = VideoAccelerationPreferenceStore(storage: vmSettings)
+        self.lockdownPreferenceStore = LockdownPreferenceStore(storage: vmSettings)
         self.startupPreferenceStore = startupPreferenceStore
         self.resourcePreferenceStore = VMResourcePreferenceStore(storage: vmSettings)
         self.resourceLimits = resourceLimits
@@ -324,6 +327,16 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
                     guard let self else { throw HelperError.io("The VM controller is unavailable.") }
                     return try self.networkIdentityOperation(arguments)
                 }),
+            lockdownPreferences: { [weak self] in
+                self?.lockdownPreferenceStore.load() ?? .defaults
+            },
+            lockdownProblem: { [weak self] in
+                self?.lockdownPreferenceStore.problem()
+            },
+            saveLockdownPreferences: { [weak self] preferences in
+                guard let self else { return "The VM controller is unavailable." }
+                return self.lockdownPreferenceStore.save(preferences)
+            },
             immersiveMode: { [weak self] in
                 self?.fullscreenPreferenceStore.load().isImmersive ?? true
             },
@@ -443,35 +456,43 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             guard accessibilityDecision.allowsLaunch else {
                 throw HelperError.io("accessibility policy unexpectedly prevented launch")
             }
-            let microphoneDecision = MicrophonePreflight.decision()
-            if let warning = microphoneDecision.warning {
-                fputs("[audio] \(warning)\n", stderr)
-            }
-            guard microphoneDecision.allowsLaunch else {
-                throw HelperError.io("microphone policy unexpectedly prevented audio playback")
-            }
             // Switching to the default is an acceptable way to start a VM, so
             // both `.available` and `.switchedToDefault` proceed here.
             guard isDisposable || resolveStorageLocationAvailability() != .cancelled else {
+                launchedLockdown = nil
                 startMenuWindow?.launchDidAbort()
                 return
             }
-            let cameraDecision = CameraPreflight.decision()
-            if let warning = cameraDecision.warning {
-                fputs("[camera] \(warning)\n", stderr)
-            }
-            guard cameraDecision.allowsLaunch else {
-                throw HelperError.io("camera policy unexpectedly prevented launch")
+            let effectiveLockdown = try resolveLockdownPreferences()
+            launchedLockdown = effectiveLockdown
+            if !effectiveLockdown.isEnabled {
+                let microphoneDecision = MicrophonePreflight.decision()
+                if let warning = microphoneDecision.warning {
+                    fputs("[audio] \(warning)\n", stderr)
+                }
+                guard microphoneDecision.allowsLaunch else {
+                    throw HelperError.io("microphone policy unexpectedly prevented audio playback")
+                }
+                let cameraDecision = CameraPreflight.decision()
+                if let warning = cameraDecision.warning {
+                    fputs("[camera] \(warning)\n", stderr)
+                }
+                guard cameraDecision.allowsLaunch else {
+                    throw HelperError.io("camera policy unexpectedly prevented launch")
+                }
             }
             session.start(arguments: launchArguments(), context: { [weak self] in
-                self?.runContext() ?? VMRunSession.LaunchContext(environment: [:], stateRoot: nil,
+                self?.runContext(lockdownOverride: effectiveLockdown) ?? VMRunSession.LaunchContext(environment: [:], stateRoot: nil,
                     storageUnavailableReason: "The VM controller is unavailable.", mayCreateFactoryRoot: false)
             }, beforeLaunch: { [weak self] context in
-                if context.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue {
+                let isLockdown = context.environment[LockdownLaunchConfiguration.environmentKey] == "1"
+                if !isLockdown, context.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue {
                     try NetworkService.prepare()
                     try NetworkService.verifyConnection()
                 }
-                try PortForwardAvailability.validate(self?.childLaunchContext().portForwardMappings ?? [])
+                if !isLockdown {
+                    try PortForwardAvailability.validate(self?.childLaunchContext(lockdownOverride: effectiveLockdown).portForwardMappings ?? [])
+                }
             })
         } catch {
             failLaunch(error)
@@ -525,6 +546,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         fullscreenPreferenceStore.save(.defaults)
         keyboardRoutingPreferenceStore.save(.defaults)
         videoAccelerationPreferenceStore.save(.defaults)
+        lockdownPreferenceStore.save(.defaults)
         resourcePreferenceStore.clear()
         if let root = startupPreferenceRoot() {
             try? startupPreferenceStore.save(false, storageRoot: root)
@@ -561,8 +583,20 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         let storageUnavailableReason: String?
     }
 
-    private func runContext() -> VMRunSession.LaunchContext {
-        let context = childLaunchContext()
+    private func resolveLockdownPreferences() throws -> LockdownPreferences {
+        switch LockdownPreferences.resolve(
+            stored: lockdownPreferenceStore.loadResult(),
+            environment: baseEnvironment
+        ) {
+        case .success(let preferences):
+            return preferences
+        case .failure(let error):
+            throw HelperError.io(error.message)
+        }
+    }
+
+    private func runContext(lockdownOverride: LockdownPreferences? = nil) -> VMRunSession.LaunchContext {
+        let context = childLaunchContext(lockdownOverride: lockdownOverride)
         return VMRunSession.LaunchContext(
             environment: context.environment,
             stateRoot: context.stateRoot,
@@ -622,7 +656,10 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     /// context is shared with Reset, and a reset that only wipes the VM disk
     /// should never fail because an unrelated port mapping is unavailable.
     /// `launch()` validates the composed mappings itself, after calling this.
-    private func childLaunchContext(forReset: Bool = false) -> ChildLaunchContext {
+    private func childLaunchContext(
+        forReset: Bool = false,
+        lockdownOverride: LockdownPreferences? = nil
+    ) -> ChildLaunchContext {
         let audio = AudioLaunchConfiguration.make(
             baseEnvironment: QEMUGPURuntimeEnvironment.sanitizedForLaunch(baseEnvironment),
             preferences: preferenceStore.load(),
@@ -680,10 +717,27 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         )
         let pointerProblem = storageEnvironment[StorageLocationPolicy.environmentKey]?.isEmpty == false
             ? nil : storageLocationProblem()
+        let networked = VMNetworkPolicy.environment(base: storage.environment, preferences: resolvedNetworkPreferences())
+        let effectiveLockdown: LockdownPreferences
+        if let lockdownOverride {
+            effectiveLockdown = lockdownOverride
+        } else if case .success(let resolved) = LockdownPreferences.resolve(
+            stored: lockdownPreferenceStore.loadResult(),
+            environment: baseEnvironment
+        ) {
+            effectiveLockdown = resolved
+        } else {
+            effectiveLockdown = .failClosed
+        }
+        let lockdown = LockdownLaunchConfiguration.make(
+            baseEnvironment: networked,
+            preferences: effectiveLockdown
+        )
+        let isLockdown = effectiveLockdown.isEnabled
         return ChildLaunchContext(
-            environment: VMNetworkPolicy.environment(base: storage.environment, preferences: resolvedNetworkPreferences()),
+            environment: lockdown.environment,
             stateRoot: pointerProblem == nil ? storage.resolvedStateRoot?.path : nil,
-            portForwardMappings: forwarding.mappings,
+            portForwardMappings: isLockdown ? [] : forwarding.mappings,
             storageUnavailableReason: storage.unavailableReason ?? pointerProblem
         )
     }
@@ -694,21 +748,25 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             do { try startupPreferenceStore.persistPendingChoice(storageRoot: root) }
             catch { fputs("[startup] Could not retain Skip launcher: \(error.localizedDescription)\n", stderr) }
         }
+        let activeLockdown = launchedLockdown ?? .failClosed
         startMenuWindow?.dismiss()
         activationController.setDesiredPolicy(ApplicationPresentation.runningActivationPolicy)
         startMenuWindow?.virtualMachineDidStart(
+            launchedLockdown: activeLockdown,
             requestSettingsAction: { [weak self] action in self?.shutDownForSettings(action) },
             closeSettings: { [weak self] in self?.closeRunningSettings() }
         )
-        let settingsSocket = URL(fileURLWithPath: qmpSocketPath)
-            .deletingLastPathComponent().appendingPathComponent("settings.sock").path
-        do {
-            settingsBridge = try NativeSettingsBridge(socketPath: settingsSocket) { [weak self] in
-                self?.showRunningSettings() ?? false
+        if !activeLockdown.isEnabled {
+            let settingsSocket = URL(fileURLWithPath: qmpSocketPath)
+                .deletingLastPathComponent().appendingPathComponent("settings.sock").path
+            do {
+                settingsBridge = try NativeSettingsBridge(socketPath: settingsSocket) { [weak self] in
+                    self?.showRunningSettings() ?? false
+                }
+            } catch {
+                // Settings access is optional; losing it must not stop a running VM.
+                fputs("[settings] \(error.localizedDescription)\n", stderr)
             }
-        } catch {
-            // Settings access is optional; losing it must not stop a running VM.
-            fputs("[settings] \(error.localizedDescription)\n", stderr)
         }
     }
 
@@ -1095,6 +1153,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     }
 
     private func childDidExit(_ exit: VMRunSession.Exit) {
+        launchedLockdown = nil
         settingsBridge?.stop()
         settingsBridge = nil
         settingsReturnApplication = nil

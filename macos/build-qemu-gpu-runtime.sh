@@ -90,6 +90,8 @@ main_loop_qos_patch="$native_dir/patches/qemu-darwin-main-loop-qos.patch"
 slirp_patch="$native_dir/patches/libslirp-darwin-icmp-matching.patch"
 udp_patch="$native_dir/patches/libslirp-ipv4-udp-translation.patch"
 close_patch="$native_dir/patches/libslirp-darwin-async-close.patch"
+egress_filter_patch="$native_dir/patches/libslirp-egress-filter.patch"
+isolated_net_dir="$native_dir/isolated-net-helper"
 fence_poll_patch="$native_dir/patches/qemu-darwin-gpu-fence-poll.patch"
 multi_display_patch="$native_dir/patches/qemu-cocoa-multi-display.patch"
 guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
@@ -161,6 +163,7 @@ main_loop_qos_patch_sha256=a8e7dbdf602b9451123fe55a6a714c816dbcc5c94811d85dbbaed
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
 slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289a0e
 close_patch_sha256=f9e456afb54f50dbc5dafe5d5215b4e5848b8fab70eacab1e1931f7de39951b1
+egress_filter_patch_sha256=b2c2f381718f3fa14024f68f4285c3bb026f8c07d96961436e3b60ba8e7fac9d
 # Pin the commit behind v4.9.7 so a moved tag cannot change the source archive.
 slirp_commit=ce12dcddf710a71dc0de6450ec95edbadf8e9f66
 slirp_source_root="libslirp-$slirp_commit"
@@ -340,6 +343,10 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing 2D view array sampler patch: $virgl_2d_view_array_sampler_patch"
 [[ -f $side_buttons_patch && ! -L $side_buttons_patch ]] || \
   die "missing Cocoa side-buttons patch: $side_buttons_patch"
+[[ -f $egress_filter_patch && ! -L $egress_filter_patch ]] || \
+  die "missing libslirp egress-filter patch: $egress_filter_patch"
+[[ -d $isolated_net_dir && ! -L $isolated_net_dir ]] || \
+  die "missing isolated-net-helper sources: $isolated_net_dir"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
 if [[ -n $archive_cache ]]; then
@@ -513,6 +520,8 @@ verify_file_sha "IPv4 UDP reply translation patch" "$udp_patch" "$udp_patch_sha2
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$udp_patch"
 verify_file_sha "Darwin asynchronous TCP close patch" "$close_patch" "$close_patch_sha256"
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$close_patch"
+verify_file_sha "libslirp egress filter patch" "$egress_filter_patch" "$egress_filter_patch_sha256"
+patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$egress_filter_patch"
 tar -xzf "$qemu_archive" -C "$source_parent"
 tar -xzf "$virgl_archive" -C "$source_parent"
 tar -xzf "$virgl_tap_archive" -C "$source_parent"
@@ -841,6 +850,21 @@ env DYLD_LIBRARY_PATH="$slirp_build:$private_libraries" \
   python3 "$meson" test -C "$slirp_build" --no-rebuild --print-errorlogs
 python3 "$meson" install -C "$slirp_build" --no-rebuild
 
+isolated_net_binary="$work_dir/omarchy-isolated-net"
+log "Building isolated-net helper against pinned libslirp for macOS $macos_deployment_target"
+/usr/bin/clang -O2 -Wall -Wextra -Werror \
+  -mmacosx-version-min="$macos_deployment_target" -Werror=unguarded-availability-new \
+  -Wl,-headerpad_max_install_names \
+  -I"$slirp_root/include/slirp" \
+  "$isolated_net_dir/main.c" \
+  "$isolated_net_dir/egress_policy.c" \
+  "$isolated_net_dir/dns_proxy.c" \
+  -L"$slirp_root/lib" -lslirp \
+  -o "$isolated_net_binary"
+isolated_net_description=$(file -b "$isolated_net_binary")
+[[ $isolated_net_description == *Mach-O* && $isolated_net_description == *arm64* ]] || \
+  die "isolated-net helper build did not produce an arm64 Mach-O binary"
+
 build_dir="$source_dir/build"
 mkdir "$build_dir"
 log "Configuring QEMU 11.1.1 (HVF-only, Cocoa/VirGL, SLIRP, SDL audio, virtio-9p, libusb) for macOS $macos_deployment_target and newer"
@@ -938,6 +962,7 @@ log "Relocating, capability-gating, signing, and publishing the runtime"
   --source-qemu "$qemu_binary" \
   --source-slirp "$slirp_root/lib/libslirp.0.dylib" \
   --source-virgl "$virgl_root/lib/libvirglrenderer.1.dylib" \
+  --source-isolated-net "$isolated_net_binary" \
   --archive-dir "$archive_dir"
 
 log "Pinned patched runtime is ready; scratch source and archives will now be removed"

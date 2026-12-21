@@ -42,6 +42,8 @@ enum QEMUGPURuntimeEnvironment {
             VMResourceLaunchConfiguration.memoryEnvironmentKey,
             VMResourceLaunchConfiguration.diskEnvironmentKey,
             VideoAccelerationLaunchConfiguration.environmentKey,
+            LockdownLaunchConfiguration.environmentKey,
+            LockdownLaunchConfiguration.networkEnvironmentKey,
         ] {
             environment.removeValue(forKey: key)
         }

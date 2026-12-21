@@ -42,6 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IDENTIFIER = "dev.tryomarchy.kit"
 TEAM = "RZC79MPD34"
 QEMU_ENTITLEMENTS = ROOT / "macos/qemu-hvf.entitlements"
+QEMU_LOCKDOWN_ENTITLEMENTS = ROOT / "macos/qemu-hvf-lockdown.entitlements"
 HELPER_ENTITLEMENTS = ROOT / "macos/omarchy-vm-helper.entitlements"
 NETWORK_SERVICE = "dev.tryomarchy.kit.network"
 THIN = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"}
@@ -54,13 +55,15 @@ RUNTIME = re.compile(r"flags=0x[0-9a-f]+\([^)]*runtime")
 class Layout:
     code: Path
     qemu: Path
+    qemu_lockdown: Path
+    isolated_net: Path
     helper: Path
     daemon: Path
     pinned: tuple[Path, ...]
     bundle: Path
 
     def notarized_code(self) -> list[Path]:
-        return [self.helper, self.qemu, self.daemon]
+        return [self.helper, self.qemu, self.qemu_lockdown, self.isolated_net, self.daemon]
 
 
 def layout(kit: Path) -> Layout:
@@ -68,6 +71,8 @@ def layout(kit: Path) -> Layout:
     contents = kit / "Contents"
     network = contents / "Resources/network"
     return Layout(code=kit, qemu=contents / "Resources/runtime/bin/Try Omarchy",
+                  qemu_lockdown=contents / "Resources/runtime/bin/Try Omarchy Lockdown",
+                  isolated_net=contents / "Resources/runtime/bin/omarchy-isolated-net",
                   helper=contents / "MacOS/omarchy-vm-helper", daemon=contents / "MacOS/omarchy-network-daemon",
                   pinned=tuple(network / name for name in
                                ("socket_vmnet", "omarchy-network-supervisor", "omarchy-network-client")),
@@ -102,7 +107,7 @@ def code_files(kit: Layout) -> list[Path]:
 
     def rank(item: tuple[int, Path]) -> tuple[int, int, str]:
         kind, path = item
-        role = 3 if path == kit.helper else 2 if path == kit.qemu else 0 if kind in LIBRARY_TYPES else 1
+        role = 3 if path == kit.helper else 2 if path in (kit.qemu, kit.qemu_lockdown) else 0 if kind in LIBRARY_TYPES else 1
         return role, -len(path.parts), str(path)
 
     return [path for _, path in sorted(found, key=rank)]
@@ -111,7 +116,11 @@ def code_files(kit: Layout) -> list[Path]:
 def entitlements_for(kit: Layout, path: Path) -> Path | None:
     if path in (kit.helper, kit.bundle):
         return HELPER_ENTITLEMENTS
-    return QEMU_ENTITLEMENTS if path == kit.qemu else None
+    if path == kit.qemu:
+        return QEMU_ENTITLEMENTS
+    if path == kit.qemu_lockdown:
+        return QEMU_LOCKDOWN_ENTITLEMENTS
+    return None
 
 
 def run(*arguments: str | Path) -> subprocess.CompletedProcess:
@@ -155,7 +164,7 @@ def verify(path: Path, team: str, notarized: bool, require_team: bool = False) -
     kit = layout(path)
     findings: list[str] = []
     files = code_files(kit)
-    for required in (kit.helper, kit.qemu, kit.daemon, *kit.pinned):
+    for required in (kit.helper, kit.qemu, kit.qemu_lockdown, kit.isolated_net, kit.daemon, *kit.pinned):
         if required not in files:
             findings.append(f"the kit has no {required.relative_to(kit.code)}")
     if findings:

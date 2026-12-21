@@ -47,6 +47,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         FullscreenPreferenceStore.key,
         KeyboardRoutingPreferenceStore.key,
         VideoAccelerationPreferenceStore.key,
+        LockdownPreferenceStore.key,
     ]
 
     private enum Location {
@@ -139,10 +140,13 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         var information = stat()
         guard lstat(folder.path, &information) == 0 else { return nil }
         guard let ready = readyFolder(creating: false) else {
-            return location == .folder ? "\(folder.path) is not a private folder." : nil
+            if location == .folder || StorageLocationPolicy.hasValidRootMarker(in: folder) {
+                return "\(folder.path) is not a private folder."
+            }
+            return nil
         }
         do {
-            if case .unreadable = try contents(in: ready), location == .folder {
+            if case .unreadable = try contents(in: ready) {
                 return "\(ready.appendingPathComponent(fileName).path) is damaged."
             }
             return nil
@@ -181,8 +185,9 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         }
         do {
             try withLock(folder) {
-                if movesLegacySettings { try adoptLegacySettings(in: folder) }
-                var (object, settings) = try storedObject(in: folder)
+                let repairsLockdown = key == LockdownPreferenceStore.key
+                if movesLegacySettings && !repairsLockdown { try adoptLegacySettings(in: folder) }
+                var (object, settings) = try storedObject(in: folder, repairsLockdown: repairsLockdown)
                 settings[key] = value
                 object["settings"] = settings
                 try write(object, in: folder)
@@ -214,7 +219,6 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
 
     private enum Contents {
         case absent
-        /// Damaged content, which the next save replaces.
         case unreadable
         case settings(object: [String: Any], settings: [String: Any])
     }
@@ -243,8 +247,10 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         return .settings(object: object, settings: settings)
     }
 
-    private func storedObject(in folder: URL) throws -> (object: [String: Any], settings: [String: Any]) {
+    private func storedObject(in folder: URL, repairsLockdown: Bool = false) throws -> (object: [String: Any], settings: [String: Any]) {
         switch try contents(in: folder) {
+        case .unreadable where location == .workspace && !repairsLockdown:
+            throw HelperError.io("VM settings are damaged. Save Lockdown Mode in Security before changing other settings.")
         case .absent, .unreadable: return ([:], [:])
         case .settings(let object, let settings): return (object, settings)
         }

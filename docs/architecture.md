@@ -409,6 +409,8 @@ The factory build resolves against live repositories. The Omarchy repository
 key in `guest/keys/` is reviewed and imported without a keyserver lookup;
 package signatures remain required.
 
+An opt-in [Lockdown Mode](lockdown-mode.md) runs a microphone-unentitled QEMU binary inside a default-deny macOS Seatbelt sandbox, omits every host bridge, audio device, USB passthrough, port forward, and 9p share, and restricts networking either to air-gapped offline (`-nic none`) or to public-internet-only egress through a separate sandboxed helper (`omarchy-isolated-net`).
+
 ### Guest display synchronization
 
 QEMU publishes the Cocoa window's current backing-pixel dimensions through

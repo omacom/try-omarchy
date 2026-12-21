@@ -53,6 +53,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let networkIdentity: VMNetworkIdentityAccess
     private let networkService: NetworkServiceControls
     private var networkEditor: NetworkEditor?
+    private let lockdownPreferences: () -> LockdownPreferences
+    private let lockdownProblem: () -> String?
+    private let saveLockdownPreferences: (LockdownPreferences) -> String?
     private let immersiveMode: () -> Bool
     private let setImmersiveMode: (Bool) -> Void
     private let notchAvailable: () -> Bool
@@ -163,6 +166,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         saveNetworkPreferences: @escaping (VMNetworkPreferences) -> String? = { _ in nil },
         networkIdentity: VMNetworkIdentityAccess = .unavailable,
         networkService: NetworkServiceControls = .thisApp,
+        lockdownPreferences: @escaping () -> LockdownPreferences = { .defaults },
+        lockdownProblem: @escaping () -> String? = { nil },
+        saveLockdownPreferences: @escaping (LockdownPreferences) -> String? = { _ in nil },
         immersiveMode: @escaping () -> Bool = { true },
         setImmersiveMode: @escaping (Bool) -> Void = { _ in },
         notchAvailable: @escaping () -> Bool = { false },
@@ -237,6 +243,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.saveNetworkPreferences = saveNetworkPreferences
         self.networkIdentity = networkIdentity
         self.networkService = networkService
+        self.lockdownPreferences = lockdownPreferences
+        self.lockdownProblem = lockdownProblem
+        self.saveLockdownPreferences = saveLockdownPreferences
         self.immersiveMode = immersiveMode
         self.setImmersiveMode = setImmersiveMode
         self.notchAvailable = notchAvailable
@@ -326,6 +335,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             setUSBDeviceEnabled: { [weak self] in self?.changeUSBDeviceEnabled($0) },
             configureNetwork: { [weak self] in self?.beginNetworkConfiguration() },
             configurePortForwarding: { [weak self] in self?.beginPortForwardingConfiguration() },
+            setLockdownEnabled: { [weak self] in self?.changeLockdownEnabled($0) },
+            setLockdownNetworkMode: { [weak self] in self?.changeLockdownNetworkMode($0) },
             configureResources: { [weak self] in self?.beginResourceConfiguration() },
             setVideoAcceleration: { [weak self] in self?.changeVideoAcceleration($0) },
             manageStorage: { [weak self] in self?.showStorageActions() },
@@ -343,11 +354,13 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     func virtualMachineDidStart(
+        launchedLockdown: LockdownPreferences = .defaults,
         requestSettingsAction: @escaping (VMRunLifecycle.SettingsAction) -> Void = { _ in },
         closeSettings: @escaping () -> Void
     ) {
         state.launchInProgress = false
         state.isRunning = true
+        state.launchedLockdown = launchedLockdown
         if !state.firstBootCompleted {
             state.firstBootCompleted = true
             setFirstBootCompleted()
@@ -596,6 +609,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         let portMappings = portForwardingStatus()
         state.portCount = portMappings.count
         state.portForwarding = StartMenuPresentation.portForwarding(mappings: portMappings)
+        state.lockdown = lockdownPreferences()
+        state.lockdownProblem = lockdownProblem()
 
         let selectedResources = resources()
         state.resourcesSummary = StartMenuPresentation.resources(selectedResources)
@@ -980,6 +995,44 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         )
     }
 
+    func changeLockdownEnabled(_ isEnabled: Bool) {
+        guard !controlsBusy else { return }
+        var preferences = lockdownPreferences()
+        preferences.isEnabled = isEnabled
+        if let message = saveLockdownPreferences(preferences) {
+            state.lockdown = lockdownPreferences()
+            state.lockdownProblem = lockdownProblem()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Lockdown Mode setting couldn’t be saved"
+            alert.informativeText = message
+            presentStartupSaveError(alert, window)
+            return
+        }
+        state.lockdown = lockdownPreferences()
+        state.lockdownProblem = lockdownProblem()
+        announce(StartMenuPresentation.lockdownDetail(preferences: state.lockdown))
+    }
+
+    func changeLockdownNetworkMode(_ mode: LockdownNetworkMode) {
+        guard !controlsBusy else { return }
+        var preferences = lockdownPreferences()
+        preferences.networkMode = mode
+        if let message = saveLockdownPreferences(preferences) {
+            state.lockdown = lockdownPreferences()
+            state.lockdownProblem = lockdownProblem()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Lockdown Mode network setting couldn’t be saved"
+            alert.informativeText = message
+            presentStartupSaveError(alert, window)
+            return
+        }
+        state.lockdown = lockdownPreferences()
+        state.lockdownProblem = lockdownProblem()
+        announce(StartMenuPresentation.lockdownNetworkDetail(state.lockdown.networkMode))
+    }
+
     /// Settings return to their defaults; the VM and which VM is selected
     /// stay as they are.
     private func confirmSettingsReset() {
@@ -990,8 +1043,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Reset all settings?"
         alert.informativeText = state.runsInAnotherApp
-            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
-            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
+            ? "Resources, Video Acceleration, Lockdown Mode, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
+            : "Resources, Video Acceleration, Lockdown Mode, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
         let reset = alert.addButton(withTitle: "Reset Settings")
         reset.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")

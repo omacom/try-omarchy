@@ -41,6 +41,9 @@ else
 fi
 
 case ${OMARCHY_QEMU_GPU_DRY_RUN:-0} in 0) dry_run=0 ;; 1) dry_run=1 ;; *) fail "OMARCHY_QEMU_GPU_DRY_RUN must be 0 or 1" ;; esac
+case ${OMARCHY_QEMU_GPU_LOCKDOWN:-0} in 0) lockdown_mode=0 ;; 1) lockdown_mode=1 ;; *) fail "OMARCHY_QEMU_GPU_LOCKDOWN must be 0 or 1" ;; esac
+lockdown_network=${OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK:-offline}
+case $lockdown_network in offline | isolated) ;; *) fail "OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK must be offline or isolated" ;; esac
 
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
 resources_dir=$(cd "$script_dir/.." && pwd -P)
@@ -48,6 +51,11 @@ contents_dir=$(cd "$resources_dir/.." && pwd -P)
 app_bundle=$(cd "$contents_dir/.." && pwd -P)
 guest_input=${1:-"$resources_dir/guest"}
 qemu_bin="$resources_dir/runtime/bin/Try Omarchy"
+qemu_lockdown_bin="$resources_dir/runtime/bin/Try Omarchy Lockdown"
+isolated_net_bin="$resources_dir/runtime/bin/omarchy-isolated-net"
+qemu_sandbox_profile="$resources_dir/sandbox/qemu-lockdown.sb"
+isolated_net_sandbox_profile="$resources_dir/sandbox/isolated-net.sb"
+sandbox_exec_bin="/usr/bin/sandbox-exec"
 native_bridge="$contents_dir/MacOS/omarchy-vm-helper"
 zstd_bin="$resources_dir/runtime/bin/zstd"
 firmware_code=${OMARCHY_SHELL_FIRMWARE:-"$resources_dir/firmware/edk2-aarch64-code.fd"}
@@ -60,7 +68,7 @@ macos_major=$(sw_vers -productVersion | cut -d. -f1)
 # hangs in its first timer wait (seen on macOS 26 and 27, M4 and M5). 1 probes
 # EL2 on macOS 26 or newer; 0, the default, always uses EL1.
 case ${OMARCHY_QEMU_GPU_NESTED_VIRT:-0} in
-  1) ((macos_major >= 26)) && probe_nested=1 || probe_nested=0 ;;
+  1) ((macos_major >= 26 && !lockdown_mode)) && probe_nested=1 || probe_nested=0 ;;
   0) probe_nested=0 ;;
   *) fail "OMARCHY_QEMU_GPU_NESTED_VIRT must be 0 or 1" ;;
 esac
@@ -75,6 +83,20 @@ case ${OMARCHY_QEMU_GPU_INSPECT_ONLY:-0} in
 esac
 [[ -f $qemu_bin && -x $qemu_bin && -f $native_bridge && -x $native_bridge && -f $zstd_bin && -x $zstd_bin ]] ||
   fail "the bundled runtime is incomplete"
+if ((lockdown_mode)); then
+  [[ -f $qemu_lockdown_bin && -x $qemu_lockdown_bin && ! -L $qemu_lockdown_bin ]] ||
+    fail "the bundled lockdown QEMU runtime is missing"
+  [[ -x $sandbox_exec_bin ]] || fail "macOS sandbox-exec is required for Lockdown Mode"
+  [[ -f $qemu_sandbox_profile && ! -L $qemu_sandbox_profile ]] ||
+    fail "the lockdown sandbox profile is missing"
+  if [[ $lockdown_network == isolated ]]; then
+    [[ -f $isolated_net_bin && -x $isolated_net_bin && ! -L $isolated_net_bin ]] ||
+      fail "the isolated networking helper is missing"
+    [[ -f $isolated_net_sandbox_profile && ! -L $isolated_net_sandbox_profile ]] ||
+      fail "the isolated networking sandbox profile is missing"
+  fi
+  qemu_bin=$qemu_lockdown_bin
+fi
 [[ -f $firmware_code && ! -L $firmware_code ]] || fail "the bundled UEFI firmware is missing: $firmware_code"
 
 # --- the factory ---------------------------------------------------------------
@@ -228,13 +250,17 @@ done
 # the others; without settings the guest has no settings port, so Omarchy's
 # Setup menu shows no row for an app that cannot open them, and without
 # stay-awake it has no Stay Awake port.
-enabled_bridges=${OMARCHY_QEMU_GPU_BRIDGES-clipboard authentication camera battery timezone stay-awake settings}
-for bridge in $enabled_bridges; do
-  case $bridge in
-    clipboard | authentication | camera | battery | timezone | stay-awake | settings) ;;
-    *) fail "OMARCHY_QEMU_GPU_BRIDGES names an unknown bridge: $bridge" ;;
-  esac
-done
+if ((lockdown_mode)); then
+  enabled_bridges=""
+else
+  enabled_bridges=${OMARCHY_QEMU_GPU_BRIDGES-clipboard authentication camera battery timezone stay-awake settings}
+  for bridge in $enabled_bridges; do
+    case $bridge in
+      clipboard | authentication | camera | battery | timezone | stay-awake | settings) ;;
+      *) fail "OMARCHY_QEMU_GPU_BRIDGES names an unknown bridge: $bridge" ;;
+    esac
+  done
+fi
 bridge_enabled() { [[ " $enabled_bridges " == *" $1 "* ]]; }
 
 # --- product -----------------------------------------------------------------
@@ -247,7 +273,9 @@ unset TRYOMARCHY_PRODUCT_ICON
 if [[ -n ${OMARCHY_PRODUCT_ICON:-} ]]; then
   [[ $OMARCHY_PRODUCT_ICON == /* && $OMARCHY_PRODUCT_ICON != *[[:cntrl:]]* && -f $OMARCHY_PRODUCT_ICON ]] ||
     fail "OMARCHY_PRODUCT_ICON must be the absolute path of an icon file"
-  export TRYOMARCHY_PRODUCT_ICON=$OMARCHY_PRODUCT_ICON
+  if ((!lockdown_mode)) || [[ $OMARCHY_PRODUCT_ICON == "$app_bundle"/* ]]; then
+    export TRYOMARCHY_PRODUCT_ICON=$OMARCHY_PRODUCT_ICON
+  fi
 elif [[ -f $resources_dir/TryOmarchy.icns ]]; then
   export TRYOMARCHY_PRODUCT_ICON="$resources_dir/TryOmarchy.icns"
 fi
@@ -279,18 +307,25 @@ host_options="omarchy.qemu_virgl=1 omarchy.virgl_dual_source=1"
 
 source "$script_dir/qemu-port-forwarding.sh"
 source "$script_dir/qemu-networking.sh"
-qemu_network_validate
-network_forwards=${OMARCHY_QEMU_GPU_PORT_FORWARDS:-}
-[[ $QEMU_NETWORK_MODE == nat ]] || network_forwards=
-qemu_port_forwarding_configure "$network_forwards" || fail "$QEMU_PORT_FORWARDING_ERROR"
-qemu_netdev=$QEMU_PORT_FORWARDING_NETDEV
-port_forwarding_summary=$QEMU_PORT_FORWARDING_SUMMARY
-if ((QEMU_PORT_FORWARDING_ENABLES_SSH)); then
-  host_options+=" tryomarchy.ssh_access=1"
-elif [[ $QEMU_NETWORK_MODE == bridged && ${QEMU_NETWORK_SSH:-0} == 1 ]]; then
-  host_options+=" tryomarchy.ssh_access=1 tryomarchy.ssh_from=any"
+if ((lockdown_mode)); then
+  QEMU_NETWORK_MODE="lockdown-$lockdown_network"
+  network_forwards=""
+  qemu_netdev=""
+  port_forwarding_summary="disabled in Lockdown Mode"
+else
+  qemu_network_validate
+  network_forwards=${OMARCHY_QEMU_GPU_PORT_FORWARDS:-}
+  [[ $QEMU_NETWORK_MODE == nat ]] || network_forwards=
+  qemu_port_forwarding_configure "$network_forwards" || fail "$QEMU_PORT_FORWARDING_ERROR"
+  qemu_netdev=$QEMU_PORT_FORWARDING_NETDEV
+  port_forwarding_summary=$QEMU_PORT_FORWARDING_SUMMARY
+  if ((QEMU_PORT_FORWARDING_ENABLES_SSH)); then
+    host_options+=" tryomarchy.ssh_access=1"
+  elif [[ $QEMU_NETWORK_MODE == bridged && ${QEMU_NETWORK_SSH:-0} == 1 ]]; then
+    host_options+=" tryomarchy.ssh_access=1 tryomarchy.ssh_from=any"
+  fi
+  [[ $QEMU_NETWORK_MODE == nat ]] || port_forwarding_summary='inactive in bridged mode'
 fi
-[[ $QEMU_NETWORK_MODE == nat ]] || port_forwarding_summary='inactive in bridged mode'
 
 keyboard=$("$native_bridge" --host-keyboard-geometry) || fail "cannot detect the Mac keyboard geometry"
 case $keyboard in ansi | iso | jis) host_options+=" tryomarchy.keyboard=$keyboard" ;; *) fail "invalid keyboard geometry" ;; esac
@@ -345,7 +380,9 @@ host_options+=" tryomarchy.timezone=$host_timezone"
 
 # One optional Mac folder for the guest. The app validates the selection
 # first; re-check so a stray environment value can never export an unsafe tree.
+# Lockdown Mode unconditionally disables folder sharing.
 shared_folder=${OMARCHY_QEMU_GPU_SHARED_FOLDER:-}
+((lockdown_mode)) && shared_folder=""
 if [[ -n $shared_folder ]]; then
   [[ $shared_folder == /* && $shared_folder != *$'\n'* && $shared_folder != *$'\r'* && $shared_folder != *,* ]] ||
     fail "shared folder path contains an unsupported character"
@@ -378,6 +415,7 @@ credential() { # name value
 }
 
 fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
+((lockdown_mode)) && fido_device=""
 if [[ -n $fido_device ]]; then
   [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]] ||
     fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID from --list-fido-devices"
@@ -389,6 +427,7 @@ fi
 # class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
 # than reinterpreted as further QEMU options.
 usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
+((lockdown_mode)) && usb_host_properties=""
 if [[ -n $usb_host_properties ]]; then
   [[ $usb_host_properties =~ ^[a-z]+=[0-9A-Fa-fx.]+(,[a-z]+=[0-9A-Fa-fx.]+)*$ ]] ||
     fail "OMARCHY_QEMU_GPU_USB_HOST must be usb-host properties, for example vendorid=0x05ac"
@@ -400,6 +439,7 @@ fi
 
 # Diagnostics for HVF memory-mapping crashes.
 hvf_trace_log=${OMARCHY_QEMU_GPU_HVF_TRACE_LOG:-}
+((lockdown_mode)) && hvf_trace_log=""
 [[ -z $hvf_trace_log || $hvf_trace_log == /* ]] || fail "OMARCHY_QEMU_GPU_HVF_TRACE_LOG must be an absolute path"
 
 # Integration updates: the app shares its bundled try-omarchy package on every
@@ -407,11 +447,13 @@ hvf_trace_log=${OMARCHY_QEMU_GPU_HVF_TRACE_LOG:-}
 # installed one (try-omarchy-package-install.service), so a guest that already
 # took a newer package from [omarchy] keeps it. OMARCHY_SHELL_INSTALL_PACKAGE
 # names another archive; an empty value turns the offer off.
+# Lockdown Mode omits the 9p package share so zero virtio-9p surface exists.
 bundled_package=""
 for candidate in "$resources_dir"/guest-packages/try-omarchy-*.pkg.tar.zst; do
   [[ -f $candidate ]] && bundled_package=$candidate
 done
 package_to_install=${OMARCHY_SHELL_INSTALL_PACKAGE-$bundled_package}
+((lockdown_mode)) && package_to_install=""
 if [[ -n $package_to_install ]]; then
   [[ -f $package_to_install && ! -L $package_to_install &&
     ${package_to_install##*/} =~ ^try-omarchy-[0-9][A-Za-z0-9._+-]*-(aarch64|any)\.pkg\.tar\.zst$ ]] ||
@@ -677,6 +719,7 @@ work_dir=$(mktemp -d '/private/tmp/omarchy-qemu-gpu.XXXXXX') || fail "could not 
 printf 'run-qemu-gpu:v2:%s\n' "$$" >"$work_dir/.run-qemu-gpu.owner"
 # Every exit from here on stops QEMU and the bridges and removes the work directory.
 qemu_pid=""
+isolated_net_pid=""
 decompress_pid=''
 bridge_pids=()
 
@@ -697,6 +740,7 @@ cleanup() {
   trap - EXIT HUP INT TERM
   set +e
   [[ -z $qemu_pid ]] || terminate "$qemu_pid" 40
+  [[ -z $isolated_net_pid ]] || terminate "$isolated_net_pid" 20
   [[ -z $decompress_pid ]] || terminate "$decompress_pid" 20
   for pid in ${bridge_pids[@]+"${bridge_pids[@]}"}; do
     terminate "$pid" 20
@@ -767,7 +811,7 @@ fi
 # try-omarchy-import-previous can copy the user's files into this VM; deleting
 # the disks folder detaches it.
 previous_disk=''
-if [[ $storage_mode == persistent && -d $state_root/disks && ! -L $state_root/disks ]]; then
+if ((!lockdown_mode)) && [[ $storage_mode == persistent && -d $state_root/disks && ! -L $state_root/disks ]]; then
   for candidate in "$state_root/disks/current/rootfs.ext4" "$state_root"/disks/*/rootfs.ext4; do
     [[ -f $candidate && ! -L $candidate && ! -L ${candidate%/*} ]] || continue
     previous_disk=$candidate
@@ -814,13 +858,23 @@ console_log="$vm_dir/console.log"
 [[ $storage_mode == persistent ]] || console_log="$work_dir/console.log"
 ((dry_run)) || [[ ! -f $console_log ]] || mv -f "$console_log" "$console_log.1"
 
-network_mac=$(qemu_network_mac) || fail "cannot prepare the VM network identity"
-if [[ $QEMU_NETWORK_MODE == bridged ]]; then
-  if ((dry_run)); then
-    qemu_netdev='stream,id=omarchy-net,server=off,addr.type=unix,addr.path=/private/tmp/bridge-dry-run/network.sock'
-  else
-    qemu_network_start "$resources_dir" "$work_dir"
-    qemu_netdev=$QEMU_NETWORK_NETDEV
+isolated_net_dir="$work_dir/net"
+isolated_net_socket="$isolated_net_dir/isolated-net.sock"
+if ((lockdown_mode)); then
+  network_mac='52:54:00:12:34:56'
+  if [[ $lockdown_network == isolated ]]; then
+    mkdir -m 700 "$isolated_net_dir"
+    qemu_netdev="stream,id=omarchy-net,server=off,addr.type=unix,addr.path=$isolated_net_socket"
+  fi
+else
+  network_mac=$(qemu_network_mac) || fail "cannot prepare the VM network identity"
+  if [[ $QEMU_NETWORK_MODE == bridged ]]; then
+    if ((dry_run)); then
+      qemu_netdev='stream,id=omarchy-net,server=off,addr.type=unix,addr.path=/private/tmp/bridge-dry-run/network.sock'
+    else
+      qemu_network_start "$resources_dir" "$work_dir"
+      qemu_netdev=$QEMU_NETWORK_NETDEV
+    fi
   fi
 fi
 
@@ -830,8 +884,10 @@ host_audio_frequency() { # direction sdl-device-name
   [[ $rate =~ ^[1-9][0-9]{3,5}$ ]] || return 1
   printf '%s\n' "$rate"
 }
-audio_output_frequency=$(host_audio_frequency output "${OMARCHY_SDL_OUTPUT_DEVICE_NAME:-}") || audio_output_frequency=48000
-audio_input_frequency=$(host_audio_frequency input "${OMARCHY_SDL_INPUT_DEVICE_NAME:-}") || audio_input_frequency=48000
+if ((!lockdown_mode)); then
+  audio_output_frequency=$(host_audio_frequency output "${OMARCHY_SDL_OUTPUT_DEVICE_NAME:-}") || audio_output_frequency=48000
+  audio_input_frequency=$(host_audio_frequency input "${OMARCHY_SDL_INPUT_DEVICE_NAME:-}") || audio_input_frequency=48000
+fi
 
 qemu_args=(
   -name "guest=${product_name//,/,,}"
@@ -847,11 +903,6 @@ qemu_args=(
   -drive "if=pflash,format=raw,readonly=on,file=${firmware_code//,/,,}"
   -drive "if=pflash,format=raw,file=${working_vars//,/,,}"
   -smbios "type=11,value=$(credential tryomarchy.host "$host_options")"
-  -netdev "$qemu_netdev"
-  -device "virtio-net-pci,id=omarchy-nic,netdev=omarchy-net,mac=$network_mac,romfile="
-  -audiodev "sdl,id=omarchy-audio,timer-period=1000,out.buffer-count=8,out.frequency=$audio_output_frequency,in.frequency=$audio_input_frequency"
-  -device 'intel-hda,id=omarchy-hda,romfile='
-  -device 'hda-micro,bus=omarchy-hda.0,audiodev=omarchy-audio'
   -serial none
   -monitor none
   -qmp "unix:$qmp_socket,server=on,wait=off"
@@ -870,23 +921,38 @@ qemu_args=(
   -device 'virtio-serial-pci,id=omarchy-serial'
   -chardev "file,id=omarchy-hvc0,path=${console_log//,/,,}"
   -device 'virtconsole,bus=omarchy-serial.0,nr=0,chardev=omarchy-hvc0'
-  -chardev "socket,id=omarchy-audio-bridge,path=$audio_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=1,chardev=omarchy-audio-bridge,name=dev.tryomarchy.audio'
-  -chardev "socket,id=omarchy-clipboard-bridge,path=$clipboard_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=2,chardev=omarchy-clipboard-bridge,name=dev.tryomarchy.clipboard'
-  -chardev "socket,id=omarchy-authentication-bridge,path=$authentication_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=3,chardev=omarchy-authentication-bridge,name=dev.tryomarchy.authentication'
-  -chardev "socket,id=omarchy-camera-bridge,path=$camera_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=4,chardev=omarchy-camera-bridge,name=dev.tryomarchy.camera'
-  -chardev "socket,id=omarchy-guest-status,path=$guest_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=5,chardev=omarchy-guest-status,name=dev.tryomarchy.guest'
-  -chardev "socket,id=omarchy-battery-bridge,path=$battery_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=7,chardev=omarchy-battery-bridge,name=dev.tryomarchy.battery'
-  -chardev "socket,id=omarchy-timezone-bridge,path=$timezone_socket,server=on,wait=off"
-  -device 'virtserialport,bus=omarchy-serial.0,nr=8,chardev=omarchy-timezone-bridge,name=dev.tryomarchy.timezone'
   -chardev "socket,id=omarchy-display-layout,path=$display_socket,server=on,wait=off"
   -device 'virtserialport,bus=omarchy-serial.0,nr=9,chardev=omarchy-display-layout,name=dev.tryomarchy.display'
 )
+if ((lockdown_mode)) && [[ $lockdown_network == offline ]]; then
+  qemu_args+=(-nic none)
+else
+  qemu_args+=(
+    -netdev "$qemu_netdev"
+    -device "virtio-net-pci,id=omarchy-nic,netdev=omarchy-net,mac=$network_mac,romfile="
+  )
+fi
+if ((!lockdown_mode)); then
+  qemu_args+=(
+    -audiodev "sdl,id=omarchy-audio,timer-period=1000,out.buffer-count=8,out.frequency=$audio_output_frequency,in.frequency=$audio_input_frequency"
+    -device 'intel-hda,id=omarchy-hda,romfile='
+    -device 'hda-micro,bus=omarchy-hda.0,audiodev=omarchy-audio'
+    -chardev "socket,id=omarchy-audio-bridge,path=$audio_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=1,chardev=omarchy-audio-bridge,name=dev.tryomarchy.audio'
+    -chardev "socket,id=omarchy-clipboard-bridge,path=$clipboard_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=2,chardev=omarchy-clipboard-bridge,name=dev.tryomarchy.clipboard'
+    -chardev "socket,id=omarchy-authentication-bridge,path=$authentication_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=3,chardev=omarchy-authentication-bridge,name=dev.tryomarchy.authentication'
+    -chardev "socket,id=omarchy-camera-bridge,path=$camera_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=4,chardev=omarchy-camera-bridge,name=dev.tryomarchy.camera'
+    -chardev "socket,id=omarchy-guest-status,path=$guest_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=5,chardev=omarchy-guest-status,name=dev.tryomarchy.guest'
+    -chardev "socket,id=omarchy-battery-bridge,path=$battery_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=7,chardev=omarchy-battery-bridge,name=dev.tryomarchy.battery'
+    -chardev "socket,id=omarchy-timezone-bridge,path=$timezone_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=8,chardev=omarchy-timezone-bridge,name=dev.tryomarchy.timezone'
+  )
+fi
 # The guest reports its display layout on dev.tryomarchy.display, and QEMU's
 # Cocoa display reads it to place the pointer (docs/multi-display.md).
 export TRYOMARCHY_DISPLAY_SOCKET=$display_socket
@@ -940,14 +1006,46 @@ fi
 [[ $storage_mode == ephemeral ]] || qemu_args+=(-add-fd 'fd=9,set=77,opaque=omarchy-persistent-lock')
 
 unset SDL_AUDIO_DEVICE_NAME
-export OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY="$audio_routes"
+if ((lockdown_mode)); then
+  unset OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY OMARCHY_SDL_OUTPUT_DEVICE_NAME OMARCHY_SDL_INPUT_DEVICE_NAME
+  sb_vm_dir=$vm_dir
+  [[ $storage_mode == persistent ]] || sb_vm_dir=$work_dir
+  sb_firmware="$(cd "$(dirname "$firmware_code")" && pwd -P)/$(basename "$firmware_code")"
+  sb_qemu_exec="$(cd "$(dirname "$qemu_exec")" && pwd -P)/$(basename "$qemu_exec")"
+  sb_allow_net=0
+  [[ $lockdown_network == isolated ]] && sb_allow_net=1
+  qemu_launch_cmd=(
+    "$sandbox_exec_bin"
+    -f "$qemu_sandbox_profile"
+    -D "QEMU_BIN=$qemu_lockdown_bin"
+    -D "QEMU_EXEC=$sb_qemu_exec"
+    -D "APP_BUNDLE=$app_bundle"
+    -D "RUNTIME_DIR=$resources_dir/runtime"
+    -D "FIRMWARE_PATH=$sb_firmware"
+    -D "VM_DIR=$sb_vm_dir"
+    -D "WORK_DIR=$work_dir"
+    -D "QMP_SOCKET=$work_dir/qmp.sock"
+    -D "DISPLAY_SOCKET=$work_dir/display.sock"
+    -D "ALLOW_ISOLATED_NET=$sb_allow_net"
+    -D "ISOLATED_NET_SOCKET=$isolated_net_socket"
+    --
+    "$qemu_exec"
+    "${qemu_args[@]}"
+  )
+else
+  export OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY="$audio_routes"
+  qemu_launch_cmd=("$qemu_exec" "${qemu_args[@]}")
+fi
 
 if ((dry_run)); then
   printf '[qemu-gpu] dry-run command:' >&2
-  printf ' %q' "$qemu_exec" "${qemu_args[@]}" >&2
+  printf ' %q' "${qemu_launch_cmd[@]}" >&2
   printf '\n[qemu-gpu] host settings: %s\n' "$host_options" >&2
   printf '[qemu-gpu] Caps Lock input: %s\n' "${TRYOMARCHY_CAPS_LOCK:-caps-lock}" >&2
   printf '[qemu-gpu] Product icon: %s\n' "${TRYOMARCHY_PRODUCT_ICON:-none}" >&2
+  if ((lockdown_mode)); then
+    printf '[qemu-gpu] lockdown: %s\n' "$lockdown_network" >&2
+  fi
   exit 0
 fi
 
@@ -957,16 +1055,61 @@ if [[ $storage_mode == persistent ]]; then
 else
   echo "[qemu-gpu] Starting a disposable Omarchy VM with $vcpu_count vCPUs and $memory_mib MiB RAM." >&2
 fi
+((lockdown_mode)) && echo "[qemu-gpu] Lockdown Mode: $lockdown_network (sandboxed QEMU, zero host integrations)" >&2
 echo "[qemu-gpu] Port forwarding: $port_forwarding_summary" >&2
 [[ -z $shared_folder ]] || echo "[qemu-gpu] Shared folder: $shared_folder (guest ~/$shared_folder_name)" >&2
 [[ -z $previous_disk ]] || echo "[qemu-gpu] Previous VM attached read-only: $previous_disk" >&2
 echo '[qemu-gpu] Launch phase: starting' >&2
-"$qemu_exec" "${qemu_args[@]}" &
+
+if ((lockdown_mode)) && [[ $lockdown_network == isolated ]]; then
+  (
+    cd "$isolated_net_dir"
+    exec /usr/bin/env -i PATH=/usr/bin:/bin \
+      "$sandbox_exec_bin" -f "$isolated_net_sandbox_profile" \
+      -D "HELPER_BIN=$isolated_net_bin" \
+      -D "RUNTIME_DIR=$resources_dir/runtime" \
+      -D "NET_DIR=$isolated_net_dir" \
+      -- "$isolated_net_bin" --socket "$isolated_net_socket" --parent-pid "$$" 9>&-
+  ) &
+  isolated_net_pid=$!
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    [[ -S $isolated_net_socket ]] && break
+    kill -0 "$isolated_net_pid" 2>/dev/null || fail "the isolated networking helper exited before it was ready"
+    sleep 0.05
+  done
+  [[ -S $isolated_net_socket ]] || fail "the isolated networking helper did not become ready"
+fi
+
+if ((lockdown_mode)); then
+  mkdir -m 700 "$work_dir/home" "$work_dir/tmp"
+  lockdown_env=(
+    /usr/bin/env -i
+    PATH=/usr/bin:/bin
+    "HOME=$work_dir/home"
+    "CFFIXED_USER_HOME=$work_dir/home"
+    "TMPDIR=$work_dir/tmp"
+    "LANG=${LANG:-en_US.UTF-8}"
+    "TRYOMARCHY_DISPLAY_SOCKET=$TRYOMARCHY_DISPLAY_SOCKET"
+    "TRYOMARCHY_KEYBOARD=$TRYOMARCHY_KEYBOARD"
+  )
+  [[ -z ${__CF_USER_TEXT_ENCODING:-} ]] || lockdown_env+=("__CF_USER_TEXT_ENCODING=$__CF_USER_TEXT_ENCODING")
+  [[ -z ${TRYOMARCHY_PRODUCT_ICON:-} ]] || lockdown_env+=("TRYOMARCHY_PRODUCT_ICON=$TRYOMARCHY_PRODUCT_ICON")
+  [[ -z ${TRYOMARCHY_CAPS_LOCK:-} ]] || lockdown_env+=("TRYOMARCHY_CAPS_LOCK=$TRYOMARCHY_CAPS_LOCK")
+  [[ -z ${TRYOMARCHY_NOTCH:-} ]] || lockdown_env+=("TRYOMARCHY_NOTCH=$TRYOMARCHY_NOTCH")
+  [[ -z ${TRYOMARCHY_DISPLAY_LAYOUT:-} ]] || lockdown_env+=("TRYOMARCHY_DISPLAY_LAYOUT=$TRYOMARCHY_DISPLAY_LAYOUT")
+  (
+    cd "$work_dir"
+    exec "${lockdown_env[@]}" "${qemu_launch_cmd[@]}"
+  ) &
+else
+  "${qemu_launch_cmd[@]}" &
+fi
 qemu_pid=$!
 printf '%s\n' "$qemu_pid" >"$work_dir/.qemu.pid"
 
 for ((attempt = 0; attempt < 200; attempt++)); do
-  [[ -S $qmp_socket && -S $guest_socket ]] && { ! bridge_enabled settings || [[ -S $settings_socket ]]; } && break
+  [[ -S $qmp_socket ]] && { ((lockdown_mode)) || [[ -S $guest_socket ]]; } &&
+    { ! bridge_enabled settings || [[ -S $settings_socket ]]; } && break
   kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before it was ready"
   sleep 0.05
 done
@@ -978,16 +1121,20 @@ echo "[qemu-gpu] Ready. QMP: $qmp_socket" >&2
 # Audio is the guest's sound transport: QEMU without it is a failed session.
 # The others are conveniences; each restarts up to five times, then only its
 # feature stays unavailable for the rest of the session.
+# Lockdown Mode runs zero host bridges.
 status_file="$vm_dir/guest-status.json"
 [[ $storage_mode == persistent ]] || status_file="$work_dir/guest-status.json"
-bridge_names=(audio)
-for bridge in clipboard authentication camera battery timezone stay-awake; do
-  bridge_enabled "$bridge" && bridge_names+=("$bridge")
-done
-bridge_names+=(guest-status)
-[[ -z $fido_device ]] || bridge_names+=(fido)
+bridge_names=()
+if ((!lockdown_mode)); then
+  bridge_names=(audio)
+  for bridge in clipboard authentication camera battery timezone stay-awake; do
+    bridge_enabled "$bridge" && bridge_names+=("$bridge")
+  done
+  bridge_names+=(guest-status)
+  [[ -z $fido_device ]] || bridge_names+=(fido)
+fi
 bridge_restarts=()
-for _ in "${bridge_names[@]}"; do bridge_restarts+=(0); done
+for _ in ${bridge_names[@]+"${bridge_names[@]}"}; do bridge_restarts+=(0); done
 start_bridge() { # index
   case ${bridge_names[$1]} in
     audio) "$native_bridge" --bridge-native-audio "$qemu_pid" "$audio_socket" "$audio_routes" 9>&- & ;;
@@ -1018,6 +1165,14 @@ is_running() {
 
 # Bash 3.2 has no `wait -n`; poll QEMU, the bridges and the network session.
 while is_running "$qemu_pid"; do
+  if [[ -n $isolated_net_pid ]] && ! is_running "$isolated_net_pid"; then
+    # QEMU closes its stream socket before finishing its own shutdown.
+    for ((attempt = 0; attempt < 40; attempt++)); do
+      is_running "$qemu_pid" || break 2
+      sleep 0.05
+    done
+    fail "the isolated networking helper stopped while Omarchy was running"
+  fi
   if [[ $QEMU_NETWORK_MODE == bridged ]]; then
     if [[ -f $QEMU_NETWORK_DIRECTORY/failed ]]; then
       cat "$QEMU_NETWORK_DIRECTORY/log" >&2
@@ -1054,7 +1209,7 @@ if wait "$qemu_pid"; then qemu_status=0; else qemu_status=$?; fi
 qemu_pid=""
 # Let the audio bridge drain after QEMU closes its channel.
 for ((attempt = 0; attempt < 40; attempt++)); do
-  [[ ${bridge_pids[0]} =~ ^[0-9]+$ ]] && is_running "${bridge_pids[0]}" || break
+  [[ ${bridge_pids[0]:-} =~ ^[0-9]+$ ]] && is_running "${bridge_pids[0]}" || break
   sleep 0.05
 done
 exit "$qemu_status"
