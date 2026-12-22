@@ -58,6 +58,10 @@ RESPONSE_FIELDS = REQUEST_FIELDS | {
     "signature",
 }
 STATE_FIELDS = {"guestId", "keyId", "publicKey", "version"}
+UNLOCK_SERVICES = {
+    "onepassword-unlock": "com.1password.1Password.unlock",
+    "bitwarden-unlock": "com.bitwarden.Bitwarden.unlock",
+}
 
 
 class AuthorizationError(Exception):
@@ -98,7 +102,7 @@ def validate_request(request: dict[str, object]) -> None:
         set(request) != REQUEST_FIELDS
         or request.get("type") != "authorize"
         or request.get("version") != PROTOCOL_VERSION
-        or request.get("operation") not in {"disable", "enroll", "sudo", "onepassword-unlock"}
+        or request.get("operation") not in {"disable", "enroll", "sudo", *UNLOCK_SERVICES}
         or not isinstance(request.get("requestId"), str)
         or not isinstance(request.get("challenge"), str)
         or not isinstance(request.get("guestId"), str)
@@ -118,12 +122,14 @@ def validate_request(request: dict[str, object]) -> None:
         or not HEX_32_PATTERN.fullmatch(request["guestId"])
     ):
         raise AuthorizationError("invalid request identity")
-    if request["operation"] == "onepassword-unlock":
-        if (request["service"] != "com.1password.1Password.unlock"
+    if request["operation"] in UNLOCK_SERVICES:
+        if (
+            request["service"] != UNLOCK_SERVICES[request["operation"]]
             or not ACCOUNT_PATTERN.fullmatch(request["user"])
             or request["requestingUser"] != request["user"]
-            or request["tty"]):
-            raise AuthorizationError("invalid 1Password unlock context")
+            or request["tty"]
+        ):
+            raise AuthorizationError(f"invalid {request['operation']} context")
         return
     if request["service"] != "sudo":
         raise AuthorizationError("invalid sudo authentication service")
@@ -259,7 +265,7 @@ def public_key_pem(public_key: bytes) -> bytes:
 
 
 def verify_signature(public_key: bytes, signature: bytes, payload: bytes) -> bool:
-    temporary_root = "/run" if Path("/run").is_dir() else None
+    temporary_root = "/run" if Path("/run").is_dir() and os.access("/run", os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="try-omarchy-auth-", dir=temporary_root) as directory:
         key_path = Path(directory) / "host-key.pem"
         signature_path = Path(directory) / "approval.sig"
@@ -637,22 +643,27 @@ def authenticate_pam() -> bool:
         return False
 
 
-def authenticate_onepassword(user: str) -> None:
+def authenticate_unlock(operation: str, user: str) -> None:
     if os.getuid() != 0 or os.geteuid() != 0:
-        raise AuthorizationError("1Password authorization requires the root agent")
+        raise AuthorizationError("unlock authorization requires the root agent")
+    if operation not in UNLOCK_SERVICES:
+        raise AuthorizationError("unknown unlock operation")
     pinned_public_key, guest_id = load_state()
     request = make_request(
-        "onepassword-unlock", guest_id=guest_id, user=user, requesting_user=user,
-        service="com.1password.1Password.unlock",
+        operation,
+        guest_id=guest_id,
+        user=user,
+        requesting_user=user,
+        service=UNLOCK_SERVICES[operation],
     )
     response = exchange(request)
     verify_approval(request, response, pinned_public_key=pinned_public_key)
 
 
 def main() -> int:
-    if len(sys.argv) == 3 and sys.argv[1] == "onepassword-unlock":
+    if len(sys.argv) == 3 and sys.argv[1] in UNLOCK_SERVICES:
         try:
-            authenticate_onepassword(sys.argv[2])
+            authenticate_unlock(sys.argv[1], sys.argv[2])
             return 0
         except (AuthorizationError, OSError, subprocess.SubprocessError, TimeoutError):
             print("Touch ID approval unavailable; use the normal password prompt.", file=sys.stderr)

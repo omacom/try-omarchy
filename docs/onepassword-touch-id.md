@@ -11,17 +11,17 @@ The `try-omarchy` package ships the agent, its password dialog and the
 GObject bindings, GTK 3 and polkit (PolkitAgent introspection). The unit stays
 off until you enable it.
 
-1. Pair Touch ID: enable **Touch ID for sudo** in the Omarchy menu
-   (**Setup > Security**).
-2. Install 1Password (**Install > Service > 1Password**), sign in, and turn on
+1. Install 1Password (**Install > Service > 1Password**), sign in, and turn on
    **Settings > Security > Unlock using system authentication**. Lock and
    unlock once with the account password, and keep the app running.
-3. Choose **Setup > Security > Touch ID for 1Password** in the Omarchy menu, or
+2. Choose **Setup > Security > Touch ID for 1Password** in the Omarchy menu, or
    run:
 
    ```sh
    try-omarchy-onepassword-touch-id enable
    ```
+
+   If Touch ID is not paired yet, this runs `try-omarchy-touch-id enable` first.
 
 1Password's own policy still requires the account password after an app
 restart and when its password-confirmation interval expires.

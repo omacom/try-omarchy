@@ -145,6 +145,31 @@ else
   ok "no core dumps"
 fi
 
+# Bitwarden Touch ID setup registers com.bitwarden.Bitwarden.unlock with polkitd.
+bw_shims=$(mktemp -d /tmp/bw-check.XXXXXX)
+printf '#!/bin/bash\nexit 0\n' >"$bw_shims/gum"
+chmod 0755 "$bw_shims/gum"
+printf '{}\n' >"$bw_shims/pairing.json"
+if PATH="$bw_shims:$PATH" \
+  TRY_OMARCHY_BITWARDEN_USER="$CI_USER" \
+  TRY_OMARCHY_BITWARDEN_EXECUTABLE=/usr/bin/true \
+  TRY_OMARCHY_PAIRING="$bw_shims/pairing.json" \
+  TRY_OMARCHY_SUDO="" \
+  /usr/bin/try-omarchy-bitwarden-touch-id enable >/tmp/bw-enable.log 2>&1 &&
+  pkaction --action-id com.bitwarden.Bitwarden.unlock >/dev/null 2>&1 &&
+  PATH="$bw_shims:$PATH" \
+  TRY_OMARCHY_BITWARDEN_USER="$CI_USER" \
+  TRY_OMARCHY_SUDO="" \
+  /usr/bin/try-omarchy-bitwarden-touch-id disable >/tmp/bw-disable.log 2>&1 &&
+  [[ ! -e /etc/polkit-1/actions/com.bitwarden.Bitwarden.policy ]]; then
+  ok "Bitwarden Touch ID registers and cleans up com.bitwarden.Bitwarden.unlock in polkit"
+else
+  bad "Bitwarden Touch ID polkit policy setup failed"
+  cat /tmp/bw-enable.log /tmp/bw-disable.log 2>/dev/null | sed 's/^/     /'
+fi
+rmdir --ignore-fail-on-non-empty /etc/polkit-1/actions 2>/dev/null || true
+rm -rf "$bw_shims" /tmp/bw-enable.log /tmp/bw-disable.log
+
 # --- network -------------------------------------------------------------------------
 if curl -fsS --max-time 20 -o /dev/null https://pkgs.omarchy.org/edge/aarch64/omarchy.db; then
   ok "the guest reaches Omarchy's package repository"

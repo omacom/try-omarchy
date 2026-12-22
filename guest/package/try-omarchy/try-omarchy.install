@@ -98,5 +98,9 @@ post_upgrade() {
   if [ "$(vercmp "$2" 0.1.0-39)" -lt 0 ]; then
     systemctl try-restart try-omarchy-host-config.service >/dev/null 2>&1 || true
   fi
+  if [ "$(vercmp "$1" 0.1.0-59)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-59)" -lt 0 ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl try-restart --no-block 'try-omarchy-onepassword-touch-id@*.service' 'try-omarchy-bitwarden-touch-id@*.service' >/dev/null 2>&1 || true
+  fi
   _reload_logind
 }

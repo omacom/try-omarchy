@@ -5,7 +5,7 @@ install running in the Mac app (see [the architecture](../../docs/architecture.m
 
 - the host bridges: clipboard, audio, camera, battery (including the DKMS
   `try-omarchy-battery` module, whose source is in `try-omarchy/battery`),
-  time zone, Touch ID for sudo and 1Password, opt-in USB FIDO forwarding, and the settings port;
+  time zone, Touch ID for sudo, 1Password and Bitwarden, opt-in USB FIDO forwarding, and the settings port;
 - the Mac shared folder mount and the home-folder link;
 - the launcher's per-boot settings;
 - first-boot language seeding and the Mac JIS 英数/かな keys;

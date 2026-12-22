@@ -10,6 +10,7 @@ enum NativeAuthenticationOperation: String, Equatable {
     case enroll
     case sudo
     case onePasswordUnlock = "onepassword-unlock"
+    case bitwardenUnlock = "bitwarden-unlock"
 
     var localizedReason: String { localizedReason(productName: ProductName.current) }
 
@@ -23,6 +24,8 @@ enum NativeAuthenticationOperation: String, Equatable {
             "Approve sudo in the focused \(productName) guest"
         case .onePasswordUnlock:
             "Unlock 1Password in the focused \(productName) guest"
+        case .bitwardenUnlock:
+            "Unlock Bitwarden in the focused \(productName) guest"
         }
     }
 }
@@ -79,6 +82,11 @@ struct NativeAuthenticationRequest: Equatable {
             guard service == "com.1password.1Password.unlock",
                   isAccountName(user), requestingUser == user, tty.isEmpty else {
                 throw HelperError.io("guest sent invalid 1Password unlock context")
+            }
+        case .bitwardenUnlock:
+            guard service == "com.bitwarden.Bitwarden.unlock",
+                  isAccountName(user), requestingUser == user, tty.isEmpty else {
+                throw HelperError.io("guest sent invalid Bitwarden unlock context")
             }
         }
 

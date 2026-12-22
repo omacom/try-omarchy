@@ -845,7 +845,7 @@ class MenuEntries(unittest.TestCase):
 }
 """
     OWN = {"setup.try-omarchy", "setup.security.touch-id", "setup.security.onepassword-touch-id",
-           "setup.import-previous-vm"}
+           "setup.security.bitwarden-touch-id", "setup.import-previous-vm"}
     CHANGED = {"update.timezone", "setup.direct-boot", "update.firmware", "update.hardware.wifi",
                "update.hardware.bluetooth", "appearance.top-bar.indicators.battery-percentage-on",
                "appearance.top-bar.indicators.battery-percentage-off",
@@ -921,6 +921,7 @@ class MenuEntries(unittest.TestCase):
         self.assertEqual(parsed["update.hardware.wifi"], {"when": "! omarchy-hw-vm", "label": "Mine"})
         # Nothing re-added; only rows of later releases are new.
         self.assertEqual(set(parsed), {"update.firmware", "update.hardware.wifi", "setup.import-previous-vm",
+                                       "setup.security.bitwarden-touch-id",
                                        "appearance.top-bar.indicators.battery-percentage-on",
                                        "appearance.top-bar.indicators.battery-percentage-off"})
 
@@ -957,7 +958,7 @@ class MenuEntries(unittest.TestCase):
         legacy = self.entries_module()["LEGACY"]["update.timezone"]
         self.menu.write_text("{\n" + legacy + "}\n")
         self.state.mkdir(parents=True)
-        (self.state / "menu-entries").write_text("8\n")
+        (self.state / "menu-entries").write_text(f"{self.entries_module()['RELEASE']}\n")
         self.omarchy.write_text(self.moved_timezone())
         self.entries()
         parsed = self.parse(self.menu.read_text())
@@ -1049,9 +1050,10 @@ class MenuEntries(unittest.TestCase):
         (self.state / "menu-entries-v1").touch()
         self.entries()
         self.assertEqual(set(self.parse(self.menu.read_text())),
-                         {"setup.security.onepassword-touch-id", "setup.import-previous-vm"} | self.CHANGED)
+                         {"setup.security.onepassword-touch-id", "setup.security.bitwarden-touch-id",
+                          "setup.import-previous-vm"} | self.CHANGED)
         self.entries()
-        self.assertEqual(len(self.parse(self.menu.read_text())), 2 + len(self.CHANGED))
+        self.assertEqual(len(self.parse(self.menu.read_text())), 3 + len(self.CHANGED))
         self.assertEqual(self.menu.read_text().count("// Try Omarchy:"), 1)
 
     def test_an_existing_header_is_not_repeated(self):
@@ -1061,7 +1063,8 @@ class MenuEntries(unittest.TestCase):
         (self.state / "menu-entries").write_text("2\n")
         self.entries()
         text = self.menu.read_text()
-        self.assertEqual(set(self.parse(text)), {"setup.import-previous-vm"} | self.CHANGED)
+        self.assertEqual(set(self.parse(text)),
+                         {"setup.security.bitwarden-touch-id", "setup.import-previous-vm"} | self.CHANGED)
         self.assertEqual(text.count("// Try Omarchy:"), 1)
 
     def test_keeps_user_rows_and_creates_missing_file(self):
@@ -2645,8 +2648,445 @@ class OnePassword(unittest.TestCase):
     def test_enables_the_shipped_unit(self):
         command = (FILES / "usr/bin/try-omarchy-onepassword-touch-id").read_text()
         self.assertIn('unit="try-omarchy-onepassword-touch-id@$user.service"', command)
-        self.assertTrue((FILES / "usr/lib/systemd/system/try-omarchy-onepassword-touch-id@.service").is_file())
+        unit = FILES / "usr/lib/systemd/system/try-omarchy-onepassword-touch-id@.service"
+        self.assertTrue(unit.is_file())
+        unit_text = unit.read_text()
+        self.assertIn("try-omarchy-package-install.service", unit_text)
+        self.assertIn("ExecStart=/usr/lib/try-omarchy/polkit-touch-id-agent --app 1password --user %i",
+                      unit_text)
         self.assertIn("sudo systemctl enable --now", command)
+
+    def test_pairs_touch_id_inline_when_unpaired_and_rejects_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "calls"
+            shims = tmp / "bin"
+            shims.mkdir()
+            executable = tmp / "1password"
+            executable.write_text("#!/bin/sh\n")
+            executable.chmod(0o755)
+            pairing = tmp / "native-authentication.json"
+            touch_id = tmp / "touch-id"
+            touch_id.write_text(f'#!/bin/bash\nprintf "touch-id %s\\n" "$*" >>"{log}"\n'
+                                f'[[ -n ${"{PAIR_CREATE:-}"} ]] && echo "{{}}" >"{pairing}"\n'
+                                'exit "${PAIR_EXIT:-0}"\n')
+            touch_id.chmod(0o755)
+            (shims / "gum").write_text("#!/bin/bash\nexit 0\n")
+            (shims / "omarchy").write_text("#!/bin/bash\nexit 0\n")
+            (shims / "sudo").write_text('#!/bin/bash\nexec "$@"\n')
+            (shims / "systemctl").write_text(f'#!/bin/bash\n[[ $1 == is-enabled ]] && exit 1\n'
+                                             f'printf "systemctl %s\\n" "$*" >>"{log}"\n')
+            for tool in shims.iterdir():
+                tool.chmod(0o755)
+            env = {
+                "PATH": f"{shims}:{os.environ['PATH']}",
+                "TRY_OMARCHY_ONEPASSWORD_USER": "test",
+                "TRY_OMARCHY_ONEPASSWORD_EXECUTABLE": str(executable),
+                "TRY_OMARCHY_PAIRING": str(pairing),
+                "TRY_OMARCHY_TOUCH_ID": str(touch_id),
+            }
+            root_result = run(FILES / "usr/bin/try-omarchy-onepassword-touch-id", "enable",
+                              env={**env, "TRY_OMARCHY_ONEPASSWORD_USER": "root"}, check=False)
+            self.assertNotEqual(root_result.returncode, 0)
+
+            canceled = run(FILES / "usr/bin/try-omarchy-onepassword-touch-id", "enable",
+                           env={**env, "PAIR_EXIT": "130"}, check=False)
+            self.assertEqual(canceled.returncode, 130)
+
+            run(FILES / "usr/bin/try-omarchy-onepassword-touch-id", "enable",
+                env={**env, "PAIR_CREATE": "1"})
+            self.assertEqual(log.read_text().splitlines()[-2:], [
+                "touch-id enable",
+                "systemctl enable --now try-omarchy-onepassword-touch-id@test.service",
+            ])
+
+    def test_post_upgrade_restarts_running_polkit_touch_id_agents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "calls"
+            systemctl = tmp / "systemctl"
+            systemctl.write_text('#!/bin/bash\nprintf \'%s\\n\' "$*" >>"$TEST_LOG"\n')
+            systemctl.chmod(0o755)
+            vercmp = tmp / "vercmp"
+            vercmp.write_text('#!/usr/bin/python3\nimport re, sys\n'
+                              'a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\n'
+                              'print((a > b) - (a < b))\n')
+            vercmp.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "TEST_LOG": str(log)}
+            log.write_text("")
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-59 0.1.0-58', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            calls = log.read_text().splitlines()
+            restart = ("try-restart --no-block try-omarchy-onepassword-touch-id@*.service "
+                       "try-omarchy-bitwarden-touch-id@*.service")
+            self.assertIn("daemon-reload", calls)
+            self.assertIn(restart, calls)
+            self.assertLess(calls.index("daemon-reload"), calls.index(restart))
+
+            log.write_text("")
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-60 0.1.0-59', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertNotIn(restart, log.read_text().splitlines())
+
+
+class Bitwarden(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.log = self.tmp / "calls"
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.executable = self.tmp / "bitwarden-app"
+        self.executable.write_text("#!/bin/sh\n")
+        self.executable.chmod(0o755)
+        self.pairing = self.tmp / "native-authentication.json"
+        self.pairing.write_text("{}\n")
+        self.touch_id = self.tmp / "touch-id"
+        self.touch_id.write_text(f'#!/bin/bash\nprintf "touch-id %s\\n" "$*" >>"{self.log}"\n'
+                                 f'[[ -n ${"{PAIR_CREATE:-}"} ]] && echo "{{}}" >"{self.pairing}"\n'
+                                 'exit "${PAIR_EXIT:-0}"\n')
+        self.touch_id.chmod(0o755)
+        self.policy_source = FILES / "usr/share/try-omarchy/com.bitwarden.Bitwarden.policy"
+        self.policy_target = self.tmp / "etc/polkit-1/actions/com.bitwarden.Bitwarden.policy"
+        self.wants_dir = self.tmp / "wants"
+        self.wants_dir.mkdir()
+        self.pkaction_present = self.tmp / "pkaction-present"
+        self.polkit_reloaded = self.tmp / "polkit-reloaded"
+        self.polkit_restarted = self.tmp / "polkit-restarted"
+        (self.bin / "gum").write_text("#!/bin/bash\nexit 0\n")
+        (self.bin / "omarchy").write_text("#!/bin/bash\nexit 0\n")
+        (self.bin / "pkaction").write_text(f'''#!/bin/bash
+[[ -e "{self.pkaction_present}" ]] && exit 0
+[[ ${"{PKACTION_BROKEN:-0}"} == 1 ]] && exit 1
+if [[ ${"{PKACTION_NEEDS_RESTART:-0}"} == 1 ]]; then
+  [[ -e "{self.polkit_restarted}" ]] || exit 1
+else
+  [[ -e "{self.polkit_reloaded}" || -e "{self.polkit_restarted}" ]] || exit 1
+fi
+[[ -f "{self.policy_target}" ]] && grep -Fq "<action id=\\"$2\\">" "{self.policy_target}"
+''')
+        (self.bin / "systemctl").write_text(f'''#!/bin/bash
+for unit in "$@"; do :; done
+if [[ $1 == is-enabled ]]; then
+  [[ -e "{self.wants_dir}/$unit" ]]
+  exit $?
+fi
+printf 'systemctl %s\\n' "$*" >>"{self.log}"
+case $1 in
+  enable) touch "{self.wants_dir}/$unit" ;;
+  disable) rm -f "{self.wants_dir}/$unit" ;;
+  try-reload-or-restart)
+    if [[ -f "{self.policy_target}" ]]; then touch "{self.polkit_reloaded}"; else rm -f "{self.polkit_reloaded}"; fi
+    ;;
+  try-restart)
+    if [[ -f "{self.policy_target}" ]]; then touch "{self.polkit_restarted}"; else rm -f "{self.polkit_restarted}" "{self.polkit_reloaded}"; fi
+    ;;
+esac
+''')
+        for tool in self.bin.iterdir():
+            tool.chmod(0o755)
+        self.env = {
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "TRY_OMARCHY_BITWARDEN_USER": "test",
+            "TRY_OMARCHY_BITWARDEN_EXECUTABLE": str(self.executable),
+            "TRY_OMARCHY_PAIRING": str(self.pairing),
+            "TRY_OMARCHY_TOUCH_ID": str(self.touch_id),
+            "TRY_OMARCHY_BITWARDEN_POLICY_SOURCE": str(self.policy_source),
+            "TRY_OMARCHY_BITWARDEN_POLICY_TARGET": str(self.policy_target),
+            "TRY_OMARCHY_BITWARDEN_WANTS_DIR": str(self.wants_dir),
+            "TRY_OMARCHY_SUDO": "",
+        }
+
+    def test_enables_the_shipped_unit(self):
+        command = (FILES / "usr/bin/try-omarchy-bitwarden-touch-id").read_text()
+        self.assertIn('unit="try-omarchy-bitwarden-touch-id@$user.service"', command)
+        unit = FILES / "usr/lib/systemd/system/try-omarchy-bitwarden-touch-id@.service"
+        self.assertTrue(unit.is_file())
+        unit_text = unit.read_text()
+        self.assertIn("try-omarchy-package-install.service", unit_text)
+        self.assertIn("ExecStart=/usr/lib/try-omarchy/polkit-touch-id-agent --app bitwarden --user %i",
+                      unit_text)
+        self.assertIn('<action id="com.bitwarden.Bitwarden.unlock">', self.policy_source.read_text())
+        self.assertIn("<allow_active>auth_self</allow_active>", self.policy_source.read_text())
+
+    def test_installs_missing_polkit_policy_and_removes_it_on_disable(self):
+        result = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env)
+        self.assertTrue(self.policy_target.is_file())
+        self.assertEqual(self.policy_target.read_text(), self.policy_source.read_text())
+        run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock", env=self.env)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "systemctl try-reload-or-restart polkit.service",
+            "systemctl enable --now try-omarchy-bitwarden-touch-id@test.service",
+        ])
+        self.assertLess(
+            result.stdout.index("Touch ID unlock is enabled for Bitwarden."),
+            result.stdout.index("File > Settings > Security > Unlock with system authentication"),
+        )
+        self.assertNotIn("lock and unlock once", result.stdout)
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.assertFalse(self.policy_target.exists())
+        self.assertNotEqual(
+            run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock",
+                env=self.env, check=False).returncode,
+            0,
+        )
+        self.assertEqual(self.log.read_text().splitlines()[-2:], [
+            "systemctl disable --now try-omarchy-bitwarden-touch-id@test.service",
+            "systemctl try-reload-or-restart polkit.service",
+        ])
+
+    def test_keeps_shared_policy_while_another_user_remains_enabled_and_repairs_missing_policy(self):
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env)
+        other_env = {**self.env, "TRY_OMARCHY_BITWARDEN_USER": "other"}
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=other_env)
+        self.assertTrue(self.policy_target.is_file())
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.assertTrue(self.policy_target.is_file())
+        run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock", env=other_env)
+
+        self.policy_target.unlink()
+        self.polkit_reloaded.unlink(missing_ok=True)
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=other_env)
+        self.assertTrue(self.policy_target.is_file())
+        run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock", env=other_env)
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=other_env)
+        self.assertFalse(self.policy_target.exists())
+
+    def test_restarts_polkit_when_reload_does_not_register_and_fails_when_unregistered(self):
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+            env={**self.env, "PKACTION_NEEDS_RESTART": "1"})
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "systemctl try-reload-or-restart polkit.service",
+            "systemctl try-restart polkit.service",
+            "systemctl enable --now try-omarchy-bitwarden-touch-id@test.service",
+        ])
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.log.write_text("")
+        failed = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+                     env={**self.env, "PKACTION_BROKEN": "1"}, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse((self.wants_dir / "try-omarchy-bitwarden-touch-id@test.service").exists())
+
+    def test_skips_policy_when_already_registered_and_keeps_user_edited_policy(self):
+        self.pkaction_present.touch()
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env)
+        self.assertFalse(self.policy_target.exists())
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "systemctl enable --now try-omarchy-bitwarden-touch-id@test.service",
+        ])
+
+        self.policy_target.parent.mkdir(parents=True, exist_ok=True)
+        self.policy_target.write_text("<!-- custom -->\n")
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.assertEqual(self.policy_target.read_text(), "<!-- custom -->\n")
+
+    def test_refuses_to_clobber_custom_policy_or_follow_symlinks(self):
+        self.policy_target.parent.mkdir(parents=True, exist_ok=True)
+        self.policy_target.write_text("<!-- custom -->\n")
+        result = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.policy_target.read_text(), "<!-- custom -->\n")
+
+        self.policy_target.unlink()
+        self.policy_target.symlink_to(self.policy_source)
+        result = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.policy_target.is_symlink())
+
+        (self.wants_dir / "try-omarchy-bitwarden-touch-id@test.service").touch()
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.assertTrue(self.policy_target.is_symlink())
+
+    def test_pairs_touch_id_inline_when_unpaired(self):
+        self.pairing.unlink()
+        canceled = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+                       env={**self.env, "PAIR_EXIT": "130"}, check=False)
+        self.assertEqual(canceled.returncode, 130)
+        self.assertFalse(self.policy_target.exists())
+
+        missing = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+                      env=self.env, check=False)
+        self.assertEqual(missing.returncode, 1)
+        self.assertFalse(self.policy_target.exists())
+
+        self.log.write_text("")
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+            env={**self.env, "PAIR_CREATE": "1"})
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "touch-id enable",
+            "systemctl try-reload-or-restart polkit.service",
+            "systemctl enable --now try-omarchy-bitwarden-touch-id@test.service",
+        ])
+
+    def test_rejects_root_account(self):
+        result = run(
+            FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+            env={**self.env, "TRY_OMARCHY_BITWARDEN_USER": "root"}, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not root", result.stderr)
+        self.assertFalse(self.log.exists())
+
+
+class UnlockAuthenticationProtocol(unittest.TestCase):
+    def setUp(self):
+        self.broker = load(LIB / "native-authentication-broker", "broker")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.private_key = self.tmp / "key.pem"
+        self.public_key_der = self.tmp / "pub.der"
+        subprocess.run([str(self.broker.OPENSSL), "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                        "-out", str(self.private_key)], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        subprocess.run([str(self.broker.OPENSSL), "pkey", "-in", str(self.private_key), "-pubout", "-outform", "DER",
+                        "-out", str(self.public_key_der)], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        self.public_key = self.public_key_der.read_bytes()[len(self.broker.P256_SPKI_PREFIX):]
+
+    def sign(self, request):
+        import hashlib
+        issued_at = 1_788_623_100
+        expires_at = issued_at + self.broker.APPROVAL_LIFETIME_SECONDS
+        key_id = hashlib.sha256(self.public_key).hexdigest()
+        response = {
+            **request,
+            "type": "authorization-result",
+            "approved": True,
+            "issuedAt": issued_at,
+            "expiresAt": expires_at,
+            "keyId": key_id,
+            "publicKey": base64.b64encode(self.public_key).decode("ascii"),
+        }
+        payload = self.broker.authorization_payload(request, response)
+        sig = subprocess.run([str(self.broker.OPENSSL), "dgst", "-sha256", "-sign", str(self.private_key)],
+                             input=payload, capture_output=True, check=True).stdout
+        response["signature"] = base64.b64encode(sig).decode("ascii")
+        return response
+
+    def test_unlock_approvals_are_bound_to_their_app_action_and_identity(self):
+        for operation, service, other_service in (
+            ("onepassword-unlock", "com.1password.1Password.unlock", "com.bitwarden.Bitwarden.unlock"),
+            ("bitwarden-unlock", "com.bitwarden.Bitwarden.unlock", "com.1password.1Password.unlock"),
+        ):
+            with self.subTest(operation=operation):
+                request = self.broker.make_request(
+                    operation, guest_id="ef" * 32, user="test", requesting_user="test",
+                    service=service, tty="",
+                )
+                response = self.sign(request)
+                self.broker.verify_approval(
+                    request, response, pinned_public_key=self.public_key, now=response["issuedAt"],
+                )
+                for field, value in (
+                    ("service", "sudo"), ("service", other_service),
+                    ("requestingUser", "other"), ("tty", "/dev/pts/4"),
+                ):
+                    with self.assertRaises(self.broker.AuthorizationError):
+                        self.broker.validate_request({**request, field: value})
+                for field, value in (
+                    ("user", "other"), ("challenge", "cd" * 32),
+                    ("requestId", "33333333-3333-4333-8333-333333333333"),
+                ):
+                    with self.assertRaises(self.broker.AuthorizationError):
+                        self.broker.verify_approval(
+                            {**request, field: value}, {**response, field: value},
+                            pinned_public_key=self.public_key, now=response["issuedAt"],
+                        )
+                with self.assertRaises(self.broker.AuthorizationError):
+                    self.broker.verify_approval(
+                        request, response, pinned_public_key=self.public_key,
+                        now=response["expiresAt"] + 1,
+                    )
+
+
+class PolkitTouchIdAgent(unittest.TestCase):
+    def setUp(self):
+        self.agent = load(LIB / "polkit-touch-id-agent", "polkit_touch_id_agent")
+
+    def harness(self, app="bitwarden", *, alive=True, active=True, sender=True, canceled=False):
+        import threading
+        from types import SimpleNamespace
+        service = self.agent.Agent.__new__(self.agent.Agent)
+        service.app = app
+        service.profile = self.agent.PROFILES[app]
+        service.user = SimpleNamespace(pw_uid=1000, pw_name="test")
+        service.GLib = SimpleNamespace(Variant=lambda signature, value: value,
+                                       idle_add=lambda callback, *args: callback(*args))
+        service.call = mock.Mock()
+        service.active = mock.Mock(return_value=active)
+        service.authority_sender = mock.Mock(return_value=sender)
+        service.run_child = mock.Mock(return_value=True)
+        service.lock = threading.Lock()
+        request = {"process": SimpleNamespace(alive=lambda: alive),
+                   "sender": ":1.25", "cancel": threading.Event(),
+                   "invocation": mock.Mock()}
+        if canceled:
+            request["cancel"].set()
+        service.pending = {"cookie": request}
+        return service, request
+
+    def test_only_matching_unlock_action_uses_touch_id(self):
+        for app, expected_op in (("1password", "onepassword-unlock"), ("bitwarden", "bitwarden-unlock")):
+            with self.subTest(app=app):
+                service, request = self.harness(app)
+                service.authenticate("cookie", service.profile.unlock_action, "Authenticate",
+                                     [("unix-user", {"uid": 1000})], request)
+                self.assertEqual(service.run_child.call_count, 1)
+                self.assertIn(expected_op, service.run_child.call_args.args[0])
+                service.call.assert_called_once_with(
+                    "AuthenticationAgentResponse2",
+                    (1000, "cookie", ("unix-user", {"uid": 1000})),
+                )
+                request["invocation"].return_value.assert_called_once_with(None)
+
+    def test_other_apps_actions_and_users_fall_back_to_password_dialog(self):
+        for app, other_action in (
+            ("bitwarden", "com.1password.1Password.unlock"),
+            ("1password", "com.bitwarden.Bitwarden.unlock"),
+        ):
+            for action, uid in ((other_action, 1000), ("org.freedesktop.policykit.exec", 1000),
+                                (self.agent.PROFILES[app].unlock_action, 1001)):
+                with self.subTest(app=app, action=action, uid=uid):
+                    service, request = self.harness(app)
+                    service.authenticate("cookie", action, "Authenticate",
+                                         [("unix-user", {"uid": uid})], request)
+                    self.assertEqual(service.run_child.call_count, 1)
+                    args = service.run_child.call_args.args[0]
+                    self.assertTrue(args[0].endswith("polkit-password-dialog"))
+                    self.assertEqual(args[1:], ["--app", app])
+                    service.call.assert_not_called()
+
+    def test_denied_touch_id_falls_back_without_forging_a_response(self):
+        service, request = self.harness("bitwarden")
+        service.run_child.side_effect = [False, True]
+        service.authenticate("cookie", service.profile.unlock_action, "Authenticate",
+                             [("unix-user", {"uid": 1000})], request)
+        self.assertEqual(service.run_child.call_count, 2)
+        service.call.assert_not_called()
+
+    def test_cancellation_and_invalid_state_prevent_approval(self):
+        for options in ({"canceled": True}, {"alive": False}, {"active": False}, {"sender": False}):
+            with self.subTest(options=options):
+                service, request = self.harness("bitwarden", **options)
+                service.authenticate("cookie", service.profile.unlock_action, "Authenticate",
+                                     [("unix-user", {"uid": 1000})], request)
+                service.call.assert_not_called()
+
+    def test_untrusted_dbus_caller_is_rejected(self):
+        service, _ = self.harness("bitwarden", sender=False)
+        invocation = mock.Mock()
+        parameters = mock.Mock()
+        service.handle(None, ":1.99", "/dev/tryomarchy/Bitwarden/42", self.agent.AGENT_INTERFACE,
+                       "BeginAuthentication", parameters, invocation)
+        parameters.unpack.assert_not_called()
+        service.run_child.assert_not_called()
+        invocation.return_dbus_error.assert_called_once()
+
+    def test_stat_parser_handles_parentheses_and_spaces(self):
+        fields = ["S"] + ["0"] * 18 + ["123456"] + ["0"] * 4
+        self.assertEqual(self.agent.process_start_time("42 (Bitwarden (main)) " + " ".join(fields)), 123456)
 
 
 class ImportPrevious(unittest.TestCase):
