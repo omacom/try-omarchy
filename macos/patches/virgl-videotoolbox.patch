@@ -1,5 +1,5 @@
 diff --git a/meson.build b/meson.build
-index 5cf89e7..ced7373 100644
+index 69c1bb8..1c2b70f 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -135,7 +135,7 @@ if with_drm_renderers
@@ -11,7 +11,7 @@ index 5cf89e7..ced7373 100644
  libdrm_amdgpu_dep = dependency('libdrm_amdgpu', version : '>=2.4.121', required: with_drm_amdgpu)
  conf_data.set('ENABLE_LIBDRM', libdrm_dep.found())
  drm_uapi_dep = declare_dependency(
-@@ -407,12 +407,17 @@ endif
+@@ -399,12 +399,17 @@ endif
  
  with_video = get_option('video')
  if with_video
@@ -96,23 +96,24 @@ index f785352..01bead3 100644
  
  #if defined(__cplusplus)
 diff --git a/src/meson.build b/src/meson.build
-index 951f48e..fea4205 100644
+index 138301c..75c517f 100644
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -172,6 +172,12 @@ video_sources = [
+@@ -158,6 +158,13 @@ video_sources = [
     'vrend/vrend_video.c',
  ]
  
 +video_darwin_sources = [
 +   'vrend/virgl_video_vt.c',
 +   'vrend/virgl_video_vt_syntax.c',
++   'vrend/virgl_video_vt_syntax_av1.c',
 +   'vrend/vrend_video.c',
 +]
 +
  virgl_depends = [
     gallium_dep,
     epoxy_dep,
-@@ -254,8 +260,13 @@ if with_render_server_worker == 'thread'
+@@ -231,8 +238,13 @@ if with_render_server
  endif
  
  if with_video
@@ -185,10 +186,10 @@ index e954559..e873b72 100644
      struct virgl_video_dma_buf_plane {
 diff --git a/src/vrend/virgl_video_vt.c b/src/vrend/virgl_video_vt.c
 new file mode 100644
-index 0000000..b308716
+index 0000000..41649d7
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt.c
-@@ -0,0 +1,1587 @@
+@@ -0,0 +1,1941 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -216,6 +217,7 @@ index 0000000..b308716
 +#include "virgl_video.h"
 +#include "virgl_video_hw.h"
 +#include "virgl_video_vt_syntax.h"
++#include "virgl_video_vt_syntax_av1.h"
 +#include "vrend_debug.h"
 +
 +struct virgl_video_buffer {
@@ -268,6 +270,11 @@ index 0000000..b308716
 +    size_t last_sps_len;
 +    uint8_t last_pps[VT_MAX_PARAM_SET_BYTES];
 +    size_t last_pps_len;
++    uint8_t *av1_tu_buf;
++    size_t av1_tu_cap;
++    struct vt_av1_dpb_state av1_dpb;
++    struct vt_av1_seq_state av1_seq;
++    bool av1_seq_valid;
 +
 +    VTCompressionSessionRef enc_session;
 +    CMFormatDescriptionRef enc_last_fmt;
@@ -370,6 +377,12 @@ index 0000000..b308716
 +    codec->frame_avcc_buf = NULL;
 +    codec->frame_avcc_len = 0;
 +    codec->frame_avcc_cap = 0;
++    free(codec->av1_tu_buf);
++    codec->av1_tu_buf = NULL;
++    codec->av1_tu_cap = 0;
++    vt_av1_dpb_reset(&codec->av1_dpb);
++    memset(&codec->av1_seq, 0, sizeof(codec->av1_seq));
++    codec->av1_seq_valid = false;
 +}
 +
 +static void vt_destroy_enc_session(struct virgl_video_codec *codec)
@@ -452,6 +465,7 @@ index 0000000..b308716
 +{
 +    bool h264_ok;
 +    bool hevc_ok;
++    bool av1_ok;
 +
 +    if (!caps)
 +        return -1;
@@ -462,6 +476,7 @@ index 0000000..b308716
 +
 +    h264_ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
 +    hevc_ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
++    av1_ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
 +
 +    if (h264_ok) {
 +        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE,
@@ -482,6 +497,12 @@ index 0000000..b308716
 +        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
 +                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 186u,
 +                       VT_HEVC_MAX_WIDTH, VT_HEVC_MAX_DEC_HEIGHT, PIPE_FORMAT_P010);
++    }
++
++    if (av1_ok) {
++        add_vcap_entry(caps, PIPE_VIDEO_PROFILE_AV1_MAIN,
++                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM, 17u,
++                       VT_AV1_MAX_WIDTH, VT_AV1_MAX_HEIGHT, PIPE_FORMAT_NV12);
 +    }
 +
 +    if (h264_ok) {
@@ -525,6 +546,12 @@ index 0000000..b308716
 +        virgl_error("virgl_video_vt: create_codec rejected profile=%d ep=%d chroma=%d size=%ux%u\n",
 +                    (int)args->profile, (int)args->entrypoint,
 +                    (int)args->chroma_format, args->width, args->height);
++        return NULL;
++    }
++
++    if (vt_profile_is_av1(args->profile) &&
++        !VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
++        virgl_error("virgl_video_vt: create_codec rejected AV1 (no hardware decoder)\n");
 +        return NULL;
 +    }
 +
@@ -655,6 +682,11 @@ index 0000000..b308716
 +            codec->frame_avcc_cap = 0;
 +        }
 +        codec->frame_avcc_len = 0;
++        if (codec->av1_tu_cap > (4u * 1024u * 1024u)) {
++            free(codec->av1_tu_buf);
++            codec->av1_tu_buf = NULL;
++            codec->av1_tu_cap = 0;
++        }
 +        codec->frame_has_desc = false;
 +    } else if (codec->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
 +        if (codec->enc_pending_pb) {
@@ -669,6 +701,47 @@ index 0000000..b308716
 +    return 0;
 +}
 +
++static int vt_append_raw_bitstream(const uint8_t *src,
++                                   size_t src_len,
++                                   uint8_t **dst_buf,
++                                   size_t *dst_len,
++                                   size_t *dst_cap,
++                                   size_t max_total_bytes)
++{
++    size_t needed;
++
++    if (!src || src_len == 0)
++        return 0;
++    if (src_len > max_total_bytes || *dst_len > max_total_bytes - src_len)
++        return -1;
++
++    needed = *dst_len + src_len;
++    if (needed > *dst_cap || !*dst_buf) {
++        size_t new_cap = *dst_cap ? *dst_cap : 4096u;
++        uint8_t *grown;
++
++        while (new_cap < needed) {
++            if (new_cap > max_total_bytes / 2u) {
++                new_cap = max_total_bytes;
++                break;
++            }
++            new_cap *= 2u;
++        }
++        if (new_cap < needed)
++            return -1;
++
++        grown = realloc(*dst_buf, new_cap);
++        if (!grown)
++            return -1;
++        *dst_buf = grown;
++        *dst_cap = new_cap;
++    }
++
++    memcpy(*dst_buf + *dst_len, src, src_len);
++    *dst_len = needed;
++    return 0;
++}
++
 +int virgl_video_decode_bitstream(struct virgl_video_codec *codec,
 +                                 struct virgl_video_buffer *target,
 +                                 const union virgl_picture_desc *desc,
@@ -676,6 +749,8 @@ index 0000000..b308716
 +                                 const void * const *buffers,
 +                                 const unsigned *sizes)
 +{
++    bool is_av1;
++
 +    if (!vt_initialized || !codec || !target || !desc)
 +        return -1;
 +
@@ -688,19 +763,30 @@ index 0000000..b308716
 +
 +    codec->frame_desc = *desc;
 +    codec->frame_has_desc = true;
++    is_av1 = vt_profile_is_av1(codec->profile);
 +
 +    for (unsigned i = 0; i < num_buffers; i++) {
 +        if (!buffers || !sizes || sizes[i] == 0)
 +            continue;
 +        if (!buffers[i] || sizes[i] > VT_MAX_BITSTREAM_BYTES)
 +            return -1;
-+        if (vt_annexb_to_length_prefixed((const uint8_t *)buffers[i],
-+                                         sizes[i],
-+                                         &codec->frame_avcc_buf,
-+                                         &codec->frame_avcc_len,
-+                                         &codec->frame_avcc_cap,
-+                                         VT_MAX_BITSTREAM_BYTES) != 0)
-+            return -1;
++        if (is_av1) {
++            if (vt_append_raw_bitstream((const uint8_t *)buffers[i],
++                                        sizes[i],
++                                        &codec->frame_avcc_buf,
++                                        &codec->frame_avcc_len,
++                                        &codec->frame_avcc_cap,
++                                        VT_MAX_BITSTREAM_BYTES) != 0)
++                return -1;
++        } else {
++            if (vt_annexb_to_length_prefixed((const uint8_t *)buffers[i],
++                                             sizes[i],
++                                             &codec->frame_avcc_buf,
++                                             &codec->frame_avcc_len,
++                                             &codec->frame_avcc_cap,
++                                             VT_MAX_BITSTREAM_BYTES) != 0)
++                return -1;
++        }
 +    }
 +
 +    return 0;
@@ -858,10 +944,286 @@ index 0000000..b308716
 +    return 0;
 +}
 +
++static void vt_upload_decoded_pixel_buffer(struct virgl_video_codec *codec,
++                                           struct virgl_video_buffer *target,
++                                           CVPixelBufferRef decoded_pb,
++                                           bool want_16bit)
++{
++    IOSurfaceRef ios = CVPixelBufferGetIOSurface(decoded_pb);
++
++    if (ios && vt_callbacks && vt_callbacks->decode_completed) {
++        target->dmabuf.buf = target;
++        target->dmabuf.iosurface = (void *)ios;
++        target->dmabuf.format = target->format;
++        target->dmabuf.is_16bit = want_16bit;
++        target->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(decoded_pb);
++        target->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(decoded_pb);
++        target->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
++        target->dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
++        vt_callbacks->decode_completed(codec, &target->dmabuf);
++        target->dmabuf.iosurface = NULL;
++    }
++}
++
++static int vt_create_av1_format_desc(int32_t max_width,
++                                     int32_t max_height,
++                                     const uint8_t *av1c,
++                                     size_t av1c_len,
++                                     CMVideoFormatDescriptionRef *fmt_out)
++{
++    CFDataRef av1c_data;
++    CFDictionaryRef atoms = NULL;
++    CFDictionaryRef extensions = NULL;
++    OSStatus status;
++
++    if (!av1c || av1c_len == 0 || !fmt_out || max_width <= 0 || max_height <= 0)
++        return -1;
++
++    *fmt_out = NULL;
++
++    av1c_data = CFDataCreate(kCFAllocatorDefault, av1c, (CFIndex)av1c_len);
++    if (!av1c_data)
++        return -1;
++
++    {
++        const void *atom_keys[1] = { CFSTR("av1C") };
++        const void *atom_vals[1] = { av1c_data };
++        atoms = CFDictionaryCreate(kCFAllocatorDefault,
++                                   atom_keys, atom_vals, 1,
++                                   &kCFTypeDictionaryKeyCallBacks,
++                                   &kCFTypeDictionaryValueCallBacks);
++    }
++    CFRelease(av1c_data);
++    if (!atoms)
++        return -1;
++
++    {
++        const void *ext_keys[1] = {
++            kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
++        };
++        const void *ext_vals[1] = { atoms };
++        extensions = CFDictionaryCreate(kCFAllocatorDefault,
++                                        ext_keys, ext_vals, 1,
++                                        &kCFTypeDictionaryKeyCallBacks,
++                                        &kCFTypeDictionaryValueCallBacks);
++    }
++    CFRelease(atoms);
++    if (!extensions)
++        return -1;
++
++    status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
++                                            kCMVideoCodecType_AV1,
++                                            max_width,
++                                            max_height,
++                                            extensions,
++                                            fmt_out);
++    CFRelease(extensions);
++
++    if (status != noErr || !*fmt_out) {
++        virgl_error("virgl_video_vt: CMVideoFormatDescriptionCreate(AV1) failed (status=%d %dx%d av1c=%zu)\n",
++                    (int)status, (int)max_width, (int)max_height, av1c_len);
++        return -1;
++    }
++
++    return 0;
++}
++
++static int vt_decode_end_frame_av1(struct virgl_video_codec *codec,
++                                   struct virgl_video_buffer *target)
++{
++    const struct virgl_av1_picture_desc *desc = &codec->frame_desc.av1;
++    uint8_t av1c[VT_AV1_MAX_AV1C_BYTES];
++    size_t av1c_len = 0;
++    struct vt_av1_seq_state seq_state;
++    bool want_16bit;
++    uint8_t frame_type;
++    bool is_key_or_intra;
++    bool need_new_session;
++    struct vt_av1_dpb_state next_dpb;
++    size_t tu_len = 0;
++    bool expect_frame = true;
++    CMBlockBufferRef block_buf = NULL;
++    CMSampleBufferRef sample_buf = NULL;
++    struct vt_decode_frame_ctx *fctx = &codec->dec_frame_ctx;
++    CVPixelBufferRef decoded_pb;
++    OSStatus cb_status;
++    VTDecodeFrameFlags decode_flags = 0;
++    VTDecodeInfoFlags info_flags = 0;
++    OSStatus status;
++
++    if (!codec->frame_has_desc || !codec->frame_avcc_buf ||
++        codec->frame_avcc_len == 0)
++        return -1;
++
++    if (vt_av1_build_av1c(desc, av1c, sizeof(av1c), &av1c_len, &seq_state) != 0) {
++        virgl_error("virgl_video_vt: AV1 build_av1c failed (type=%u %ux%u tiles=%ux%u uniform=%u slices=%u bytes=%zu)\n",
++                    (unsigned)desc->picture_parameter.pic_info_fields.frame_type,
++                    (unsigned)desc->picture_parameter.frame_width,
++                    (unsigned)desc->picture_parameter.frame_height,
++                    (unsigned)desc->picture_parameter.tile_cols,
++                    (unsigned)desc->picture_parameter.tile_rows,
++                    (unsigned)desc->picture_parameter.pic_info_fields.uniform_tile_spacing_flag,
++                    (unsigned)desc->slice_parameter.slice_count,
++                    codec->frame_avcc_len);
++        return -1;
++    }
++
++    want_16bit = (target->format == PIPE_FORMAT_P010);
++    frame_type = (uint8_t)desc->picture_parameter.pic_info_fields.frame_type;
++    is_key_or_intra = (frame_type == 0u || frame_type == 2u);
++    need_new_session = !codec->dec_session || !codec->dec_fmt ||
++                       !codec->av1_seq_valid ||
++                       want_16bit != codec->dec_is_16bit ||
++                       !vt_av1_seq_state_equal(&codec->av1_seq, &seq_state);
++
++    if (need_new_session)
++        vt_av1_dpb_reset(&next_dpb);
++    else
++        next_dpb = codec->av1_dpb;
++
++    if (vt_av1_build_temporal_unit(desc,
++                                   target->id,
++                                   codec->frame_avcc_buf,
++                                   codec->frame_avcc_len,
++                                   need_new_session || is_key_or_intra,
++                                   &next_dpb,
++                                   &codec->av1_tu_buf,
++                                   &tu_len,
++                                   &codec->av1_tu_cap,
++                                   VT_MAX_BITSTREAM_BYTES,
++                                   &expect_frame) != 0) {
++        virgl_error("virgl_video_vt: AV1 build_temporal_unit failed (type=%u %ux%u tiles=%ux%u uniform=%u slices=%u bytes=%zu)\n",
++                    (unsigned)frame_type,
++                    (unsigned)desc->picture_parameter.frame_width,
++                    (unsigned)desc->picture_parameter.frame_height,
++                    (unsigned)desc->picture_parameter.tile_cols,
++                    (unsigned)desc->picture_parameter.tile_rows,
++                    (unsigned)desc->picture_parameter.pic_info_fields.uniform_tile_spacing_flag,
++                    (unsigned)desc->slice_parameter.slice_count,
++                    codec->frame_avcc_len);
++        return -1;
++    }
++
++    if (need_new_session) {
++        CMVideoFormatDescriptionRef new_fmt = NULL;
++
++        if (vt_create_av1_format_desc((int32_t)seq_state.max_width,
++                                      (int32_t)seq_state.max_height,
++                                      av1c, av1c_len, &new_fmt) != 0)
++            return -1;
++
++        if (vt_create_decompression_session(codec, new_fmt, want_16bit) != 0) {
++            CFRelease(new_fmt);
++            return -1;
++        }
++        CFRelease(new_fmt);
++        vt_av1_dpb_reset(&codec->av1_dpb);
++        codec->av1_seq = seq_state;
++        codec->av1_seq_valid = true;
++    }
++
++    status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,
++                                                NULL,
++                                                tu_len,
++                                                kCFAllocatorDefault,
++                                                NULL,
++                                                0,
++                                                tu_len,
++                                                kCMBlockBufferAssureMemoryNowFlag,
++                                                &block_buf);
++    if (status != kCMBlockBufferNoErr || !block_buf)
++        return -1;
++
++    status = CMBlockBufferReplaceDataBytes(codec->av1_tu_buf,
++                                           block_buf,
++                                           0,
++                                           tu_len);
++    if (status != kCMBlockBufferNoErr) {
++        CFRelease(block_buf);
++        return -1;
++    }
++
++    {
++        const size_t sample_size = tu_len;
++        CMSampleTimingInfo timing = {
++            .duration = kCMTimeInvalid,
++            .presentationTimeStamp = CMTimeMake(codec->frame_index++, 30),
++            .decodeTimeStamp = kCMTimeInvalid,
++        };
++        status = CMSampleBufferCreateReady(kCFAllocatorDefault,
++                                           block_buf,
++                                           codec->dec_fmt,
++                                           1,
++                                           1, &timing,
++                                           1, &sample_size,
++                                           &sample_buf);
++    }
++    CFRelease(block_buf);
++
++    if (status != noErr || !sample_buf) {
++        virgl_error("virgl_video_vt: AV1 CMSampleBufferCreateReady failed (status=%d)\n",
++                    (int)status);
++        return -1;
++    }
++
++    fctx->pixel_buffer = NULL;
++    fctx->status = noErr;
++    fctx->active = true;
++
++    decode_flags = expect_frame ? 0 : kVTDecodeFrame_DoNotOutputFrame;
++    status = VTDecompressionSessionDecodeFrame(codec->dec_session,
++                                               sample_buf,
++                                               decode_flags,
++                                               fctx,
++                                               &info_flags);
++    VTDecompressionSessionWaitForAsynchronousFrames(codec->dec_session);
++    fctx->active = false;
++    decoded_pb = fctx->pixel_buffer;
++    cb_status = fctx->status;
++    fctx->pixel_buffer = NULL;
++
++    CFRelease(sample_buf);
++
++    if (status == kVTVideoDecoderReferenceMissingErr ||
++        cb_status == kVTVideoDecoderReferenceMissingErr) {
++        if (decoded_pb)
++            CVPixelBufferRelease(decoded_pb);
++        return 0;
++    }
++
++    if (!expect_frame) {
++        if (status != noErr || cb_status != noErr) {
++            virgl_error("virgl_video_vt: AV1 hidden frame decode failed (status=%d cb_status=%d info=0x%x tu_len=%zu)\n",
++                        (int)status, (int)cb_status, (unsigned)info_flags, tu_len);
++            if (decoded_pb)
++                CVPixelBufferRelease(decoded_pb);
++            return -1;
++        }
++        codec->av1_dpb = next_dpb;
++        if (decoded_pb)
++            CVPixelBufferRelease(decoded_pb);
++        return 0;
++    }
++
++    if (status != noErr || cb_status != noErr || !decoded_pb) {
++        virgl_error("virgl_video_vt: AV1 VTDecompressionSessionDecodeFrame failed (status=%d cb_status=%d info=0x%x has_pb=%d tu_len=%zu)\n",
++                    (int)status, (int)cb_status, (unsigned)info_flags,
++                    decoded_pb != NULL ? 1 : 0, tu_len);
++        if (decoded_pb)
++            CVPixelBufferRelease(decoded_pb);
++        return -1;
++    }
++
++    codec->av1_dpb = next_dpb;
++    vt_upload_decoded_pixel_buffer(codec, target, decoded_pb, want_16bit);
++    CVPixelBufferRelease(decoded_pb);
++    return 0;
++}
++
 +static int vt_decode_end_frame(struct virgl_video_codec *codec,
 +                               struct virgl_video_buffer *target)
 +{
-+    bool is_hevc = vt_profile_is_hevc(codec->profile);
++    bool is_hevc;
 +    bool want_16bit = (target->format == PIPE_FORMAT_P010);
 +    CMFormatDescriptionRef new_fmt = NULL;
 +    const uint8_t *vps_ptr = NULL;
@@ -884,6 +1246,13 @@ index 0000000..b308716
 +    OSStatus status;
 +
 +    int ret = -1;
++
++    if (vt_profile_is_av1(codec->profile)) {
++        ret = vt_decode_end_frame_av1(codec, target);
++        goto out;
++    }
++
++    is_hevc = vt_profile_is_hevc(codec->profile);
 +
 +    if (!codec->frame_has_desc || !codec->frame_avcc_buf ||
 +        codec->frame_avcc_len == 0)
@@ -1089,21 +1458,7 @@ index 0000000..b308716
 +    if (fmt_current)
 +        vt_save_last_param_sets(codec, vps_ptr, vps_len, sps_ptr, sps_len, pps_ptr, pps_len);
 +
-+    {
-+        IOSurfaceRef ios = CVPixelBufferGetIOSurface(decoded_pb);
-+        if (ios && vt_callbacks && vt_callbacks->decode_completed) {
-+            target->dmabuf.buf = target;
-+            target->dmabuf.iosurface = (void *)ios;
-+            target->dmabuf.format = target->format;
-+            target->dmabuf.is_16bit = want_16bit;
-+            target->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(decoded_pb);
-+            target->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(decoded_pb);
-+            target->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
-+            target->dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
-+            vt_callbacks->decode_completed(codec, &target->dmabuf);
-+            target->dmabuf.iosurface = NULL;
-+        }
-+    }
++    vt_upload_decoded_pixel_buffer(codec, target, decoded_pb, want_16bit);
 +
 +    CVPixelBufferRelease(decoded_pb);
 +    ret = 0;
@@ -1778,10 +2133,10 @@ index 0000000..b308716
 +}
 diff --git a/src/vrend/virgl_video_vt_syntax.c b/src/vrend/virgl_video_vt_syntax.c
 new file mode 100644
-index 0000000..c4d42a9
+index 0000000..2b787ae
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.c
-@@ -0,0 +1,2102 @@
+@@ -0,0 +1,2113 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -1870,6 +2225,11 @@ index 0000000..c4d42a9
 +    }
 +}
 +
++bool vt_profile_is_av1(enum pipe_video_profile profile)
++{
++    return profile == PIPE_VIDEO_PROFILE_AV1_MAIN;
++}
++
 +bool vt_validate_codec_args(enum pipe_video_profile profile,
 +                            enum pipe_video_entrypoint entrypoint,
 +                            uint32_t chroma_format,
@@ -1897,6 +2257,12 @@ index 0000000..c4d42a9
 +            ? VT_HEVC_MAX_ENC_HEIGHT
 +            : VT_HEVC_MAX_DEC_HEIGHT;
 +        return width <= VT_HEVC_MAX_WIDTH && height <= max_h;
++    }
++
++    if (vt_profile_is_av1(profile)) {
++        if (entrypoint != PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
++            return false;
++        return width <= VT_AV1_MAX_WIDTH && height <= VT_AV1_MAX_HEIGHT;
 +    }
 +
 +    return false;
@@ -3886,10 +4252,10 @@ index 0000000..c4d42a9
 +}
 diff --git a/src/vrend/virgl_video_vt_syntax.h b/src/vrend/virgl_video_vt_syntax.h
 new file mode 100644
-index 0000000..98c0bd8
+index 0000000..287634d
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax.h
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,182 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -3917,6 +4283,8 @@ index 0000000..98c0bd8
 +#define VT_HEVC_MAX_WIDTH        8192u
 +#define VT_HEVC_MAX_DEC_HEIGHT   8192u
 +#define VT_HEVC_MAX_ENC_HEIGHT   4320u
++#define VT_AV1_MAX_WIDTH         8192u
++#define VT_AV1_MAX_HEIGHT        4352u
 +#define VT_MAX_PARAM_SET_BYTES   4096u
 +#define VT_CHROMA_FORMAT_420     2u
 +
@@ -3976,6 +4344,7 @@ index 0000000..98c0bd8
 +
 +bool vt_profile_is_h264(enum pipe_video_profile profile);
 +bool vt_profile_is_hevc(enum pipe_video_profile profile);
++bool vt_profile_is_av1(enum pipe_video_profile profile);
 +bool vt_validate_codec_args(enum pipe_video_profile profile,
 +                            enum pipe_video_entrypoint entrypoint,
 +                            uint32_t chroma_format,
@@ -4069,11 +4438,2234 @@ index 0000000..98c0bd8
 +                                  struct vt_hevc_param_sets *out);
 +
 +#endif /* VIRGL_VIDEO_VT_SYNTAX_H */
+diff --git a/src/vrend/virgl_video_vt_syntax_av1.c b/src/vrend/virgl_video_vt_syntax_av1.c
+new file mode 100644
+index 0000000..670533a
+--- /dev/null
++++ b/src/vrend/virgl_video_vt_syntax_av1.c
+@@ -0,0 +1,2084 @@
++/**************************************************************************
++ *
++ * Copyright (C) 2026 Omarchy
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++#include "virgl_video_vt_syntax_av1.h"
++
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define AV1_FRAME_KEY        0u
++#define AV1_FRAME_INTER      1u
++#define AV1_FRAME_INTRA_ONLY 2u
++#define AV1_FRAME_SWITCH     3u
++
++#define AV1_PRIMARY_REF_NONE 7u
++
++#define AV1_MAX_TILE_WIDTH   4096u
++#define AV1_MAX_TILE_AREA    (4096u * 2304u)
++#define AV1_MAX_TILE_COLS    64u
++#define AV1_MAX_TILE_ROWS    64u
++
++#define AV1_SUPERRES_NUM       8u
++#define AV1_SUPERRES_DENOM_MIN 9u
++#define AV1_SUPERRES_DENOM_MAX 16u
++
++#define AV1_WARP_MODEL_IDENTITY    0u
++#define AV1_WARP_MODEL_TRANSLATION 1u
++#define AV1_WARP_MODEL_ROTZOOM     2u
++#define AV1_WARP_MODEL_AFFINE      3u
++
++#define AV1_WARPEDMODEL_PREC_BITS     16
++#define AV1_GM_ALPHA_PREC_BITS        15
++#define AV1_GM_ABS_ALPHA_BITS         12
++#define AV1_GM_TRANS_PREC_BITS        6
++#define AV1_GM_ABS_TRANS_BITS         12
++#define AV1_GM_TRANS_ONLY_PREC_BITS   3
++#define AV1_GM_ABS_TRANS_ONLY_BITS    9
++
++#define AV1_SEG_LVL_ALT_Q 0u
++#define AV1_SEG_LVL_MAX   8u
++#define AV1_MAX_SEGMENTS  8u
++
++#define AV1_TX_MODE_SELECT 2u
++
++#define AV1_INTERP_FILTER_SWITCHABLE 4u
++
++#define AV1_CSP_UNKNOWN 0u
++#define AV1_CICP_UNSPECIFIED 2u
++
++static const uint8_t av1_va_to_bitstream_lr_type[4] = { 0, 2, 3, 1 };
++
++static const uint8_t av1_seg_feature_bits[AV1_SEG_LVL_MAX] = {
++    8, 6, 6, 6, 6, 3, 0, 0
++};
++
++static const uint8_t av1_seg_feature_signed[AV1_SEG_LVL_MAX] = {
++    1, 1, 1, 1, 1, 0, 0, 0
++};
++
++static const int16_t av1_seg_feature_max[AV1_SEG_LVL_MAX] = {
++    255, 63, 63, 63, 63, 7, 0, 0
++};
++
++static bool av1_vbuf_id_valid(uint32_t id)
++{
++    return id != 0u && id != 0xffffffffu;
++}
++
++static unsigned floor_log2_u32(uint32_t v)
++{
++    unsigned r = 0;
++
++    while (v > 1u) {
++        v >>= 1;
++        r++;
++    }
++    return r;
++}
++
++static unsigned av1_tile_log2(uint32_t blk_size, uint32_t target)
++{
++    unsigned k = 0;
++
++    while ((blk_size << k) < target)
++        k++;
++    return k;
++}
++
++static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
++{
++    if (v < lo)
++        return lo;
++    if (v > hi)
++        return hi;
++    return v;
++}
++
++static void gm_set_identity(int32_t params[VT_AV1_REFS_PER_FRAME][6])
++{
++    unsigned r;
++
++    memset(params, 0, sizeof(int32_t) * VT_AV1_REFS_PER_FRAME * 6u);
++    for (r = 0; r < VT_AV1_REFS_PER_FRAME; r++) {
++        params[r][2] = 1 << AV1_WARPEDMODEL_PREC_BITS;
++        params[r][5] = 1 << AV1_WARPEDMODEL_PREC_BITS;
++    }
++}
++
++void vt_obu_init(struct vt_obu_writer *w, uint8_t *buf, size_t cap)
++{
++    w->buf = buf;
++    w->cap = cap;
++    w->bit_pos = 0;
++    w->overflow = false;
++    if (buf && cap > 0)
++        memset(buf, 0, cap);
++}
++
++void vt_obu_put_bit(struct vt_obu_writer *w, uint32_t bit)
++{
++    size_t byte_idx = w->bit_pos >> 3;
++    unsigned bit_shift = 7u - (unsigned)(w->bit_pos & 7u);
++
++    if (w->overflow || byte_idx >= w->cap) {
++        w->overflow = true;
++        return;
++    }
++    if (bit & 1u)
++        w->buf[byte_idx] |= (uint8_t)(1u << bit_shift);
++    w->bit_pos++;
++}
++
++void vt_obu_put_u(struct vt_obu_writer *w, uint32_t val, unsigned num_bits)
++{
++    unsigned i;
++
++    if (num_bits > 32u) {
++        w->overflow = true;
++        return;
++    }
++    for (i = num_bits; i > 0; i--)
++        vt_obu_put_bit(w, (val >> (i - 1u)) & 1u);
++}
++
++void vt_obu_put_su(struct vt_obu_writer *w, int32_t val, unsigned num_bits)
++{
++    uint32_t mask = (num_bits >= 32u) ? 0xFFFFFFFFu : ((1u << num_bits) - 1u);
++
++    vt_obu_put_u(w, (uint32_t)val & mask, num_bits);
++}
++
++void vt_obu_put_uvlc(struct vt_obu_writer *w, uint32_t val)
++{
++    unsigned leading_zeros;
++    uint32_t base;
++
++    if (val == 0) {
++        vt_obu_put_bit(w, 1u);
++        return;
++    }
++    if (val == 0xFFFFFFFFu) {
++        vt_obu_put_u(w, 0u, 32u);
++        vt_obu_put_bit(w, 1u);
++        return;
++    }
++    leading_zeros = floor_log2_u32(val + 1u);
++    base = (1u << leading_zeros) - 1u;
++    vt_obu_put_u(w, 0u, leading_zeros);
++    vt_obu_put_bit(w, 1u);
++    vt_obu_put_u(w, val - base, leading_zeros);
++}
++
++void vt_obu_put_ns(struct vt_obu_writer *w, uint32_t n, uint32_t val)
++{
++    unsigned width;
++    uint32_t m;
++
++    if (n <= 1u)
++        return;
++    width = floor_log2_u32(n) + 1u;
++    m = (uint32_t)((UINT64_C(1) << width) - (uint64_t)n);
++    if (val < m)
++        vt_obu_put_u(w, val, width - 1u);
++    else
++        vt_obu_put_u(w, val + m, width);
++}
++
++void vt_obu_byte_align(struct vt_obu_writer *w)
++{
++    while ((w->bit_pos & 7u) != 0)
++        vt_obu_put_bit(w, 0u);
++}
++
++void vt_obu_trailing_bits(struct vt_obu_writer *w)
++{
++    vt_obu_put_bit(w, 1u);
++    vt_obu_byte_align(w);
++}
++
++size_t vt_obu_byte_len(const struct vt_obu_writer *w)
++{
++    return (w->bit_pos + 7u) >> 3;
++}
++
++size_t vt_obu_write_leb128(uint8_t *out, size_t out_cap, uint32_t val)
++{
++    size_t n = 0;
++
++    do {
++        uint8_t byte = (uint8_t)(val & 0x7Fu);
++
++        val >>= 7;
++        if (val != 0)
++            byte |= 0x80u;
++        if (n >= out_cap)
++            return 0;
++        out[n++] = byte;
++    } while (val != 0);
++    return n;
++}
++
++int vt_av1_wrap_obu(enum vt_av1_obu_type obu_type,
++                    const uint8_t *payload,
++                    size_t payload_len,
++                    uint8_t *out,
++                    size_t out_cap,
++                    size_t *out_len)
++{
++    uint8_t leb[8];
++    size_t leb_len;
++    size_t total;
++
++    if (!out || !out_len || payload_len > 0xFFFFFFFFu)
++        return -1;
++    if (payload_len > 0 && !payload)
++        return -1;
++
++    leb_len = vt_obu_write_leb128(leb, sizeof(leb), (uint32_t)payload_len);
++    if (leb_len == 0)
++        return -1;
++    if (payload_len > SIZE_MAX - 1u - leb_len)
++        return -1;
++    total = 1u + leb_len + payload_len;
++    if (total > out_cap)
++        return -1;
++
++    out[0] = (uint8_t)((((uint32_t)obu_type & 0xFu) << 3) | 0x02u);
++    memcpy(out + 1u, leb, leb_len);
++    if (payload_len > 0)
++        memcpy(out + 1u + leb_len, payload, payload_len);
++    *out_len = total;
++    return 0;
++}
++
++static void vt_obu_put_increment(struct vt_obu_writer *w,
++                                 uint32_t val,
++                                 uint32_t min_val,
++                                 uint32_t max_val)
++{
++    uint32_t cur = min_val;
++
++    while (cur < max_val) {
++        if (cur < val) {
++            vt_obu_put_bit(w, 1u);
++            cur++;
++        } else {
++            vt_obu_put_bit(w, 0u);
++            return;
++        }
++    }
++}
++
++static void vt_obu_put_delta_q(struct vt_obu_writer *w, int8_t delta)
++{
++    if (delta == 0) {
++        vt_obu_put_bit(w, 0u);
++    } else {
++        vt_obu_put_bit(w, 1u);
++        vt_obu_put_su(w, delta, 7u);
++    }
++}
++
++static uint32_t recenter_nonneg(uint32_t r, uint32_t x)
++{
++    if (x > 2u * r)
++        return x;
++    if (x >= r)
++        return (x - r) << 1;
++    return ((r - x) << 1) - 1u;
++}
++
++static void vt_obu_put_subexp(struct vt_obu_writer *w,
++                              uint32_t num_syms,
++                              uint32_t v)
++{
++    unsigned i = 0;
++    uint32_t mk = 0;
++    const unsigned k = 3u;
++
++    for (;;) {
++        unsigned b = i ? (k + i - 1u) : k;
++        uint32_t a = 1u << b;
++
++        if (num_syms <= mk + 3u * a) {
++            vt_obu_put_ns(w, num_syms - mk, v - mk);
++            return;
++        }
++        if (v < mk + a) {
++            vt_obu_put_bit(w, 0u);
++            vt_obu_put_u(w, v - mk, b);
++            return;
++        }
++        vt_obu_put_bit(w, 1u);
++        i++;
++        mk += a;
++    }
++}
++
++static void vt_obu_put_signed_subexp_with_ref(struct vt_obu_writer *w,
++                                              int32_t low,
++                                              int32_t high,
++                                              int32_t ref,
++                                              int32_t val)
++{
++    uint32_t mx = (uint32_t)(high - low);
++    uint32_t r = (uint32_t)(clamp_i32(ref, low, high - 1) - low);
++    uint32_t x = (uint32_t)(clamp_i32(val, low, high - 1) - low);
++    uint32_t v;
++
++    if ((r << 1) <= mx)
++        v = recenter_nonneg(r, x);
++    else
++        v = recenter_nonneg(mx - 1u - r, mx - 1u - x);
++
++    vt_obu_put_subexp(w, mx, v);
++}
++
++static int av1_get_relative_dist(bool enable_order_hint,
++                                 uint8_t order_hint_bits_minus_1,
++                                 int a,
++                                 int b)
++{
++    int diff;
++    int m;
++
++    if (!enable_order_hint || order_hint_bits_minus_1 > 7u)
++        return 0;
++    diff = a - b;
++    m = 1 << order_hint_bits_minus_1;
++    diff = (diff & (m - 1)) - (diff & m);
++    return diff;
++}
++
++static uint8_t av1_derive_level_idx(uint16_t max_w, uint16_t max_h)
++{
++    uint64_t pixels = (uint64_t)max_w * (uint64_t)max_h;
++
++    if (pixels <= 2359296u && max_w <= 2048u && max_h <= 1152u)
++        return 8u;
++    if (pixels <= 8912896u && max_w <= 4096u && max_h <= 2176u)
++        return 13u;
++    return 17u;
++}
++
++static int validate_seq_fields(const struct virgl_av1_picture_desc *desc,
++                               uint16_t *out_max_w,
++                               uint16_t *out_max_h)
++{
++    uint16_t frame_w;
++    uint16_t frame_h;
++    uint16_t max_w;
++    uint16_t max_h;
++
++    if (!desc)
++        return -1;
++    if (desc->picture_parameter.profile != 0)
++        return -1;
++    if (desc->picture_parameter.bit_depth_idx > 1u)
++        return -1;
++    if (desc->picture_parameter.order_hint_bits_minus_1 > 7u)
++        return -1;
++
++    frame_w = desc->picture_parameter.frame_width;
++    frame_h = desc->picture_parameter.frame_height;
++    if (frame_w == 0 || frame_h == 0 ||
++        frame_w > VT_AV1_MAX_WIDTH || frame_h > VT_AV1_MAX_HEIGHT)
++        return -1;
++
++    max_w = desc->picture_parameter.max_width ? desc->picture_parameter.max_width : frame_w;
++    max_h = desc->picture_parameter.max_height ? desc->picture_parameter.max_height : frame_h;
++    if (max_w < frame_w || max_h < frame_h ||
++        max_w > VT_AV1_MAX_WIDTH || max_h > VT_AV1_MAX_HEIGHT)
++        return -1;
++
++    *out_max_w = max_w;
++    *out_max_h = max_h;
++    return 0;
++}
++
++void vt_av1_dpb_reset(struct vt_av1_dpb_state *dpb)
++{
++    unsigned i;
++
++    if (!dpb)
++        return;
++    memset(dpb, 0, sizeof(*dpb));
++    for (i = 0; i < VT_AV1_NUM_REF_FRAMES; i++)
++        gm_set_identity(dpb->slots[i].gm_params);
++}
++
++void vt_av1_extract_seq_state(const struct virgl_av1_picture_desc *desc,
++                              struct vt_av1_seq_state *out)
++{
++    uint16_t max_w = 0;
++    uint16_t max_h = 0;
++    uint32_t flags = 0;
++
++    memset(out, 0, sizeof(*out));
++    if (validate_seq_fields(desc, &max_w, &max_h) != 0)
++        return;
++
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.use_128x128_superblock) << 0;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_filter_intra) << 1;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_intra_edge_filter) << 2;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_interintra_compound) << 3;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_masked_compound) << 4;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_dual_filter) << 5;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_order_hint) << 6;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_jnt_comp) << 7;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.enable_cdef) << 8;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.mono_chrome) << 9;
++    flags |= ((uint32_t)desc->picture_parameter.seq_info_fields.film_grain_params_present) << 10;
++
++    out->profile = desc->picture_parameter.profile;
++    out->bit_depth_idx = desc->picture_parameter.bit_depth_idx;
++    out->order_hint_bits_minus_1 = desc->picture_parameter.seq_info_fields.enable_order_hint
++        ? desc->picture_parameter.order_hint_bits_minus_1
++        : 0u;
++    out->matrix_coefficients = desc->picture_parameter.matrix_coefficients;
++    out->max_width = max_w;
++    out->max_height = max_h;
++    out->seq_flags = flags;
++    out->valid = true;
++}
++
++bool vt_av1_seq_state_equal(const struct vt_av1_seq_state *a,
++                            const struct vt_av1_seq_state *b)
++{
++    if (!a || !b || !a->valid || !b->valid)
++        return false;
++    return a->profile == b->profile &&
++           a->bit_depth_idx == b->bit_depth_idx &&
++           a->order_hint_bits_minus_1 == b->order_hint_bits_minus_1 &&
++           a->matrix_coefficients == b->matrix_coefficients &&
++           a->max_width == b->max_width &&
++           a->max_height == b->max_height &&
++           a->seq_flags == b->seq_flags;
++}
++
++int vt_av1_build_sequence_header_obu(const struct virgl_av1_picture_desc *desc,
++                                     uint8_t *out,
++                                     size_t out_cap,
++                                     size_t *out_len,
++                                     struct vt_av1_seq_state *seq_out)
++{
++    uint16_t max_w = 0;
++    uint16_t max_h = 0;
++    uint8_t payload[VT_AV1_MAX_SEQ_HDR_BYTES];
++    struct vt_obu_writer w;
++    uint8_t level_idx;
++    bool mono;
++    bool enable_order_hint;
++    bool color_desc_present;
++
++    if (validate_seq_fields(desc, &max_w, &max_h) != 0)
++        return -1;
++    if (!out || !out_len)
++        return -1;
++
++    level_idx = av1_derive_level_idx(max_w, max_h);
++    mono = desc->picture_parameter.seq_info_fields.mono_chrome != 0;
++    enable_order_hint = desc->picture_parameter.seq_info_fields.enable_order_hint != 0;
++    color_desc_present = desc->picture_parameter.matrix_coefficients != 0 &&
++                         desc->picture_parameter.matrix_coefficients != AV1_CICP_UNSPECIFIED;
++
++    vt_obu_init(&w, payload, sizeof(payload));
++
++    vt_obu_put_u(&w, desc->picture_parameter.profile, 3u);
++    vt_obu_put_bit(&w, 0u);
++    vt_obu_put_bit(&w, 0u);
++
++    vt_obu_put_bit(&w, 0u);
++    vt_obu_put_bit(&w, 0u);
++
++    vt_obu_put_u(&w, 0u, 5u);
++    vt_obu_put_u(&w, 0u, 12u);
++    vt_obu_put_u(&w, level_idx, 5u);
++    if (level_idx > 7u)
++        vt_obu_put_bit(&w, 0u);
++
++    vt_obu_put_u(&w, 15u, 4u);
++    vt_obu_put_u(&w, 15u, 4u);
++    vt_obu_put_u(&w, (uint32_t)(max_w - 1u), 16u);
++    vt_obu_put_u(&w, (uint32_t)(max_h - 1u), 16u);
++
++    vt_obu_put_bit(&w, 0u);
++
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.use_128x128_superblock);
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_filter_intra);
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_intra_edge_filter);
++
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_interintra_compound);
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_masked_compound);
++    /* VA-API omits seq-level enable_warped_motion, enable_ref_frame_mvs, superres,
++     * restoration, screen content, and integer MV selectors; enable them so per-frame
++     * flags remain expressible. */
++    vt_obu_put_bit(&w, 1u);
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_dual_filter);
++
++    vt_obu_put_bit(&w, enable_order_hint ? 1u : 0u);
++    if (enable_order_hint) {
++        vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_jnt_comp);
++        vt_obu_put_bit(&w, 1u);
++    }
++
++    vt_obu_put_bit(&w, 1u);
++    vt_obu_put_bit(&w, 1u);
++
++    if (enable_order_hint)
++        vt_obu_put_u(&w, desc->picture_parameter.order_hint_bits_minus_1, 3u);
++
++    vt_obu_put_bit(&w, 1u);
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.enable_cdef);
++    vt_obu_put_bit(&w, 1u);
++
++    vt_obu_put_bit(&w, desc->picture_parameter.bit_depth_idx == 1u ? 1u : 0u);
++    vt_obu_put_bit(&w, mono ? 1u : 0u);
++
++    vt_obu_put_bit(&w, color_desc_present ? 1u : 0u);
++    if (color_desc_present) {
++        vt_obu_put_u(&w, AV1_CICP_UNSPECIFIED, 8u);
++        vt_obu_put_u(&w, AV1_CICP_UNSPECIFIED, 8u);
++        vt_obu_put_u(&w, desc->picture_parameter.matrix_coefficients, 8u);
++    }
++
++    vt_obu_put_bit(&w, 0u);
++    if (!mono) {
++        vt_obu_put_u(&w, AV1_CSP_UNKNOWN, 2u);
++        vt_obu_put_bit(&w, 1u);
++    }
++
++    vt_obu_put_bit(&w, desc->picture_parameter.seq_info_fields.film_grain_params_present);
++
++    vt_obu_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    if (vt_av1_wrap_obu(VT_AV1_OBU_SEQUENCE_HEADER,
++                        payload, vt_obu_byte_len(&w),
++                        out, out_cap, out_len) != 0)
++        return -1;
++
++    if (seq_out)
++        vt_av1_extract_seq_state(desc, seq_out);
++    return 0;
++}
++
++int vt_av1_build_av1c(const struct virgl_av1_picture_desc *desc,
++                      uint8_t *out,
++                      size_t out_cap,
++                      size_t *out_len,
++                      struct vt_av1_seq_state *seq_out)
++{
++    uint16_t max_w = 0;
++    uint16_t max_h = 0;
++    uint8_t seq_obu[VT_AV1_MAX_SEQ_HDR_BYTES];
++    size_t seq_len = 0;
++    uint8_t level_idx;
++    uint8_t high_bitdepth;
++    uint8_t mono;
++
++    if (validate_seq_fields(desc, &max_w, &max_h) != 0)
++        return -1;
++    if (!out || !out_len || out_cap < 4u)
++        return -1;
++
++    if (vt_av1_build_sequence_header_obu(desc, seq_obu, sizeof(seq_obu),
++                                         &seq_len, seq_out) != 0)
++        return -1;
++    if (4u + seq_len > out_cap)
++        return -1;
++
++    level_idx = av1_derive_level_idx(max_w, max_h);
++    high_bitdepth = (desc->picture_parameter.bit_depth_idx == 1u) ? 1u : 0u;
++    mono = desc->picture_parameter.seq_info_fields.mono_chrome ? 1u : 0u;
++
++    out[0] = 0x81u;
++    out[1] = (uint8_t)(((desc->picture_parameter.profile & 0x7u) << 5) | (level_idx & 0x1Fu));
++    out[2] = (uint8_t)((high_bitdepth << 6) |
++                       (mono << 4) |
++                       (1u << 3) |
++                       (1u << 2) |
++                       AV1_CSP_UNKNOWN);
++    out[3] = 0x00u;
++    memcpy(out + 4u, seq_obu, seq_len);
++    *out_len = 4u + seq_len;
++    return 0;
++}
++
++static int plan_dpb_frame(const struct vt_av1_dpb_state *dpb,
++                          const struct virgl_av1_picture_desc *desc,
++                          uint32_t target_vbuf_id,
++                          struct vt_av1_frame_plan *plan)
++{
++    uint8_t frame_type = desc->picture_parameter.pic_info_fields.frame_type;
++    bool show_frame = desc->picture_parameter.pic_info_fields.show_frame != 0;
++    bool showable_frame = desc->picture_parameter.pic_info_fields.showable_frame != 0;
++    bool frame_is_intra = (frame_type == AV1_FRAME_KEY || frame_type == AV1_FRAME_INTRA_ONLY);
++    bool used_by_curr[VT_AV1_NUM_REF_FRAMES] = { false };
++    bool in_guest_refs[VT_AV1_NUM_REF_FRAMES] = { false };
++    unsigned r, s, t;
++
++    memset(plan, 0, sizeof(*plan));
++
++    if (!frame_is_intra) {
++        for (r = 0; r < VT_AV1_REFS_PER_FRAME; r++) {
++            uint8_t guest_slot = desc->picture_parameter.ref_frame_idx[r];
++            uint32_t want_id;
++            int found = -1;
++            uint64_t best_seq = 0;
++
++            if (guest_slot >= VT_AV1_NUM_REF_FRAMES)
++                return -1;
++            want_id = desc->ref[guest_slot];
++
++            if (av1_vbuf_id_valid(want_id)) {
++                for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                    if (dpb->slots[s].valid && dpb->slots[s].vbuf_id == want_id) {
++                        if (found < 0 || dpb->slots[s].lru_seq > best_seq) {
++                            found = (int)s;
++                            best_seq = dpb->slots[s].lru_seq;
++                        }
++                    }
++                }
++            }
++            if (found < 0 && desc->picture_parameter.seq_info_fields.enable_order_hint) {
++                uint8_t oh_bits_m1 = desc->picture_parameter.order_hint_bits_minus_1;
++                int cur_oh = (int)desc->picture_parameter.order_hint;
++                int best_dist = 0;
++
++                for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                    int dist;
++
++                    if (!dpb->slots[s].valid)
++                        continue;
++                    dist = av1_get_relative_dist(true, oh_bits_m1,
++                                                 (int)dpb->slots[s].order_hint,
++                                                 cur_oh);
++                    if (dist < 0 && (found < 0 || dist > best_dist)) {
++                        best_dist = dist;
++                        found = (int)s;
++                    }
++                }
++            }
++            if (found < 0 && dpb->slots[guest_slot].valid)
++                found = (int)guest_slot;
++            if (found < 0) {
++                for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                    if (dpb->slots[s].valid) {
++                        found = (int)s;
++                        break;
++                    }
++                }
++            }
++            if (found < 0)
++                found = 0;
++
++            plan->ref_frame_idx[r] = (uint8_t)found;
++            used_by_curr[found] = true;
++        }
++    }
++
++    if ((frame_type == AV1_FRAME_KEY && show_frame) || frame_type == AV1_FRAME_SWITCH) {
++        plan->dst_slot = 0;
++        plan->refresh_frame_flags = 0xFFu;
++    } else {
++        int chosen = -1;
++
++        for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++            if (!dpb->slots[s].valid)
++                continue;
++            for (t = 0; t < VT_AV1_NUM_REF_FRAMES; t++) {
++                if (av1_vbuf_id_valid(desc->ref[t]) && desc->ref[t] == dpb->slots[s].vbuf_id) {
++                    in_guest_refs[s] = true;
++                    break;
++                }
++            }
++        }
++
++        /* Mesa hardcodes refresh_frame_flags = 1; pick a shadow DPB slot that
++         * does not clobber any reference frame still needed by this or later frames. */
++        if (av1_vbuf_id_valid(target_vbuf_id)) {
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                if (dpb->slots[s].valid &&
++                    dpb->slots[s].vbuf_id == target_vbuf_id &&
++                    !used_by_curr[s]) {
++                    chosen = (int)s;
++                    break;
++                }
++            }
++        }
++        if (chosen < 0) {
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                if (!dpb->slots[s].valid) {
++                    chosen = (int)s;
++                    break;
++                }
++            }
++        }
++        if (chosen < 0) {
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                if (!used_by_curr[s] && !av1_vbuf_id_valid(dpb->slots[s].vbuf_id)) {
++                    chosen = (int)s;
++                    break;
++                }
++            }
++        }
++        if (chosen < 0) {
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES && chosen < 0; s++) {
++                if (used_by_curr[s] || !av1_vbuf_id_valid(dpb->slots[s].vbuf_id))
++                    continue;
++                for (t = 0; t < VT_AV1_NUM_REF_FRAMES; t++) {
++                    if (t != s && dpb->slots[t].valid &&
++                        dpb->slots[t].vbuf_id == dpb->slots[s].vbuf_id &&
++                        dpb->slots[t].lru_seq >= dpb->slots[s].lru_seq) {
++                        chosen = (int)s;
++                        break;
++                    }
++                }
++            }
++        }
++        if (chosen < 0) {
++            uint64_t oldest_seq = UINT64_MAX;
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                if (!in_guest_refs[s] &&
++                    dpb->slots[s].lru_seq <= oldest_seq) {
++                    oldest_seq = dpb->slots[s].lru_seq;
++                    chosen = (int)s;
++                }
++            }
++        }
++        if (chosen < 0 && desc->picture_parameter.seq_info_fields.enable_order_hint) {
++            uint8_t oh_bits_m1 = desc->picture_parameter.order_hint_bits_minus_1;
++            int cur_oh = (int)desc->picture_parameter.order_hint;
++            unsigned pass;
++
++            /* When all 8 slots are still in desc->ref[], AV1 updates DPB after
++             * decode so a used_by_curr past slot may be overwritten to keep
++             * future alt-refs (dist > 0) and golden frames intact. */
++            for (pass = 0; pass < 4u && chosen < 0; pass++) {
++                int best_dist = 0;
++                for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                    int dist;
++
++                    if (!frame_is_intra && s == plan->ref_frame_idx[3])
++                        continue;
++                    if (pass == 0u && used_by_curr[s])
++                        continue;
++                    if ((pass == 1u || pass == 2u) &&
++                        !frame_is_intra && s == plan->ref_frame_idx[0])
++                        continue;
++                    if (pass == 0u && dpb->slots[s].frame_type == AV1_FRAME_KEY)
++                        continue;
++                    if (pass == 1u &&
++                        (dpb->slots[s].frame_type == AV1_FRAME_KEY ||
++                         dpb->slots[s].was_golden))
++                        continue;
++                    dist = av1_get_relative_dist(true, oh_bits_m1,
++                                                 (int)dpb->slots[s].order_hint,
++                                                 cur_oh);
++                    if (dist < 0 && (chosen < 0 || dist < best_dist)) {
++                        best_dist = dist;
++                        chosen = (int)s;
++                    }
++                }
++            }
++        }
++        if (chosen < 0) {
++            uint64_t oldest_seq = UINT64_MAX;
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                if (!used_by_curr[s] && dpb->slots[s].lru_seq <= oldest_seq) {
++                    oldest_seq = dpb->slots[s].lru_seq;
++                    chosen = (int)s;
++                }
++            }
++        }
++        if (chosen < 0) {
++            uint64_t oldest_seq = UINT64_MAX;
++            for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                if (dpb->slots[s].lru_seq <= oldest_seq) {
++                    oldest_seq = dpb->slots[s].lru_seq;
++                    chosen = (int)s;
++                }
++            }
++        }
++        if (chosen < 0)
++            chosen = 0;
++
++        plan->dst_slot = (uint8_t)chosen;
++        plan->refresh_frame_flags = (uint8_t)(1u << chosen);
++    }
++
++    plan->emit_show_existing = (!show_frame && showable_frame);
++    plan->output_frame = (show_frame || showable_frame);
++    return 0;
++}
++
++static void extract_cur_gm_params(const struct virgl_av1_picture_desc *desc,
++                                  int32_t out_gm[VT_AV1_REFS_PER_FRAME][6])
++{
++    uint8_t frame_type = desc->picture_parameter.pic_info_fields.frame_type;
++    unsigned r;
++
++    gm_set_identity(out_gm);
++    if (frame_type == AV1_FRAME_KEY || frame_type == AV1_FRAME_INTRA_ONLY)
++        return;
++
++    for (r = 0; r < VT_AV1_REFS_PER_FRAME; r++) {
++        uint32_t wmtype = desc->picture_parameter.wm[r].wmtype;
++        const int32_t *m = desc->picture_parameter.wm[r].wmmat;
++
++        switch (wmtype) {
++        case AV1_WARP_MODEL_TRANSLATION:
++            out_gm[r][0] = m[0];
++            out_gm[r][1] = m[1];
++            break;
++        case AV1_WARP_MODEL_ROTZOOM:
++            out_gm[r][0] = m[0];
++            out_gm[r][1] = m[1];
++            out_gm[r][2] = m[2];
++            out_gm[r][3] = m[3];
++            out_gm[r][4] = (m[3] == INT32_MIN) ? INT32_MAX : -m[3];
++            out_gm[r][5] = m[2];
++            break;
++        case AV1_WARP_MODEL_AFFINE:
++            out_gm[r][0] = m[0];
++            out_gm[r][1] = m[1];
++            out_gm[r][2] = m[2];
++            out_gm[r][3] = m[3];
++            out_gm[r][4] = m[4];
++            out_gm[r][5] = m[5];
++            break;
++        default:
++            break;
++        }
++    }
++}
++
++static void commit_dpb_frame(struct vt_av1_dpb_state *dpb,
++                             const struct virgl_av1_picture_desc *desc,
++                             uint32_t target_vbuf_id,
++                             const struct vt_av1_frame_plan *plan)
++{
++    uint8_t frame_type = desc->picture_parameter.pic_info_fields.frame_type;
++    uint8_t effective_refresh = plan->refresh_frame_flags;
++    int32_t cur_gm[VT_AV1_REFS_PER_FRAME][6];
++    unsigned s;
++
++    extract_cur_gm_params(desc, cur_gm);
++    dpb->seq_counter++;
++    if (frame_type != AV1_FRAME_KEY && frame_type != AV1_FRAME_INTRA_ONLY) {
++        uint8_t golden_slot = plan->ref_frame_idx[3];
++        if (golden_slot < VT_AV1_NUM_REF_FRAMES && dpb->slots[golden_slot].valid)
++            dpb->slots[golden_slot].was_golden = true;
++    }
++
++    for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++        if (effective_refresh & (1u << s)) {
++            dpb->slots[s].vbuf_id = target_vbuf_id;
++            dpb->slots[s].order_hint = desc->picture_parameter.order_hint;
++            dpb->slots[s].frame_type = frame_type;
++            memcpy(dpb->slots[s].gm_params, cur_gm, sizeof(cur_gm));
++            dpb->slots[s].lru_seq = dpb->seq_counter;
++            dpb->slots[s].valid = true;
++            dpb->slots[s].was_golden = (frame_type == AV1_FRAME_KEY);
++        } else if (dpb->slots[s].valid &&
++                   av1_vbuf_id_valid(target_vbuf_id) &&
++                   dpb->slots[s].vbuf_id == target_vbuf_id) {
++            dpb->slots[s].vbuf_id = 0u;
++        }
++    }
++}
++
++static bool check_uniform_tiles(uint32_t sb_total,
++                                uint32_t tile_count,
++                                const uint16_t *sizes_in_sbs,
++                                unsigned min_log2,
++                                unsigned max_log2,
++                                unsigned *out_log2)
++{
++    unsigned l2;
++
++    for (l2 = min_log2; l2 <= max_log2; l2++) {
++        uint32_t tile_sb = (sb_total + (1u << l2) - 1u) >> l2;
++        uint32_t count;
++        uint32_t i;
++        bool match = true;
++
++        if (tile_sb == 0)
++            continue;
++        count = (sb_total + tile_sb - 1u) / tile_sb;
++        if (count != tile_count)
++            continue;
++        for (i = 0; i < count; i++) {
++            uint32_t remaining = sb_total - i * tile_sb;
++            uint32_t clamped = (tile_sb < remaining) ? tile_sb : remaining;
++            uint32_t sz = sizes_in_sbs[i];
++
++            /* Mesa VA-API frontend writes unclamped tile_sb into every slot when uniform. */
++            if (sz != 0u && sz != clamped && sz != tile_sb) {
++                match = false;
++                break;
++            }
++        }
++        if (match) {
++            *out_log2 = l2;
++            return true;
++        }
++    }
++    return false;
++}
++
++static int write_tile_info(struct vt_obu_writer *w,
++                           const struct virgl_av1_picture_desc *desc,
++                           uint32_t coded_width,
++                           uint32_t frame_height)
++{
++    bool use_128 = desc->picture_parameter.seq_info_fields.use_128x128_superblock != 0;
++    uint32_t mi_cols = 2u * ((coded_width + 7u) >> 3);
++    uint32_t mi_rows = 2u * ((frame_height + 7u) >> 3);
++    uint32_t sb_cols = use_128 ? ((mi_cols + 31u) >> 5) : ((mi_cols + 15u) >> 4);
++    uint32_t sb_rows = use_128 ? ((mi_rows + 31u) >> 5) : ((mi_rows + 15u) >> 4);
++    unsigned sb_size = use_128 ? 7u : 6u;
++    uint32_t max_tile_width_sb = AV1_MAX_TILE_WIDTH >> sb_size;
++    uint32_t max_tile_area_sb = AV1_MAX_TILE_AREA >> (2u * sb_size);
++    unsigned min_log2_tile_cols = av1_tile_log2(max_tile_width_sb, sb_cols);
++    unsigned max_log2_tile_cols = av1_tile_log2(1u, sb_cols < AV1_MAX_TILE_COLS ? sb_cols : AV1_MAX_TILE_COLS);
++    unsigned max_log2_tile_rows = av1_tile_log2(1u, sb_rows < AV1_MAX_TILE_ROWS ? sb_rows : AV1_MAX_TILE_ROWS);
++    unsigned area_log2 = av1_tile_log2(max_tile_area_sb, sb_rows * sb_cols);
++    unsigned min_log2_tiles = (min_log2_tile_cols > area_log2) ? min_log2_tile_cols : area_log2;
++    uint8_t tile_cols = desc->picture_parameter.tile_cols;
++    uint8_t tile_rows = desc->picture_parameter.tile_rows;
++    uint32_t num_tiles;
++    unsigned tile_cols_log2 = 0;
++    unsigned tile_rows_log2 = 0;
++    bool use_uniform = false;
++    unsigned i;
++
++    if (tile_cols == 0 || tile_cols > AV1_MAX_TILE_COLS ||
++        tile_rows == 0 || tile_rows > AV1_MAX_TILE_ROWS)
++        return -1;
++    num_tiles = (uint32_t)tile_cols * (uint32_t)tile_rows;
++    if (num_tiles > VT_AV1_MAX_TILES)
++        return -1;
++
++    if (desc->picture_parameter.pic_info_fields.uniform_tile_spacing_flag) {
++        unsigned min_log2_tile_rows;
++
++        if (check_uniform_tiles(sb_cols, tile_cols,
++                                desc->picture_parameter.width_in_sbs,
++                                min_log2_tile_cols, max_log2_tile_cols,
++                                &tile_cols_log2)) {
++            min_log2_tile_rows = (min_log2_tiles > tile_cols_log2)
++                ? (min_log2_tiles - tile_cols_log2) : 0u;
++            if (check_uniform_tiles(sb_rows, tile_rows,
++                                    desc->picture_parameter.height_in_sbs,
++                                    min_log2_tile_rows, max_log2_tile_rows,
++                                    &tile_rows_log2))
++                use_uniform = true;
++        }
++    }
++
++    if (use_uniform) {
++        unsigned min_log2_tile_rows = (min_log2_tiles > tile_cols_log2)
++            ? (min_log2_tiles - tile_cols_log2) : 0u;
++
++        vt_obu_put_bit(w, 1u);
++        vt_obu_put_increment(w, tile_cols_log2, min_log2_tile_cols, max_log2_tile_cols);
++        vt_obu_put_increment(w, tile_rows_log2, min_log2_tile_rows, max_log2_tile_rows);
++    } else {
++        uint32_t eff_widths[AV1_MAX_TILE_COLS];
++        uint32_t eff_heights[AV1_MAX_TILE_ROWS];
++        uint32_t sum_cols = 0;
++        uint32_t sum_rows = 0;
++        uint32_t widest_tile_sb = 0;
++        uint32_t start_sb = 0;
++        uint32_t max_tile_height_sb;
++
++        for (i = 0; i < tile_cols; i++) {
++            uint32_t sz = desc->picture_parameter.width_in_sbs[i];
++
++            if (sz == 0 && i == 63u && tile_cols == 64u && sum_cols < sb_cols)
++                sz = sb_cols - sum_cols;
++            if (sz == 0 || sz > max_tile_width_sb)
++                return -1;
++            eff_widths[i] = sz;
++            sum_cols += sz;
++        }
++        for (i = 0; i < tile_rows; i++) {
++            uint32_t sz = desc->picture_parameter.height_in_sbs[i];
++
++            if (sz == 0 && i == 63u && tile_rows == 64u && sum_rows < sb_rows)
++                sz = sb_rows - sum_rows;
++            if (sz == 0)
++                return -1;
++            eff_heights[i] = sz;
++            sum_rows += sz;
++        }
++        if (sum_cols != sb_cols || sum_rows != sb_rows)
++            return -1;
++
++        vt_obu_put_bit(w, 0u);
++        for (i = 0; i < tile_cols; i++) {
++            uint32_t max_w = sb_cols - start_sb;
++            uint32_t sz = eff_widths[i];
++
++            if (max_w > max_tile_width_sb)
++                max_w = max_tile_width_sb;
++            if (sz > max_w)
++                return -1;
++            vt_obu_put_ns(w, max_w, sz - 1u);
++            if (sz > widest_tile_sb)
++                widest_tile_sb = sz;
++            start_sb += sz;
++        }
++        tile_cols_log2 = av1_tile_log2(1u, tile_cols);
++
++        if (min_log2_tiles > 0)
++            max_tile_area_sb = (sb_rows * sb_cols) >> (min_log2_tiles + 1u);
++        else
++            max_tile_area_sb = sb_rows * sb_cols;
++        max_tile_height_sb = max_tile_area_sb / widest_tile_sb;
++        if (max_tile_height_sb == 0)
++            max_tile_height_sb = 1u;
++
++        start_sb = 0;
++        for (i = 0; i < tile_rows; i++) {
++            uint32_t max_h = sb_rows - start_sb;
++            uint32_t sz = eff_heights[i];
++
++            if (max_h > max_tile_height_sb)
++                max_h = max_tile_height_sb;
++            if (sz > max_h)
++                return -1;
++            vt_obu_put_ns(w, max_h, sz - 1u);
++            start_sb += sz;
++        }
++        tile_rows_log2 = av1_tile_log2(1u, tile_rows);
++    }
++
++    if (tile_cols_log2 > 0 || tile_rows_log2 > 0) {
++        if (desc->picture_parameter.context_update_tile_id >= num_tiles)
++            return -1;
++        vt_obu_put_u(w, desc->picture_parameter.context_update_tile_id,
++                     tile_cols_log2 + tile_rows_log2);
++        vt_obu_put_u(w, 3u, 2u);
++    }
++
++    return 0;
++}
++
++static int write_quantization_params(struct vt_obu_writer *w,
++                                     const struct virgl_av1_picture_desc *desc,
++                                     unsigned num_planes)
++{
++    int8_t y_dc = desc->picture_parameter.y_dc_delta_q;
++    int8_t u_dc = desc->picture_parameter.u_dc_delta_q;
++    int8_t u_ac = desc->picture_parameter.u_ac_delta_q;
++    int8_t v_dc = desc->picture_parameter.v_dc_delta_q;
++    int8_t v_ac = desc->picture_parameter.v_ac_delta_q;
++
++    if (y_dc < -64 || y_dc > 63 ||
++        u_dc < -64 || u_dc > 63 || u_ac < -64 || u_ac > 63 ||
++        v_dc < -64 || v_dc > 63 || v_ac < -64 || v_ac > 63)
++        return -1;
++
++    vt_obu_put_u(w, desc->picture_parameter.base_qindex, 8u);
++    vt_obu_put_delta_q(w, y_dc);
++
++    if (num_planes > 1u) {
++        bool diff_uv = (u_dc != v_dc || u_ac != v_ac);
++
++        vt_obu_put_bit(w, diff_uv ? 1u : 0u);
++        vt_obu_put_delta_q(w, u_dc);
++        vt_obu_put_delta_q(w, u_ac);
++        if (diff_uv) {
++            vt_obu_put_delta_q(w, v_dc);
++            vt_obu_put_delta_q(w, v_ac);
++        }
++    }
++
++    vt_obu_put_bit(w, desc->picture_parameter.qmatrix_fields.using_qmatrix);
++    if (desc->picture_parameter.qmatrix_fields.using_qmatrix) {
++        vt_obu_put_u(w, desc->picture_parameter.qmatrix_fields.qm_y, 4u);
++        vt_obu_put_u(w, desc->picture_parameter.qmatrix_fields.qm_u, 4u);
++        if (num_planes > 1u)
++            vt_obu_put_u(w, desc->picture_parameter.qmatrix_fields.qm_v, 4u);
++    }
++
++    return 0;
++}
++
++static int write_segmentation_params(struct vt_obu_writer *w,
++                                     const struct virgl_av1_picture_desc *desc,
++                                     uint8_t primary_ref_frame)
++{
++    bool enabled = desc->picture_parameter.seg_info.segment_info_fields.enabled != 0;
++    bool update_map;
++    bool temporal_update;
++    bool update_data;
++    unsigned i, j;
++
++    vt_obu_put_bit(w, enabled ? 1u : 0u);
++    if (!enabled)
++        return 0;
++
++    if (primary_ref_frame == AV1_PRIMARY_REF_NONE) {
++        update_data = true;
++    } else {
++        update_map = desc->picture_parameter.seg_info.segment_info_fields.update_map != 0;
++        temporal_update = desc->picture_parameter.seg_info.segment_info_fields.temporal_update != 0;
++        update_data = desc->picture_parameter.seg_info.segment_info_fields.update_data != 0;
++
++        vt_obu_put_bit(w, update_map ? 1u : 0u);
++        if (update_map)
++            vt_obu_put_bit(w, temporal_update ? 1u : 0u);
++        vt_obu_put_bit(w, update_data ? 1u : 0u);
++    }
++
++    if (!update_data)
++        return 0;
++
++    for (i = 0; i < AV1_MAX_SEGMENTS; i++) {
++        uint8_t mask = desc->picture_parameter.seg_info.feature_mask[i];
++
++        for (j = 0; j < AV1_SEG_LVL_MAX; j++) {
++            bool feat_on = (mask & (1u << j)) != 0;
++
++            vt_obu_put_bit(w, feat_on ? 1u : 0u);
++            if (feat_on && av1_seg_feature_bits[j] > 0) {
++                int16_t val = desc->picture_parameter.seg_info.feature_data[i][j];
++                int16_t limit = av1_seg_feature_max[j];
++
++                if (av1_seg_feature_signed[j]) {
++                    if (val < -limit || val > limit)
++                        return -1;
++                    vt_obu_put_su(w, val, av1_seg_feature_bits[j] + 1u);
++                } else {
++                    if (val < 0 || val > limit)
++                        return -1;
++                    vt_obu_put_u(w, (uint32_t)val, av1_seg_feature_bits[j]);
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++static bool compute_coded_lossless(const struct virgl_av1_picture_desc *desc,
++                                   unsigned num_planes)
++{
++    bool seg_enabled = desc->picture_parameter.seg_info.segment_info_fields.enabled != 0;
++    unsigned i;
++
++    if (desc->picture_parameter.y_dc_delta_q != 0)
++        return false;
++    if (num_planes > 1u &&
++        (desc->picture_parameter.u_dc_delta_q != 0 ||
++         desc->picture_parameter.u_ac_delta_q != 0 ||
++         desc->picture_parameter.v_dc_delta_q != 0 ||
++         desc->picture_parameter.v_ac_delta_q != 0))
++        return false;
++
++    for (i = 0; i < AV1_MAX_SEGMENTS; i++) {
++        int qindex = desc->picture_parameter.base_qindex;
++
++        if (seg_enabled &&
++            (desc->picture_parameter.seg_info.feature_mask[i] & (1u << AV1_SEG_LVL_ALT_Q)))
++            qindex += desc->picture_parameter.seg_info.feature_data[i][AV1_SEG_LVL_ALT_Q];
++        qindex = clamp_i32(qindex, 0, 255);
++        if (qindex != 0)
++            return false;
++    }
++    return true;
++}
++
++static int write_loop_filter_params(struct vt_obu_writer *w,
++                                    const struct virgl_av1_picture_desc *desc,
++                                    unsigned num_planes,
++                                    bool coded_lossless,
++                                    bool allow_intrabc)
++{
++    uint8_t fl0 = desc->picture_parameter.filter_level[0];
++    uint8_t fl1 = desc->picture_parameter.filter_level[1];
++    uint8_t fl_u = desc->picture_parameter.filter_level_u;
++    uint8_t fl_v = desc->picture_parameter.filter_level_v;
++    unsigned i;
++
++    if (coded_lossless || allow_intrabc)
++        return 0;
++
++    if (fl0 > 63u || fl1 > 63u || fl_u > 63u || fl_v > 63u)
++        return -1;
++
++    vt_obu_put_u(w, fl0, 6u);
++    vt_obu_put_u(w, fl1, 6u);
++    if (num_planes > 1u && (fl0 != 0 || fl1 != 0)) {
++        vt_obu_put_u(w, fl_u, 6u);
++        vt_obu_put_u(w, fl_v, 6u);
++    }
++    vt_obu_put_u(w, desc->picture_parameter.loop_filter_info_fields.sharpness_level, 3u);
++
++    vt_obu_put_bit(w, desc->picture_parameter.loop_filter_info_fields.mode_ref_delta_enabled);
++    if (desc->picture_parameter.loop_filter_info_fields.mode_ref_delta_enabled) {
++        vt_obu_put_bit(w, 1u);
++        for (i = 0; i < 8u; i++) {
++            int8_t d = desc->picture_parameter.ref_deltas[i];
++            if (d < -64 || d > 63)
++                return -1;
++            vt_obu_put_bit(w, 1u);
++            vt_obu_put_su(w, d, 7u);
++        }
++        for (i = 0; i < 2u; i++) {
++            int8_t d = desc->picture_parameter.mode_deltas[i];
++            if (d < -64 || d > 63)
++                return -1;
++            vt_obu_put_bit(w, 1u);
++            vt_obu_put_su(w, d, 7u);
++        }
++    }
++    return 0;
++}
++
++static int write_cdef_params(struct vt_obu_writer *w,
++                             const struct virgl_av1_picture_desc *desc,
++                             unsigned num_planes,
++                             bool coded_lossless,
++                             bool allow_intrabc)
++{
++    unsigned count;
++    unsigned i;
++
++    if (coded_lossless || allow_intrabc ||
++        !desc->picture_parameter.seq_info_fields.enable_cdef)
++        return 0;
++
++    if (desc->picture_parameter.cdef_damping_minus_3 > 3u ||
++        desc->picture_parameter.cdef_bits > 3u)
++        return -1;
++
++    vt_obu_put_u(w, desc->picture_parameter.cdef_damping_minus_3, 2u);
++    vt_obu_put_u(w, desc->picture_parameter.cdef_bits, 2u);
++
++    count = 1u << desc->picture_parameter.cdef_bits;
++    for (i = 0; i < count; i++) {
++        uint8_t ys = desc->picture_parameter.cdef_y_strengths[i];
++        vt_obu_put_u(w, (ys >> 2) & 0xFu, 4u);
++        vt_obu_put_u(w, ys & 0x3u, 2u);
++
++        if (num_planes > 1u) {
++            uint8_t uvs = desc->picture_parameter.cdef_uv_strengths[i];
++            vt_obu_put_u(w, (uvs >> 2) & 0xFu, 4u);
++            vt_obu_put_u(w, uvs & 0x3u, 2u);
++        }
++    }
++    return 0;
++}
++
++static int write_lr_params(struct vt_obu_writer *w,
++                           const struct virgl_av1_picture_desc *desc,
++                           unsigned num_planes,
++                           bool all_lossless,
++                           bool allow_intrabc)
++{
++    uint8_t lr_va[3];
++    bool uses_lr = false;
++    bool uses_chroma_lr = false;
++    unsigned i;
++
++    if (all_lossless || allow_intrabc)
++        return 0;
++
++    lr_va[0] = (uint8_t)desc->picture_parameter.loop_restoration_fields.yframe_restoration_type;
++    lr_va[1] = (uint8_t)desc->picture_parameter.loop_restoration_fields.cbframe_restoration_type;
++    lr_va[2] = (uint8_t)desc->picture_parameter.loop_restoration_fields.crframe_restoration_type;
++
++    for (i = 0; i < num_planes; i++) {
++        uint8_t bs_type = av1_va_to_bitstream_lr_type[lr_va[i] & 0x3u];
++        vt_obu_put_u(w, bs_type, 2u);
++        if (bs_type != 0) {
++            uses_lr = true;
++            if (i > 0)
++                uses_chroma_lr = true;
++        }
++    }
++
++    if (uses_lr) {
++        uint32_t shift = desc->picture_parameter.loop_restoration_fields.lr_unit_shift;
++        uint32_t min_shift = desc->picture_parameter.seq_info_fields.use_128x128_superblock ? 1u : 0u;
++
++        if (shift < min_shift || shift > 2u)
++            return -1;
++        vt_obu_put_increment(w, shift, min_shift, 2u);
++
++        if (num_planes > 1u && uses_chroma_lr)
++            vt_obu_put_bit(w, desc->picture_parameter.loop_restoration_fields.lr_uv_shift);
++    }
++    return 0;
++}
++
++static void write_skip_mode_params(struct vt_obu_writer *w,
++                                   const struct virgl_av1_picture_desc *desc,
++                                   const struct vt_av1_dpb_state *dpb,
++                                   const struct vt_av1_frame_plan *plan,
++                                   bool frame_is_intra)
++{
++    bool enable_order_hint = desc->picture_parameter.seq_info_fields.enable_order_hint != 0;
++    uint8_t oh_bits_m1 = desc->picture_parameter.order_hint_bits_minus_1;
++    int cur_oh = desc->picture_parameter.order_hint;
++    bool skip_mode_allowed = false;
++
++    if (!frame_is_intra &&
++        desc->picture_parameter.mode_control_fields.reference_select &&
++        enable_order_hint) {
++        int forward_idx = -1;
++        int backward_idx = -1;
++        int forward_hint = 0;
++        int backward_hint = 0;
++        unsigned i;
++
++        for (i = 0; i < VT_AV1_REFS_PER_FRAME; i++) {
++            int ref_hint = dpb->slots[plan->ref_frame_idx[i]].order_hint;
++            int dist = av1_get_relative_dist(true, oh_bits_m1, ref_hint, cur_oh);
++
++            if (dist < 0) {
++                if (forward_idx < 0 ||
++                    av1_get_relative_dist(true, oh_bits_m1, ref_hint, forward_hint) > 0) {
++                    forward_idx = (int)i;
++                    forward_hint = ref_hint;
++                }
++            } else if (dist > 0) {
++                if (backward_idx < 0 ||
++                    av1_get_relative_dist(true, oh_bits_m1, ref_hint, backward_hint) < 0) {
++                    backward_idx = (int)i;
++                    backward_hint = ref_hint;
++                }
++            }
++        }
++
++        if (forward_idx >= 0) {
++            if (backward_idx >= 0) {
++                skip_mode_allowed = true;
++            } else {
++                int second_forward_idx = -1;
++                int second_forward_hint = 0;
++
++                for (i = 0; i < VT_AV1_REFS_PER_FRAME; i++) {
++                    int ref_hint = dpb->slots[plan->ref_frame_idx[i]].order_hint;
++                    if (av1_get_relative_dist(true, oh_bits_m1, ref_hint, forward_hint) < 0) {
++                        if (second_forward_idx < 0 ||
++                            av1_get_relative_dist(true, oh_bits_m1, ref_hint, second_forward_hint) > 0) {
++                            second_forward_idx = (int)i;
++                            second_forward_hint = ref_hint;
++                        }
++                    }
++                }
++                if (second_forward_idx >= 0)
++                    skip_mode_allowed = true;
++            }
++        }
++    }
++
++    if (skip_mode_allowed)
++        vt_obu_put_bit(w, desc->picture_parameter.mode_control_fields.skip_mode_present);
++}
++
++static void write_global_motion_param(struct vt_obu_writer *w,
++                                      uint32_t wmtype,
++                                      bool allow_high_precision_mv,
++                                      unsigned idx,
++                                      int32_t prev_val,
++                                      int32_t cur_val)
++{
++    int abs_bits;
++    int prec_bits;
++    int prec_diff;
++    int32_t sub;
++    int32_t mx;
++    int32_t r;
++    int32_t v;
++
++    if (idx < 2u) {
++        if (wmtype == AV1_WARP_MODEL_TRANSLATION) {
++            abs_bits = AV1_GM_ABS_TRANS_ONLY_BITS - (!allow_high_precision_mv ? 1 : 0);
++            prec_bits = AV1_GM_TRANS_ONLY_PREC_BITS - (!allow_high_precision_mv ? 1 : 0);
++        } else {
++            abs_bits = AV1_GM_ABS_TRANS_BITS;
++            prec_bits = AV1_GM_TRANS_PREC_BITS;
++        }
++    } else {
++        abs_bits = AV1_GM_ABS_ALPHA_BITS;
++        prec_bits = AV1_GM_ALPHA_PREC_BITS;
++    }
++
++    prec_diff = AV1_WARPEDMODEL_PREC_BITS - prec_bits;
++    sub = (idx == 2u || idx == 5u) ? (1 << prec_bits) : 0;
++    mx = 1 << abs_bits;
++    r = (prev_val >> prec_diff) - sub;
++    v = (cur_val >> prec_diff) - sub;
++
++    vt_obu_put_signed_subexp_with_ref(w, -mx, mx + 1, r, v);
++}
++
++static int write_global_motion_params(struct vt_obu_writer *w,
++                                      const struct virgl_av1_picture_desc *desc,
++                                      const struct vt_av1_dpb_state *dpb,
++                                      const struct vt_av1_frame_plan *plan,
++                                      uint8_t primary_ref_frame,
++                                      bool frame_is_intra,
++                                      bool allow_high_precision_mv)
++{
++    int32_t prev_gm[VT_AV1_REFS_PER_FRAME][6];
++    unsigned r;
++
++    if (frame_is_intra)
++        return 0;
++
++    if (primary_ref_frame == AV1_PRIMARY_REF_NONE) {
++        gm_set_identity(prev_gm);
++    } else {
++        uint8_t slot = plan->ref_frame_idx[primary_ref_frame];
++        memcpy(prev_gm, dpb->slots[slot].gm_params, sizeof(prev_gm));
++    }
++
++    for (r = 0; r < VT_AV1_REFS_PER_FRAME; r++) {
++        uint32_t wmtype = desc->picture_parameter.wm[r].wmtype;
++        const int32_t *m = desc->picture_parameter.wm[r].wmmat;
++
++        if (wmtype > AV1_WARP_MODEL_AFFINE)
++            return -1;
++
++        if (wmtype == AV1_WARP_MODEL_IDENTITY) {
++            vt_obu_put_bit(w, 0u);
++            continue;
++        }
++
++        vt_obu_put_bit(w, 1u);
++        if (wmtype == AV1_WARP_MODEL_ROTZOOM) {
++            vt_obu_put_bit(w, 1u);
++        } else {
++            vt_obu_put_bit(w, 0u);
++            vt_obu_put_bit(w, wmtype == AV1_WARP_MODEL_TRANSLATION ? 1u : 0u);
++        }
++
++        if (wmtype >= AV1_WARP_MODEL_ROTZOOM) {
++            write_global_motion_param(w, wmtype, allow_high_precision_mv, 2u, prev_gm[r][2], m[2]);
++            write_global_motion_param(w, wmtype, allow_high_precision_mv, 3u, prev_gm[r][3], m[3]);
++            if (wmtype == AV1_WARP_MODEL_AFFINE) {
++                write_global_motion_param(w, wmtype, allow_high_precision_mv, 4u, prev_gm[r][4], m[4]);
++                write_global_motion_param(w, wmtype, allow_high_precision_mv, 5u, prev_gm[r][5], m[5]);
++            }
++        }
++        if (wmtype >= AV1_WARP_MODEL_TRANSLATION) {
++            write_global_motion_param(w, wmtype, allow_high_precision_mv, 0u, prev_gm[r][0], m[0]);
++            write_global_motion_param(w, wmtype, allow_high_precision_mv, 1u, prev_gm[r][1], m[1]);
++        }
++    }
++    return 0;
++}
++
++static int write_film_grain_params(struct vt_obu_writer *w,
++                                   const struct virgl_av1_picture_desc *desc)
++{
++    bool show_frame = desc->picture_parameter.pic_info_fields.show_frame != 0;
++    bool showable_frame = desc->picture_parameter.pic_info_fields.showable_frame != 0;
++    bool mono = desc->picture_parameter.seq_info_fields.mono_chrome != 0;
++    uint8_t frame_type = desc->picture_parameter.pic_info_fields.frame_type;
++    bool apply_grain;
++    bool chroma_from_luma;
++    uint8_t num_y;
++    uint8_t num_cb = 0;
++    uint8_t num_cr = 0;
++    unsigned ar_lag;
++    unsigned num_pos_luma;
++    unsigned num_pos_chroma;
++    unsigned i;
++
++    if (!desc->picture_parameter.seq_info_fields.film_grain_params_present ||
++        (!show_frame && !showable_frame))
++        return 0;
++
++    apply_grain = desc->picture_parameter.film_grain_info.film_grain_info_fields.apply_grain != 0;
++    vt_obu_put_bit(w, apply_grain ? 1u : 0u);
++    if (!apply_grain)
++        return 0;
++
++    num_y = desc->picture_parameter.film_grain_info.num_y_points;
++    if (num_y > 14u)
++        return -1;
++
++    vt_obu_put_u(w, desc->picture_parameter.film_grain_info.grain_seed, 16u);
++    if (frame_type == AV1_FRAME_INTER)
++        vt_obu_put_bit(w, 1u);
++
++    vt_obu_put_u(w, num_y, 4u);
++    for (i = 0; i < num_y; i++) {
++        uint8_t val = desc->picture_parameter.film_grain_info.point_y_value[i];
++        if (i > 0 && val <= desc->picture_parameter.film_grain_info.point_y_value[i - 1u])
++            return -1;
++        vt_obu_put_u(w, val, 8u);
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.point_y_scaling[i], 8u);
++    }
++
++    if (mono) {
++        chroma_from_luma = false;
++    } else {
++        chroma_from_luma =
++            desc->picture_parameter.film_grain_info.film_grain_info_fields.chroma_scaling_from_luma != 0;
++        vt_obu_put_bit(w, chroma_from_luma ? 1u : 0u);
++    }
++
++    if (!mono && !chroma_from_luma && num_y > 0) {
++        num_cb = desc->picture_parameter.film_grain_info.num_cb_points;
++        num_cr = desc->picture_parameter.film_grain_info.num_cr_points;
++        if (num_cb > 10u || num_cr > 10u)
++            return -1;
++
++        vt_obu_put_u(w, num_cb, 4u);
++        for (i = 0; i < num_cb; i++) {
++            uint8_t val = desc->picture_parameter.film_grain_info.point_cb_value[i];
++            if (i > 0 && val <= desc->picture_parameter.film_grain_info.point_cb_value[i - 1u])
++                return -1;
++            vt_obu_put_u(w, val, 8u);
++            vt_obu_put_u(w, desc->picture_parameter.film_grain_info.point_cb_scaling[i], 8u);
++        }
++
++        vt_obu_put_u(w, num_cr, 4u);
++        for (i = 0; i < num_cr; i++) {
++            uint8_t val = desc->picture_parameter.film_grain_info.point_cr_value[i];
++            if (i > 0 && val <= desc->picture_parameter.film_grain_info.point_cr_value[i - 1u])
++                return -1;
++            vt_obu_put_u(w, val, 8u);
++            vt_obu_put_u(w, desc->picture_parameter.film_grain_info.point_cr_scaling[i], 8u);
++        }
++    }
++
++    vt_obu_put_u(w, desc->picture_parameter.film_grain_info.film_grain_info_fields.grain_scaling_minus_8, 2u);
++    ar_lag = desc->picture_parameter.film_grain_info.film_grain_info_fields.ar_coeff_lag;
++    vt_obu_put_u(w, ar_lag, 2u);
++
++    num_pos_luma = 2u * ar_lag * (ar_lag + 1u);
++    if (num_y > 0) {
++        num_pos_chroma = num_pos_luma + 1u;
++        for (i = 0; i < num_pos_luma; i++) {
++            int val = (int)desc->picture_parameter.film_grain_info.ar_coeffs_y[i] + 128;
++            vt_obu_put_u(w, (uint32_t)(val & 0xFF), 8u);
++        }
++    } else {
++        num_pos_chroma = num_pos_luma;
++    }
++
++    if (chroma_from_luma || num_cb > 0) {
++        for (i = 0; i < num_pos_chroma; i++) {
++            int val = (int)desc->picture_parameter.film_grain_info.ar_coeffs_cb[i] + 128;
++            vt_obu_put_u(w, (uint32_t)(val & 0xFF), 8u);
++        }
++    }
++    if (chroma_from_luma || num_cr > 0) {
++        for (i = 0; i < num_pos_chroma; i++) {
++            int val = (int)desc->picture_parameter.film_grain_info.ar_coeffs_cr[i] + 128;
++            vt_obu_put_u(w, (uint32_t)(val & 0xFF), 8u);
++        }
++    }
++
++    vt_obu_put_u(w, desc->picture_parameter.film_grain_info.film_grain_info_fields.ar_coeff_shift_minus_6, 2u);
++    vt_obu_put_u(w, desc->picture_parameter.film_grain_info.film_grain_info_fields.grain_scale_shift, 2u);
++
++    if (num_cb > 0) {
++        if (desc->picture_parameter.film_grain_info.cb_offset > 511u)
++            return -1;
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.cb_mult, 8u);
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.cb_luma_mult, 8u);
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.cb_offset, 9u);
++    }
++    if (num_cr > 0) {
++        if (desc->picture_parameter.film_grain_info.cr_offset > 511u)
++            return -1;
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.cr_mult, 8u);
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.cr_luma_mult, 8u);
++        vt_obu_put_u(w, desc->picture_parameter.film_grain_info.cr_offset, 9u);
++    }
++
++    vt_obu_put_bit(w, desc->picture_parameter.film_grain_info.film_grain_info_fields.overlap_flag);
++    vt_obu_put_bit(w, desc->picture_parameter.film_grain_info.film_grain_info_fields.clip_to_restricted_range);
++    return 0;
++}
++
++static int write_superres_and_width(struct vt_obu_writer *w,
++                                    const struct virgl_av1_picture_desc *desc,
++                                    uint32_t upscaled_width,
++                                    uint32_t *out_coded_width)
++{
++    bool use_superres = desc->picture_parameter.pic_info_fields.use_superres != 0;
++    uint32_t denom = AV1_SUPERRES_NUM;
++
++    vt_obu_put_bit(w, use_superres ? 1u : 0u);
++    if (use_superres) {
++        denom = desc->picture_parameter.superres_scale_denominator;
++        if (denom < AV1_SUPERRES_DENOM_MIN || denom > AV1_SUPERRES_DENOM_MAX)
++            return -1;
++        vt_obu_put_u(w, denom - AV1_SUPERRES_DENOM_MIN, 3u);
++    }
++    *out_coded_width = (upscaled_width * AV1_SUPERRES_NUM + denom / 2u) / denom;
++    return 0;
++}
++
++int vt_av1_build_frame_header_obu(const struct virgl_av1_picture_desc *desc,
++                                  const struct vt_av1_dpb_state *dpb,
++                                  const struct vt_av1_frame_plan *plan,
++                                  uint8_t *out,
++                                  size_t out_cap,
++                                  size_t *out_len)
++{
++    uint16_t max_w = 0;
++    uint16_t max_h = 0;
++    uint8_t payload[VT_AV1_MAX_FRM_HDR_BYTES];
++    struct vt_obu_writer w;
++    uint8_t frame_type;
++    bool frame_is_intra;
++    bool show_frame;
++    bool error_resilient_mode;
++    bool allow_screen_content;
++    bool force_integer_mv;
++    bool frame_size_override;
++    bool enable_order_hint;
++    unsigned order_hint_bits;
++    uint8_t primary_ref_frame;
++    uint32_t upscaled_width;
++    uint32_t coded_width = 0;
++    uint32_t frame_height;
++    bool allow_intrabc = false;
++    bool allow_high_precision_mv = false;
++    bool coded_lossless;
++    bool all_lossless;
++    bool delta_q_present = false;
++    unsigned num_planes;
++    unsigned i;
++
++    if (validate_seq_fields(desc, &max_w, &max_h) != 0)
++        return -1;
++    if (!dpb || !plan || !out || !out_len)
++        return -1;
++    if (desc->picture_parameter.pic_info_fields.large_scale_tile != 0)
++        return -1;
++
++    frame_type = desc->picture_parameter.pic_info_fields.frame_type;
++    show_frame = desc->picture_parameter.pic_info_fields.show_frame != 0;
++    if (frame_type == AV1_FRAME_KEY && !show_frame &&
++        desc->picture_parameter.pic_info_fields.showable_frame != 0)
++        frame_type = AV1_FRAME_INTRA_ONLY;
++    frame_is_intra = (frame_type == AV1_FRAME_KEY || frame_type == AV1_FRAME_INTRA_ONLY);
++    if (!frame_is_intra) {
++        for (i = 0; i < VT_AV1_REFS_PER_FRAME; i++) {
++            if (plan->ref_frame_idx[i] >= VT_AV1_NUM_REF_FRAMES)
++                return -1;
++        }
++    }
++    enable_order_hint = desc->picture_parameter.seq_info_fields.enable_order_hint != 0;
++    order_hint_bits = enable_order_hint ? (desc->picture_parameter.order_hint_bits_minus_1 + 1u) : 0u;
++    num_planes = desc->picture_parameter.seq_info_fields.mono_chrome ? 1u : 3u;
++
++    upscaled_width = desc->picture_parameter.frame_width;
++    frame_height = desc->picture_parameter.frame_height;
++
++    if (frame_type == AV1_FRAME_SWITCH || (frame_type == AV1_FRAME_KEY && show_frame))
++        error_resilient_mode = true;
++    else
++        error_resilient_mode = desc->picture_parameter.pic_info_fields.error_resilient_mode != 0;
++
++    allow_screen_content = desc->picture_parameter.pic_info_fields.allow_screen_content_tools != 0;
++    force_integer_mv = allow_screen_content
++        ? (desc->picture_parameter.pic_info_fields.force_integer_mv != 0)
++        : false;
++
++    if (frame_type == AV1_FRAME_SWITCH)
++        frame_size_override = true;
++    else
++        frame_size_override = (upscaled_width != max_w || frame_height != max_h);
++
++    if (frame_is_intra || error_resilient_mode) {
++        primary_ref_frame = AV1_PRIMARY_REF_NONE;
++    } else {
++        primary_ref_frame = desc->picture_parameter.primary_ref_frame;
++        if (primary_ref_frame > AV1_PRIMARY_REF_NONE)
++            return -1;
++    }
++
++    vt_obu_init(&w, payload, sizeof(payload));
++
++    vt_obu_put_bit(&w, 0u);
++    vt_obu_put_u(&w, frame_type, 2u);
++    vt_obu_put_bit(&w, show_frame ? 1u : 0u);
++    if (!show_frame)
++        vt_obu_put_bit(&w, desc->picture_parameter.pic_info_fields.showable_frame);
++    if (!(frame_type == AV1_FRAME_SWITCH || (frame_type == AV1_FRAME_KEY && show_frame)))
++        vt_obu_put_bit(&w, error_resilient_mode ? 1u : 0u);
++
++    vt_obu_put_bit(&w, desc->picture_parameter.pic_info_fields.disable_cdf_update);
++    vt_obu_put_bit(&w, allow_screen_content ? 1u : 0u);
++    if (allow_screen_content)
++        vt_obu_put_bit(&w, force_integer_mv ? 1u : 0u);
++
++    if (frame_type != AV1_FRAME_SWITCH)
++        vt_obu_put_bit(&w, frame_size_override ? 1u : 0u);
++
++    if (order_hint_bits > 0)
++        vt_obu_put_u(&w, desc->picture_parameter.order_hint, order_hint_bits);
++
++    if (!frame_is_intra && !error_resilient_mode)
++        vt_obu_put_u(&w, primary_ref_frame, 3u);
++
++    if (!(frame_type == AV1_FRAME_SWITCH || (frame_type == AV1_FRAME_KEY && show_frame)))
++        vt_obu_put_u(&w, plan->refresh_frame_flags, 8u);
++
++    if ((!frame_is_intra || plan->refresh_frame_flags != 0xFFu) &&
++        enable_order_hint && error_resilient_mode) {
++        for (i = 0; i < VT_AV1_NUM_REF_FRAMES; i++)
++            vt_obu_put_u(&w, dpb->slots[i].order_hint, order_hint_bits);
++    }
++
++    if (frame_is_intra) {
++        if (frame_size_override) {
++            vt_obu_put_u(&w, upscaled_width - 1u, 16u);
++            vt_obu_put_u(&w, frame_height - 1u, 16u);
++        }
++        if (write_superres_and_width(&w, desc, upscaled_width, &coded_width) != 0)
++            return -1;
++        vt_obu_put_bit(&w, 0u);
++        if (allow_screen_content && upscaled_width == coded_width) {
++            allow_intrabc = desc->picture_parameter.pic_info_fields.allow_intrabc != 0;
++            vt_obu_put_bit(&w, allow_intrabc ? 1u : 0u);
++        }
++    } else {
++        if (enable_order_hint)
++            vt_obu_put_bit(&w, 0u);
++
++        for (i = 0; i < VT_AV1_REFS_PER_FRAME; i++)
++            vt_obu_put_u(&w, plan->ref_frame_idx[i], 3u);
++
++        if (frame_size_override && !error_resilient_mode) {
++            for (i = 0; i < VT_AV1_REFS_PER_FRAME; i++)
++                vt_obu_put_bit(&w, 0u);
++        }
++        if (frame_size_override) {
++            vt_obu_put_u(&w, upscaled_width - 1u, 16u);
++            vt_obu_put_u(&w, frame_height - 1u, 16u);
++        }
++        if (write_superres_and_width(&w, desc, upscaled_width, &coded_width) != 0)
++            return -1;
++        vt_obu_put_bit(&w, 0u);
++
++        if (!force_integer_mv) {
++            allow_high_precision_mv =
++                desc->picture_parameter.pic_info_fields.allow_high_precision_mv != 0;
++            vt_obu_put_bit(&w, allow_high_precision_mv ? 1u : 0u);
++        }
++
++        if (desc->picture_parameter.interp_filter > AV1_INTERP_FILTER_SWITCHABLE)
++            return -1;
++        if (desc->picture_parameter.interp_filter == AV1_INTERP_FILTER_SWITCHABLE) {
++            vt_obu_put_bit(&w, 1u);
++        } else {
++            vt_obu_put_bit(&w, 0u);
++            vt_obu_put_u(&w, desc->picture_parameter.interp_filter, 2u);
++        }
++
++        vt_obu_put_bit(&w, desc->picture_parameter.pic_info_fields.is_motion_mode_switchable);
++
++        if (!error_resilient_mode && enable_order_hint)
++            vt_obu_put_bit(&w, desc->picture_parameter.pic_info_fields.use_ref_frame_mvs);
++    }
++
++    if (!desc->picture_parameter.pic_info_fields.disable_cdf_update)
++        vt_obu_put_bit(&w, desc->picture_parameter.pic_info_fields.disable_frame_end_update_cdf);
++
++    if (write_tile_info(&w, desc, coded_width, frame_height) != 0)
++        return -1;
++
++    if (write_quantization_params(&w, desc, num_planes) != 0)
++        return -1;
++
++    if (write_segmentation_params(&w, desc, primary_ref_frame) != 0)
++        return -1;
++
++    if (desc->picture_parameter.base_qindex > 0) {
++        delta_q_present = desc->picture_parameter.mode_control_fields.delta_q_present_flag != 0;
++        vt_obu_put_bit(&w, delta_q_present ? 1u : 0u);
++        if (delta_q_present)
++            vt_obu_put_u(&w, desc->picture_parameter.mode_control_fields.log2_delta_q_res, 2u);
++    }
++
++    if (delta_q_present && !allow_intrabc) {
++        bool delta_lf_present = desc->picture_parameter.mode_control_fields.delta_lf_present_flag != 0;
++        vt_obu_put_bit(&w, delta_lf_present ? 1u : 0u);
++        if (delta_lf_present) {
++            vt_obu_put_u(&w, desc->picture_parameter.mode_control_fields.log2_delta_lf_res, 2u);
++            vt_obu_put_bit(&w, desc->picture_parameter.mode_control_fields.delta_lf_multi);
++        }
++    }
++
++    coded_lossless = compute_coded_lossless(desc, num_planes);
++    all_lossless = coded_lossless && (coded_width == upscaled_width);
++
++    if (write_loop_filter_params(&w, desc, num_planes, coded_lossless, allow_intrabc) != 0)
++        return -1;
++
++    if (write_cdef_params(&w, desc, num_planes, coded_lossless, allow_intrabc) != 0)
++        return -1;
++
++    if (write_lr_params(&w, desc, num_planes, all_lossless, allow_intrabc) != 0)
++        return -1;
++
++    if (!coded_lossless) {
++        vt_obu_put_bit(&w,
++                       desc->picture_parameter.mode_control_fields.tx_mode == AV1_TX_MODE_SELECT
++                       ? 1u : 0u);
++    }
++
++    if (!frame_is_intra)
++        vt_obu_put_bit(&w, desc->picture_parameter.mode_control_fields.reference_select);
++
++    write_skip_mode_params(&w, desc, dpb, plan, frame_is_intra);
++
++    if (!frame_is_intra && !error_resilient_mode)
++        vt_obu_put_bit(&w, desc->picture_parameter.pic_info_fields.allow_warped_motion);
++
++    vt_obu_put_bit(&w, desc->picture_parameter.mode_control_fields.reduced_tx_set_used);
++
++    if (write_global_motion_params(&w, desc, dpb, plan, primary_ref_frame,
++                                   frame_is_intra, allow_high_precision_mv) != 0)
++        return -1;
++
++    if (write_film_grain_params(&w, desc) != 0)
++        return -1;
++
++    vt_obu_trailing_bits(&w);
++    if (w.overflow)
++        return -1;
++
++    return vt_av1_wrap_obu(VT_AV1_OBU_FRAME_HEADER,
++                           payload, vt_obu_byte_len(&w),
++                           out, out_cap, out_len);
++}
++
++static int ensure_capacity(uint8_t **buf,
++                           size_t *cap,
++                           size_t needed,
++                           size_t max_total_bytes)
++{
++    size_t new_cap;
++    uint8_t *grown;
++
++    if (needed > max_total_bytes)
++        return -1;
++    if (needed <= *cap && *buf != NULL)
++        return 0;
++
++    new_cap = *cap ? *cap : 4096u;
++    while (new_cap < needed) {
++        if (new_cap > max_total_bytes / 2u) {
++            new_cap = max_total_bytes;
++            break;
++        }
++        new_cap *= 2u;
++    }
++    if (new_cap < needed)
++        return -1;
++
++    grown = (uint8_t *)realloc(*buf, new_cap);
++    if (!grown)
++        return -1;
++    *buf = grown;
++    *cap = new_cap;
++    return 0;
++}
++
++static int build_tile_order(const struct virgl_av1_picture_desc *desc,
++                            uint32_t num_tiles,
++                            uint16_t raster_to_slice[VT_AV1_MAX_TILES])
++{
++    uint8_t tile_cols = desc->picture_parameter.tile_cols;
++    uint8_t tile_rows = desc->picture_parameter.tile_rows;
++    bool has_coords = false;
++    bool seen[VT_AV1_MAX_TILES] = { false };
++    uint32_t i;
++
++    for (i = 0; i < num_tiles; i++) {
++        if (desc->slice_parameter.slice_data_row[i] != 0 ||
++            desc->slice_parameter.slice_data_col[i] != 0) {
++            has_coords = true;
++            break;
++        }
++    }
++
++    if (!has_coords) {
++        for (i = 0; i < num_tiles; i++)
++            raster_to_slice[i] = (uint16_t)i;
++        return 0;
++    }
++
++    for (i = 0; i < num_tiles; i++) {
++        uint16_t r = desc->slice_parameter.slice_data_row[i];
++        uint16_t c = desc->slice_parameter.slice_data_col[i];
++        uint32_t idx;
++
++        if (r >= tile_rows || c >= tile_cols)
++            return -1;
++        idx = (uint32_t)r * (uint32_t)tile_cols + (uint32_t)c;
++        if (idx >= num_tiles || seen[idx])
++            return -1;
++        seen[idx] = true;
++        raster_to_slice[idx] = (uint16_t)i;
++    }
++    return 0;
++}
++
++int vt_av1_build_temporal_unit(const struct virgl_av1_picture_desc *desc,
++                               uint32_t target_vbuf_id,
++                               const uint8_t *bitstream,
++                               size_t bitstream_len,
++                               bool include_seq_hdr,
++                               struct vt_av1_dpb_state *dpb,
++                               uint8_t **out_buf,
++                               size_t *out_len,
++                               size_t *out_cap,
++                               size_t max_total_bytes,
++                               bool *out_expect_frame)
++{
++    static const uint8_t td_obu[2] = { 0x12u, 0x00u };
++    struct vt_av1_frame_plan plan;
++    uint8_t seq_obu[VT_AV1_MAX_SEQ_HDR_BYTES];
++    size_t seq_len = 0;
++    uint8_t fh_obu[VT_AV1_MAX_FRM_HDR_BYTES];
++    size_t fh_len = 0;
++    uint16_t raster_to_slice[VT_AV1_MAX_TILES];
++    uint32_t num_tiles;
++    size_t tg_payload_len = 0;
++    uint8_t tg_leb[8];
++    size_t tg_leb_len;
++    size_t total_len;
++    uint8_t *p;
++    uint16_t max_w = 0;
++    uint16_t max_h = 0;
++    uint32_t i;
++
++    if (!desc || !dpb || !out_buf || !out_len || !out_cap || !out_expect_frame)
++        return -1;
++    if (!bitstream || bitstream_len == 0)
++        return -1;
++    if (validate_seq_fields(desc, &max_w, &max_h) != 0)
++        return -1;
++    if (desc->picture_parameter.pic_info_fields.large_scale_tile != 0)
++        return -1;
++
++    if (desc->picture_parameter.tile_cols == 0 || desc->picture_parameter.tile_cols > AV1_MAX_TILE_COLS ||
++        desc->picture_parameter.tile_rows == 0 || desc->picture_parameter.tile_rows > AV1_MAX_TILE_ROWS)
++        return -1;
++    num_tiles = (uint32_t)desc->picture_parameter.tile_cols *
++                (uint32_t)desc->picture_parameter.tile_rows;
++    if (num_tiles == 0 || num_tiles > VT_AV1_MAX_TILES)
++        return -1;
++    if (desc->slice_parameter.slice_count != num_tiles)
++        return -1;
++
++    if (build_tile_order(desc, num_tiles, raster_to_slice) != 0)
++        return -1;
++
++    if (num_tiles > 1u)
++        tg_payload_len = 1u;
++    for (i = 0; i < num_tiles; i++) {
++        uint16_t s = raster_to_slice[i];
++        uint32_t off = desc->slice_parameter.slice_data_offset[s];
++        uint32_t sz = desc->slice_parameter.slice_data_size[s];
++        size_t add;
++
++        if (sz == 0)
++            return -1;
++        if ((size_t)off > bitstream_len || (size_t)sz > bitstream_len - (size_t)off)
++            return -1;
++
++        add = (size_t)sz + ((num_tiles > 1u && i + 1u < num_tiles) ? 4u : 0u);
++        if (add > max_total_bytes || tg_payload_len > max_total_bytes - add)
++            return -1;
++        tg_payload_len += add;
++    }
++
++    if (tg_payload_len > 0xFFFFFFFFu)
++        return -1;
++    tg_leb_len = vt_obu_write_leb128(tg_leb, sizeof(tg_leb), (uint32_t)tg_payload_len);
++    if (tg_leb_len == 0)
++        return -1;
++
++    if (plan_dpb_frame(dpb, desc, target_vbuf_id, &plan) != 0)
++        return -1;
++
++    if (include_seq_hdr) {
++        if (vt_av1_build_sequence_header_obu(desc, seq_obu, sizeof(seq_obu),
++                                             &seq_len, NULL) != 0)
++            return -1;
++    }
++
++    if (vt_av1_build_frame_header_obu(desc, dpb, &plan,
++                                      fh_obu, sizeof(fh_obu), &fh_len) != 0)
++        return -1;
++
++    total_len = sizeof(td_obu) + seq_len + fh_len + 1u + tg_leb_len + tg_payload_len +
++                (plan.emit_show_existing ? 3u : 0u);
++    if (ensure_capacity(out_buf, out_cap, total_len, max_total_bytes) != 0)
++        return -1;
++
++    p = *out_buf;
++    memcpy(p, td_obu, sizeof(td_obu));
++    p += sizeof(td_obu);
++
++    if (seq_len > 0) {
++        memcpy(p, seq_obu, seq_len);
++        p += seq_len;
++    }
++
++    memcpy(p, fh_obu, fh_len);
++    p += fh_len;
++
++    *p++ = (uint8_t)(((uint32_t)VT_AV1_OBU_TILE_GROUP << 3) | 0x02u);
++    memcpy(p, tg_leb, tg_leb_len);
++    p += tg_leb_len;
++
++    if (num_tiles > 1u)
++        *p++ = 0x00u;
++
++    for (i = 0; i < num_tiles; i++) {
++        uint16_t s = raster_to_slice[i];
++        uint32_t off = desc->slice_parameter.slice_data_offset[s];
++        uint32_t sz = desc->slice_parameter.slice_data_size[s];
++
++        if (num_tiles > 1u && i + 1u < num_tiles) {
++            uint32_t sz_m1 = sz - 1u;
++            p[0] = (uint8_t)(sz_m1 & 0xFFu);
++            p[1] = (uint8_t)((sz_m1 >> 8) & 0xFFu);
++            p[2] = (uint8_t)((sz_m1 >> 16) & 0xFFu);
++            p[3] = (uint8_t)((sz_m1 >> 24) & 0xFFu);
++            p += 4u;
++        }
++        memcpy(p, bitstream + off, sz);
++        p += sz;
++    }
++
++    /* Hidden showable frames (alt-refs) must populate the guest target surface
++     * immediately because VA-API never calls vaEndPicture for show_existing_frame. */
++    if (plan.emit_show_existing) {
++        p[0] = (uint8_t)(((uint32_t)VT_AV1_OBU_FRAME_HEADER << 3) | 0x02u);
++        p[1] = 0x01u;
++        p[2] = (uint8_t)(0x88u | ((plan.dst_slot & 0x7u) << 4));
++        p += 3u;
++    }
++
++    commit_dpb_frame(dpb, desc, target_vbuf_id, &plan);
++    *out_len = (size_t)(p - *out_buf);
++    *out_expect_frame = plan.output_frame;
++    return 0;
++}
+diff --git a/src/vrend/virgl_video_vt_syntax_av1.h b/src/vrend/virgl_video_vt_syntax_av1.h
+new file mode 100644
+index 0000000..b32ce9d
+--- /dev/null
++++ b/src/vrend/virgl_video_vt_syntax_av1.h
+@@ -0,0 +1,127 @@
++/**************************************************************************
++ *
++ * Copyright (C) 2026 Omarchy
++ * SPDX-License-Identifier: MIT
++ *
++ **************************************************************************/
++
++#ifndef VIRGL_VIDEO_VT_SYNTAX_AV1_H
++#define VIRGL_VIDEO_VT_SYNTAX_AV1_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "virgl_video_vt_syntax.h"
++
++#define VT_AV1_NUM_REF_FRAMES    8u
++#define VT_AV1_REFS_PER_FRAME    7u
++#define VT_AV1_MAX_TILES         256u
++#define VT_AV1_MAX_SEQ_HDR_BYTES 128u
++#define VT_AV1_MAX_AV1C_BYTES    (4u + VT_AV1_MAX_SEQ_HDR_BYTES)
++#define VT_AV1_MAX_FRM_HDR_BYTES 2048u
++
++enum vt_av1_obu_type {
++    VT_AV1_OBU_SEQUENCE_HEADER = 1,
++    VT_AV1_OBU_TEMPORAL_DELIMITER = 2,
++    VT_AV1_OBU_FRAME_HEADER = 3,
++    VT_AV1_OBU_TILE_GROUP = 4,
++    VT_AV1_OBU_FRAME = 6,
++};
++
++struct vt_obu_writer {
++    uint8_t *buf;
++    size_t cap;
++    size_t bit_pos;
++    bool overflow;
++};
++
++struct vt_av1_seq_state {
++    uint8_t profile;
++    uint8_t bit_depth_idx;
++    uint8_t order_hint_bits_minus_1;
++    uint8_t matrix_coefficients;
++    uint16_t max_width;
++    uint16_t max_height;
++    uint32_t seq_flags;
++    bool valid;
++};
++
++struct vt_av1_dpb_slot {
++    uint32_t vbuf_id;
++    uint8_t order_hint;
++    uint8_t frame_type;
++    int32_t gm_params[VT_AV1_REFS_PER_FRAME][6];
++    uint64_t lru_seq;
++    bool valid;
++    bool was_golden;
++};
++
++struct vt_av1_dpb_state {
++    struct vt_av1_dpb_slot slots[VT_AV1_NUM_REF_FRAMES];
++    uint64_t seq_counter;
++};
++
++struct vt_av1_frame_plan {
++    uint8_t ref_frame_idx[VT_AV1_REFS_PER_FRAME];
++    uint8_t refresh_frame_flags;
++    uint8_t dst_slot;
++    bool emit_show_existing;
++    bool output_frame;
++};
++
++void vt_obu_init(struct vt_obu_writer *w, uint8_t *buf, size_t cap);
++void vt_obu_put_bit(struct vt_obu_writer *w, uint32_t bit);
++void vt_obu_put_u(struct vt_obu_writer *w, uint32_t val, unsigned num_bits);
++void vt_obu_put_su(struct vt_obu_writer *w, int32_t val, unsigned num_bits);
++void vt_obu_put_uvlc(struct vt_obu_writer *w, uint32_t val);
++void vt_obu_put_ns(struct vt_obu_writer *w, uint32_t n, uint32_t val);
++void vt_obu_byte_align(struct vt_obu_writer *w);
++void vt_obu_trailing_bits(struct vt_obu_writer *w);
++size_t vt_obu_byte_len(const struct vt_obu_writer *w);
++size_t vt_obu_write_leb128(uint8_t *out, size_t out_cap, uint32_t val);
++int vt_av1_wrap_obu(enum vt_av1_obu_type obu_type,
++                    const uint8_t *payload,
++                    size_t payload_len,
++                    uint8_t *out,
++                    size_t out_cap,
++                    size_t *out_len);
++
++void vt_av1_dpb_reset(struct vt_av1_dpb_state *dpb);
++void vt_av1_extract_seq_state(const struct virgl_av1_picture_desc *desc,
++                              struct vt_av1_seq_state *out);
++bool vt_av1_seq_state_equal(const struct vt_av1_seq_state *a,
++                            const struct vt_av1_seq_state *b);
++
++int vt_av1_build_sequence_header_obu(const struct virgl_av1_picture_desc *desc,
++                                     uint8_t *out,
++                                     size_t out_cap,
++                                     size_t *out_len,
++                                     struct vt_av1_seq_state *seq_out);
++
++int vt_av1_build_av1c(const struct virgl_av1_picture_desc *desc,
++                      uint8_t *out,
++                      size_t out_cap,
++                      size_t *out_len,
++                      struct vt_av1_seq_state *seq_out);
++
++int vt_av1_build_frame_header_obu(const struct virgl_av1_picture_desc *desc,
++                                  const struct vt_av1_dpb_state *dpb,
++                                  const struct vt_av1_frame_plan *plan,
++                                  uint8_t *out,
++                                  size_t out_cap,
++                                  size_t *out_len);
++
++int vt_av1_build_temporal_unit(const struct virgl_av1_picture_desc *desc,
++                               uint32_t target_vbuf_id,
++                               const uint8_t *bitstream,
++                               size_t bitstream_len,
++                               bool include_seq_hdr,
++                               struct vt_av1_dpb_state *dpb,
++                               uint8_t **out_buf,
++                               size_t *out_len,
++                               size_t *out_cap,
++                               size_t max_total_bytes,
++                               bool *out_expect_frame);
++
++#endif /* VIRGL_VIDEO_VT_SYNTAX_AV1_H */
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 02dfdfd..779fa0c 100644
+index 4bf88e0..1500f8c 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -7911,10 +7911,17 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+@@ -7757,10 +7757,17 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
  
  #ifdef ENABLE_VIDEO
     if (flags & VREND_USE_VIDEO) {
@@ -4094,7 +6686,7 @@ index 02dfdfd..779fa0c 100644
     }
  #endif
  
-@@ -7944,6 +7951,7 @@ vrend_renderer_fini(void)
+@@ -7790,6 +7797,7 @@ vrend_renderer_fini(void)
  
  #ifdef ENABLE_VIDEO
     vrend_video_fini();
@@ -4173,7 +6765,7 @@ index 57341d8..9eb3a69 100644
 +{
 +    for (unsigned err_i = 0; err_i < 64u && glGetError() != GL_NO_ERROR; err_i++) {}
 +}
-+
+ 
 +static bool vrend_video_res_is_buffer(const struct vrend_resource *res)
 +{
 +    return res && res->base.target == PIPE_BUFFER;
@@ -4842,7 +7434,7 @@ index 57341d8..9eb3a69 100644
 +            ok = false;
 +            break;
 +        }
- 
++
 +        io_w = IOSurfaceGetWidthOfPlane(ios, i);
 +        io_h = IOSurfaceGetHeightOfPlane(ios, i);
 +        if (!io_w || !io_h ||
@@ -5543,12 +8135,11 @@ index 57341d8..9eb3a69 100644
  
 -    cdc->feed_res = feed_res;
 -    cdc->dest_res = dest_res;
--
--    return virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
 +    cdc->feed_handle = feed_handle;
 +    cdc->dest_handle = dest_handle;
 +    cdc->has_encode_handles = true;
-+
+ 
+-    return virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
 +    int ret = virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
 +    if (ret != 0) {
 +        cdc->feed_handle = 0;
