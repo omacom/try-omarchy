@@ -64,6 +64,8 @@ struct LauncherSettingsFileTests {
             .save(VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
         VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false))
             .save(VideoAccelerationPreferences(isEnabled: true))
+        try MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false))
+            .save(MacLanguageAndTimeZonePreferences(isEnabled: false))
 
         let reopened = fixture.vmSettings(legacy: false)
         #expect(VMNetworkPreferenceStore(storage: reopened).load() == network)
@@ -71,6 +73,8 @@ struct LauncherSettingsFileTests {
         #expect(PortForwardingPreferenceStore(storage: reopened).load() == [PortForwardPreset.ssh])
         #expect(VMResourcePreferenceStore(storage: reopened).load() == VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
         #expect(VideoAccelerationPreferenceStore(storage: reopened).load() == VideoAccelerationPreferences(isEnabled: true))
+        #expect(MacLanguageAndTimeZonePreferenceStore(storage: reopened).load()
+            == MacLanguageAndTimeZonePreferences(isEnabled: false))
 
         let attributes = try FileManager.default.attributesOfItem(atPath: fixture.settingsURL.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
@@ -79,7 +83,8 @@ struct LauncherSettingsFileTests {
         let settings = try #require(file["settings"] as? [String: Any])
         #expect(Set(settings.keys) == [VMNetworkPreferenceStore.key, FullscreenPreferenceStore.key,
                                        PortForwardingPreferenceStore.key, VMResourcePreferenceStore.key,
-                                       VideoAccelerationPreferenceStore.key])
+                                       VideoAccelerationPreferenceStore.key,
+                                       MacLanguageAndTimeZonePreferenceStore.key])
 
         VMResourcePreferenceStore(storage: reopened).clear()
         #expect(VMResourcePreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == nil)
@@ -122,27 +127,37 @@ struct LauncherSettingsFileTests {
         SharedFolderPreferenceStore(storage: fixture.vmSettings()).save(pending)
         VideoAccelerationPreferenceStore(storage: fixture.vmSettings())
             .save(VideoAccelerationPreferences(isEnabled: true))
+        try MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings())
+            .save(MacLanguageAndTimeZonePreferences(isEnabled: false))
         #expect(!FileManager.default.fileExists(atPath: fixture.settingsURL.path))
         #expect(fixture.legacy.data(forKey: SharedFolderPreferenceStore.key) != nil)
         #expect(fixture.legacy.data(forKey: VideoAccelerationPreferenceStore.key) != nil)
+        #expect(fixture.legacy.data(forKey: MacLanguageAndTimeZonePreferenceStore.key) != nil)
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings()).load() == pending)
         #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings()).load()
             == VideoAccelerationPreferences(isEnabled: true))
+        #expect(MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings()).load()
+            == MacLanguageAndTimeZonePreferences(isEnabled: false))
 
         SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).save(.disabled)
         #expect(!FileManager.default.fileExists(atPath: fixture.settingsURL.path))
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .disabled)
         #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .defaults)
+        #expect(MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .defaults)
 
         try fixture.markWorkspace()
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .disabled)
         #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .defaults)
+        #expect(MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == .defaults)
         fixture.vmSettings().adoptLegacySettings()
         #expect(SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == pending)
         #expect(VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false)).load()
             == VideoAccelerationPreferences(isEnabled: true))
+        #expect(MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false)).load()
+            == MacLanguageAndTimeZonePreferences(isEnabled: false))
         #expect(fixture.legacy.data(forKey: SharedFolderPreferenceStore.key) == nil)
         #expect(fixture.legacy.data(forKey: VideoAccelerationPreferenceStore.key) == nil)
+        #expect(fixture.legacy.data(forKey: MacLanguageAndTimeZonePreferenceStore.key) == nil)
     }
 
     @Test("the full app's UserDefaults move into the file once")

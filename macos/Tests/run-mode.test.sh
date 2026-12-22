@@ -285,6 +285,7 @@ expected = {
     "OMARCHY_QEMU_GPU_IMMERSIVE": "1",
     "OMARCHY_QEMU_GPU_DISPLAYS": "0",
     "OMARCHY_QEMU_GPU_VIDEO": "0",
+    "OMARCHY_QEMU_GPU_HOST_TIMEZONE": "1",
 }
 for key, value in expected.items():
     if environment.get(key) != value:
@@ -302,7 +303,8 @@ if {"qmp": "system_powerdown"} not in entries:
 settings = vm / "settings.json"
 settings.write_text(json.dumps({"schemaVersion": 1, "settings": {
     "fullscreenPreferences": {"schemaVersion": 1, "isImmersive": False, "usesNotch": True},
-    "videoAccelerationPreferences": {"schemaVersion": 1, "isEnabled": True}}}))
+    "videoAccelerationPreferences": {"schemaVersion": 1, "isEnabled": True},
+    "macLanguageAndTimeZone": {"schemaVersion": 1, "isEnabled": False}}}))
 settings.chmod(0o600)
 run = RunMode(configuration)
 run.until("ready")
@@ -317,6 +319,10 @@ if entries[0]["environment"].get("OMARCHY_QEMU_GPU_IMMERSIVE") != "0":
     fail("the stored Immersive Mode setting did not reach the launcher")
 if entries[0]["environment"].get("OMARCHY_QEMU_GPU_VIDEO") != "1":
     fail("the stored Video Acceleration setting did not reach the launcher")
+if entries[0]["environment"].get("OMARCHY_QEMU_GPU_HOST_TIMEZONE") != "0":
+    fail("the stored Mac Language & Time Zone setting did not disable host time zone")
+if "OMARCHY_QEMU_GPU_LOCALE" in entries[0]["environment"] or "OMARCHY_QEMU_GPU_MAC_LANGUAGE" in entries[0]["environment"]:
+    fail("disabling Mac Language & Time Zone still passed locale or Mac language")
 if {"qmp": "system_powerdown"} not in entries:
     fail(f"the end of input did not reach QMP: {entries}")
 

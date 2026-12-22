@@ -137,7 +137,7 @@ Omarchy's first-boot setup form offers **Same as macOS** first and preselects
 it; it follows the Mac, and a separate root-only virtio port publishes live
 zone changes. Choosing a named zone stops following, and **Same as macOS** in
 Omarchy's timezone menu turns it back on. Internet clock synchronization
-remains independent. See [Mac time zone and guest clock](host-timezone.md).
+remains independent. Turning off **Mac Language & Time Zone** in the launcher's **Sharing** pane omits `tryomarchy.mac_language`, `tryomarchy.locale`, and `tryomarchy.timezone` from `tryomarchy.host` and runs the time-zone bridge in `--wake-only` mode, keeping post-sleep clock recovery while leaving language and time zone to Omarchy. See [Mac time zone and guest clock](host-timezone.md).
 
 The macOS helper opens an authenticated connection to QEMU's private,
 single-client machine protocol socket before host sleep and retains that control
@@ -285,15 +285,7 @@ build resolved against, and `packages.txt` records every installed version.
   archive (`macos/stage-uefi-firmware.sh`).
 - Omarchy, its Hyprland stack and its kernel are stock packages. The guest
   adds the `try-omarchy` package and nothing else.
-- New guests seed their locale once from the Mac's primary preferred language.
-  The launcher maps English (and unsupported languages) to `en_US.UTF-8`,
-  Traditional Chinese to `zh_TW.UTF-8`, Simplified Chinese to `zh_CN.UTF-8`,
-  Korean to `ko_KR.UTF-8`, and Japanese to `ja_JP.UTF-8`. While Omarchy's
-  owner provisioning is pending, `try-omarchy-locale` generates that locale
-  and writes `LANG`. Later boots leave the guest's language alone, even if the
-  Mac's language changes. Omarchy's setup chooses the input method; on a JIS
-  Mac the package maps 英数/かな to input-method off/on. See
-  [Japanese input](japanese-input.md).
+- When **Mac Language & Time Zone** is on (the default), new guests seed their locale once from the Mac's primary preferred language. When it is off, the launcher omits `tryomarchy.locale` and the guest keeps `en_US.UTF-8`. The launcher maps English (and unsupported languages) to `en_US.UTF-8`, Traditional Chinese to `zh_TW.UTF-8`, Simplified Chinese to `zh_CN.UTF-8`, Korean to `ko_KR.UTF-8`, and Japanese to `ja_JP.UTF-8`. While Omarchy's owner provisioning is pending, `try-omarchy-locale` generates that locale and writes `LANG`. Later boots leave the guest's language alone, even if the Mac's language changes. Omarchy's setup chooses the input method; on a JIS Mac the package maps 英数/かな to input-method off/on. See [Japanese input](japanese-input.md).
 
 ## VM storage
 

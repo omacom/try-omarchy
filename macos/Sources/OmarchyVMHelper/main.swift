@@ -6,7 +6,7 @@ import TryOmarchyKitClient
 private var terminationSignalSources: [DispatchSourceSignal] = []
 
 private func usage() -> Never {
-    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID\n", stderr)
+    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET [--wake-only] | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID\n", stderr)
     exit(64)
 }
 
@@ -39,10 +39,21 @@ do {
         exit(0)
     }
     if arguments.first == "--bridge-native-timezone" {
-        guard arguments.count == 3, let pid = Int32(arguments[1]), pid > 1 else { usage() }
+        guard (3...4).contains(arguments.count), let pid = Int32(arguments[1]), pid > 1 else { usage() }
+        let publishTimeZone: Bool
+        if arguments.count == 4 {
+            guard arguments[3] == "--wake-only" else { usage() }
+            publishTimeZone = false
+        } else {
+            publishTimeZone = true
+        }
         // Default SIGTERM/SIGINT termination closes the socket and unblocks
         // the guest. This bridge owns no state or resources requiring cleanup.
-        let bridge = try NativeTimeZoneBridge(targetPID: pid, socketPath: arguments[2])
+        let bridge = try NativeTimeZoneBridge(
+            targetPID: pid,
+            socketPath: arguments[2],
+            publishTimeZone: publishTimeZone
+        )
         try bridge.run()
         exit(0)
     }

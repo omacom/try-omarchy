@@ -421,4 +421,10 @@ enum StartMenuPresentation {
             ? "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding."
             : "Video decoding and encoding use the CPU."
     }
+
+    static func macLanguageAndTimeZoneDetail(isEnabled: Bool) -> String {
+        isEnabled
+            ? "Shares your Mac’s language and time zone with Omarchy."
+            : "Keeps your Mac’s language and time zone private from Omarchy."
+    }
 }

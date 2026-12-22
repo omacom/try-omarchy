@@ -86,6 +86,7 @@ final class LauncherState {
     var sharedFolderState = SharedFolderMenuState.disabled
     var usbDevice = StartMenuPresentation.usbDevice(state: .disabled)
     var usbDeviceState = USBDeviceMenuState.disabled
+    var shareMacLanguageAndTimeZone = true
 
     var networkIsBridged = false
     var networkDetail = "Shared (NAT) · Uses your Mac’s connection"

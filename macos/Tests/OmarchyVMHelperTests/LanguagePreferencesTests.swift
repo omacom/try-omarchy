@@ -1,5 +1,58 @@
+import Foundation
 import Testing
 @testable import OmarchyVMHelper
+
+@Suite("Mac language and time zone preference store")
+struct MacLanguageAndTimeZonePreferenceStoreTests {
+    @Test("defaults to sharing Mac language and time zone")
+    func defaultsToEnabled() {
+        let suiteName = "MacLanguageAndTimeZonePreferenceStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MacLanguageAndTimeZonePreferenceStore(defaults: defaults)
+        #expect(store.load() == .defaults)
+        #expect(store.load().isEnabled)
+    }
+
+    @Test("persists preference round-trip and ignores corrupt or unknown payloads")
+    func persistsAndValidates() throws {
+        let suiteName = "MacLanguageAndTimeZonePreferenceStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MacLanguageAndTimeZonePreferenceStore(defaults: defaults)
+        try store.save(MacLanguageAndTimeZonePreferences(isEnabled: false))
+        #expect(store.load() == MacLanguageAndTimeZonePreferences(isEnabled: false))
+
+        try store.save(MacLanguageAndTimeZonePreferences(isEnabled: true))
+        #expect(store.load() == MacLanguageAndTimeZonePreferences(isEnabled: true))
+
+        defaults.set(Data("not-json".utf8), forKey: MacLanguageAndTimeZonePreferenceStore.key)
+        #expect(store.load() == .defaults)
+
+        defaults.set(
+            Data(#"{"schemaVersion":99,"isEnabled":false}"#.utf8),
+            forKey: MacLanguageAndTimeZonePreferenceStore.key
+        )
+        #expect(store.load() == .defaults)
+    }
+
+    @Test("a non-private settings file rejects opt-out saves instead of silently dropping them")
+    func saveThrowsWhenSettingsFileIsNotPrivate() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let contents = #"{"schemaVersion":1,"settings":{}}"#
+        try fixture.writeSettingsFile(contents, permissions: 0o644)
+
+        let store = MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false))
+        #expect(throws: HelperError.self) {
+            try store.save(MacLanguageAndTimeZonePreferences(isEnabled: false))
+        }
+        #expect(try String(contentsOf: fixture.settingsURL, encoding: .utf8) == contents)
+        #expect(store.load() == .defaults)
+    }
+}
 
 @Suite("Initial guest language")
 struct LanguageLaunchConfigurationTests {
@@ -24,10 +77,15 @@ struct LanguageLaunchConfigurationTests {
     ])
     func hostLanguage(languages: [String], expected: String) {
         let configuration = LanguageLaunchConfiguration.make(
-            baseEnvironment: [LanguageLaunchConfiguration.environmentKey: "untrusted", "PATH": "/usr/bin"],
+            baseEnvironment: [
+                LanguageLaunchConfiguration.environmentKey: "untrusted",
+                LanguageLaunchConfiguration.hostTimeZoneKey: "0",
+                "PATH": "/usr/bin",
+            ],
             preferredLanguages: languages
         )
         #expect(configuration.environment[LanguageLaunchConfiguration.environmentKey] == expected)
+        #expect(configuration.environment[LanguageLaunchConfiguration.hostTimeZoneKey] == "1")
         #expect(configuration.environment["PATH"] == "/usr/bin")
     }
 
@@ -39,6 +97,25 @@ struct LanguageLaunchConfigurationTests {
                 preferredLanguages: languages
             )
             #expect(configuration.environment[LanguageLaunchConfiguration.macLanguageKey] == expected)
+            #expect(configuration.environment[LanguageLaunchConfiguration.hostTimeZoneKey] == "1")
         }
+    }
+
+    @Test("disabling Mac language and time zone sharing omits locale and language and disables host time zone")
+    func disabledSharing() {
+        let configuration = LanguageLaunchConfiguration.make(
+            baseEnvironment: [
+                LanguageLaunchConfiguration.environmentKey: "ja_JP.UTF-8",
+                LanguageLaunchConfiguration.macLanguageKey: "ja",
+                LanguageLaunchConfiguration.hostTimeZoneKey: "1",
+                "PATH": "/usr/bin",
+            ],
+            preferences: MacLanguageAndTimeZonePreferences(isEnabled: false),
+            preferredLanguages: ["ja-JP"]
+        )
+        #expect(configuration.environment[LanguageLaunchConfiguration.environmentKey] == nil)
+        #expect(configuration.environment[LanguageLaunchConfiguration.macLanguageKey] == nil)
+        #expect(configuration.environment[LanguageLaunchConfiguration.hostTimeZoneKey] == "0")
+        #expect(configuration.environment["PATH"] == "/usr/bin")
     }
 }

@@ -40,6 +40,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let usbDeviceStatus: () -> USBDeviceMenuState
     private let connectedUSBDevices: () -> [USBDeviceIdentity]
     private let saveUSBDevice: (USBDevicePreference) -> Void
+    private let shareMacLanguageAndTimeZone: () -> Bool
+    private let setShareMacLanguageAndTimeZone: (Bool) -> String?
     private let portForwardingStatus: () -> [PortForwardMapping]
     private let savePortForwarding: ([PortForwardMapping]) -> String?
     private let resources: () -> VMResources
@@ -67,7 +69,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let setUsesAllDisplays: (Bool) -> Void
     private let startAutomatically: () -> Bool
     private let setStartAutomatically: (Bool) -> String?
-    private let presentStartupSaveError: (NSAlert, NSWindow) -> Void
+    private let presentSaveError: (NSAlert, NSWindow) -> Void
     private let confirmAutomaticStartup: (NSAlert) -> NSApplication.ModalResponse
     private let presentSettingsResetConfirmation: (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void
     private let launch: () -> Void
@@ -151,6 +153,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         usbDeviceStatus: @escaping () -> USBDeviceMenuState = { .disabled },
         connectedUSBDevices: @escaping () -> [USBDeviceIdentity] = { [] },
         saveUSBDevice: @escaping (USBDevicePreference) -> Void = { _ in },
+        shareMacLanguageAndTimeZone: @escaping () -> Bool = { true },
+        setShareMacLanguageAndTimeZone: @escaping (Bool) -> String? = { _ in nil },
         portForwardingStatus: @escaping () -> [PortForwardMapping] = { [] },
         savePortForwarding: @escaping ([PortForwardMapping]) -> String? = { _ in nil },
         resources: @escaping () -> VMResources = { VMResourceLimits.current.defaults },
@@ -175,7 +179,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         setUsesAllDisplays: @escaping (Bool) -> Void = { _ in },
         startAutomatically: @escaping () -> Bool = { false },
         setStartAutomatically: @escaping (Bool) -> String? = { _ in nil },
-        presentStartupSaveError: @escaping (NSAlert, NSWindow) -> Void = { $0.beginSheetModal(for: $1) },
+        presentSaveError: @escaping (NSAlert, NSWindow) -> Void = { $0.beginSheetModal(for: $1) },
         confirmAutomaticStartup: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
         presentSettingsResetConfirmation: @escaping (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void = { alert, window, decide in
             alert.beginSheetModal(for: window) { decide($0 == .alertFirstButtonReturn) }
@@ -225,6 +229,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.usbDeviceStatus = usbDeviceStatus
         self.connectedUSBDevices = connectedUSBDevices
         self.saveUSBDevice = saveUSBDevice
+        self.shareMacLanguageAndTimeZone = shareMacLanguageAndTimeZone
+        self.setShareMacLanguageAndTimeZone = setShareMacLanguageAndTimeZone
         self.portForwardingStatus = portForwardingStatus
         self.savePortForwarding = savePortForwarding
         self.resources = resources
@@ -251,7 +257,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.setUsesAllDisplays = setUsesAllDisplays
         self.startAutomatically = startAutomatically
         self.setStartAutomatically = setStartAutomatically
-        self.presentStartupSaveError = presentStartupSaveError
+        self.presentSaveError = presentSaveError
         self.confirmAutomaticStartup = confirmAutomaticStartup
         self.presentSettingsResetConfirmation = presentSettingsResetConfirmation
         self.launch = launch
@@ -324,6 +330,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             setSharedFolderEnabled: { [weak self] in self?.changeSharedFolderEnabled($0) },
             chooseUSBDevice: { [weak self] in self?.beginUSBDeviceSelection() },
             setUSBDeviceEnabled: { [weak self] in self?.changeUSBDeviceEnabled($0) },
+            setShareMacLanguageAndTimeZone: { [weak self] in self?.changeShareMacLanguageAndTimeZone($0) },
             configureNetwork: { [weak self] in self?.beginNetworkConfiguration() },
             configurePortForwarding: { [weak self] in self?.beginPortForwardingConfiguration() },
             configureResources: { [weak self] in self?.beginResourceConfiguration() },
@@ -591,6 +598,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         let usbDevice = usbDeviceStatus()
         state.usbDeviceState = usbDevice
         state.usbDevice = StartMenuPresentation.usbDevice(state: usbDevice)
+        state.shareMacLanguageAndTimeZone = shareMacLanguageAndTimeZone()
 
         refreshNetwork()
         let portMappings = portForwardingStatus()
@@ -980,6 +988,27 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         )
     }
 
+    func changeShareMacLanguageAndTimeZone(_ isEnabled: Bool) {
+        guard !controlsBusy else { return }
+        if let error = setShareMacLanguageAndTimeZone(isEnabled) {
+            state.shareMacLanguageAndTimeZone = shareMacLanguageAndTimeZone()
+            let alert = NSAlert()
+            alert.messageText = "Mac language and time zone couldn’t be saved"
+            alert.informativeText = error
+            presentSaveError(alert, window)
+            return
+        }
+        state.shareMacLanguageAndTimeZone = isEnabled
+        NSAccessibility.post(
+            element: NSApplication.shared,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: StartMenuPresentation.macLanguageAndTimeZoneDetail(isEnabled: isEnabled),
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
     /// Settings return to their defaults; the VM and which VM is selected
     /// stay as they are.
     private func confirmSettingsReset() {
@@ -990,8 +1019,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Reset all settings?"
         alert.informativeText = state.runsInAnotherApp
-            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
-            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
+            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Mac Language & Time Zone, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
+            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Mac Language & Time Zone, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
         let reset = alert.addButton(withTitle: "Reset Settings")
         reset.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
@@ -1033,7 +1062,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             let alert = NSAlert()
             alert.messageText = "Skip launcher couldn’t be saved"
             alert.informativeText = error
-            presentStartupSaveError(alert, window)
+            presentSaveError(alert, window)
         } else {
             state.startAutomatically = enabled
         }

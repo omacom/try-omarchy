@@ -57,6 +57,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let fullscreenPreferenceStore: FullscreenPreferenceStore
     private let keyboardRoutingPreferenceStore: KeyboardRoutingPreferenceStore
     private let videoAccelerationPreferenceStore: VideoAccelerationPreferenceStore
+    private let macLanguageAndTimeZoneStore: MacLanguageAndTimeZonePreferenceStore
     private let startupPreferenceStore: StartupPreferenceStore
     private let resourcePreferenceStore: VMResourcePreferenceStore
     private let resourceLimits: VMResourceLimits
@@ -130,6 +131,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         self.fullscreenPreferenceStore = FullscreenPreferenceStore(storage: vmSettings)
         self.keyboardRoutingPreferenceStore = KeyboardRoutingPreferenceStore(storage: vmSettings)
         self.videoAccelerationPreferenceStore = VideoAccelerationPreferenceStore(storage: vmSettings)
+        self.macLanguageAndTimeZoneStore = MacLanguageAndTimeZonePreferenceStore(storage: vmSettings)
         self.startupPreferenceStore = startupPreferenceStore
         self.resourcePreferenceStore = VMResourcePreferenceStore(storage: vmSettings)
         self.resourceLimits = resourceLimits
@@ -292,6 +294,18 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             connectedUSBDevices: { HostUSBDevices.connected() },
             saveUSBDevice: { [weak self] preference in
                 self?.usbDeviceStore.save(preference)
+            },
+            shareMacLanguageAndTimeZone: { [weak self] in
+                self?.macLanguageAndTimeZoneStore.load().isEnabled ?? true
+            },
+            setShareMacLanguageAndTimeZone: { [weak self] isEnabled in
+                guard let self else { return "The VM controller is unavailable." }
+                do {
+                    try self.macLanguageAndTimeZoneStore.save(
+                        MacLanguageAndTimeZonePreferences(isEnabled: isEnabled)
+                    )
+                    return nil
+                } catch { return error.localizedDescription }
             },
             portForwardingStatus: { [weak self] in
                 self?.portForwardingStore.load() ?? []
@@ -525,6 +539,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         fullscreenPreferenceStore.save(.defaults)
         keyboardRoutingPreferenceStore.save(.defaults)
         videoAccelerationPreferenceStore.save(.defaults)
+        try? macLanguageAndTimeZoneStore.save(.defaults)
         resourcePreferenceStore.clear()
         if let root = startupPreferenceRoot() {
             try? startupPreferenceStore.save(false, storageRoot: root)
@@ -659,7 +674,10 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             baseEnvironment: resources.environment,
             preferences: videoAccelerationPreferenceStore.load()
         )
-        let language = LanguageLaunchConfiguration.make(baseEnvironment: video.environment)
+        let language = LanguageLaunchConfiguration.make(
+            baseEnvironment: video.environment,
+            preferences: macLanguageAndTimeZoneStore.load()
+        )
         var storageEnvironment = language.environment
         if let directory = disposableWorkspace.directory {
             storageEnvironment[StorageLocationPolicy.environmentKey] = directory.path

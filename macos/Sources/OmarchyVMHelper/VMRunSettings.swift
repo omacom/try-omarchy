@@ -21,6 +21,9 @@ struct VMRunLaunchSettings {
         FullscreenLaunchConfiguration.notchEnvironmentKey,
         FullscreenLaunchConfiguration.displaysEnvironmentKey,
         VideoAccelerationLaunchConfiguration.environmentKey,
+        LanguageLaunchConfiguration.environmentKey,
+        LanguageLaunchConfiguration.macLanguageKey,
+        LanguageLaunchConfiguration.hostTimeZoneKey,
         VMResourceLaunchConfiguration.memoryEnvironmentKey,
         VMResourceLaunchConfiguration.cpuEnvironmentKey,
         VMResourceLaunchConfiguration.diskEnvironmentKey,
@@ -123,6 +126,10 @@ struct VMRunLaunchSettings {
             baseEnvironment: resolved,
             preferences: VideoAccelerationPreferenceStore(storage: stored).load()
         ).environment
+        resolved = LanguageLaunchConfiguration.make(
+            baseEnvironment: resolved,
+            preferences: MacLanguageAndTimeZonePreferenceStore(storage: stored).load()
+        ).environment
         if let resources = VMResourcePreferenceStore(storage: stored).load() {
             resolved = VMResourceLaunchConfiguration.make(
                 baseEnvironment: resolved, preferences: resources, limits: limits
@@ -223,6 +230,7 @@ final class VMRunSettingsWindow {
         let fullscreenStore = FullscreenPreferenceStore(storage: settings)
         let keyboardRoutingStore = KeyboardRoutingPreferenceStore(storage: settings)
         let videoAccelerationStore = VideoAccelerationPreferenceStore(storage: settings)
+        let macLanguageAndTimeZoneStore = MacLanguageAndTimeZonePreferenceStore(storage: settings)
         let resourceStore = VMResourcePreferenceStore(storage: settings)
         let limits = VMResourceLimits.current
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
@@ -262,6 +270,7 @@ final class VMRunSettingsWindow {
                 FullscreenPreferenceStore(storage: settings).save(.defaults)
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
                 VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
+                try? MacLanguageAndTimeZonePreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
             },
             sharedFolderStatus: {
@@ -288,6 +297,13 @@ final class VMRunSettingsWindow {
             },
             connectedUSBDevices: { HostUSBDevices.connected() },
             saveUSBDevice: { usbDeviceStore.save($0) },
+            shareMacLanguageAndTimeZone: { macLanguageAndTimeZoneStore.load().isEnabled },
+            setShareMacLanguageAndTimeZone: { isEnabled in
+                do {
+                    try macLanguageAndTimeZoneStore.save(MacLanguageAndTimeZonePreferences(isEnabled: isEnabled))
+                    return nil
+                } catch { return error.localizedDescription }
+            },
             portForwardingStatus: { portForwardingStore.load() },
             savePortForwarding: { mappings in
                 do { try portForwardingStore.save(mappings); return nil } catch { return error.localizedDescription }

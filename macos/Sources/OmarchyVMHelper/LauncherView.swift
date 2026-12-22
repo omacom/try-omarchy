@@ -16,6 +16,7 @@ struct LauncherActions {
     var setSharedFolderEnabled: (Bool) -> Void = { _ in }
     var chooseUSBDevice: () -> Void = {}
     var setUSBDeviceEnabled: (Bool) -> Void = { _ in }
+    var setShareMacLanguageAndTimeZone: (Bool) -> Void = { _ in }
     var configureNetwork: () -> Void = {}
     var configurePortForwarding: () -> Void = {}
     var configureResources: () -> Void = {}
@@ -686,6 +687,18 @@ private struct SharingSection: View {
                         set: actions.setUSBDeviceEnabled
                     )
                 }
+            }
+
+            SettingRow(
+                icon: SettingIcon("globe", .blue),
+                title: "Mac Language & Time Zone",
+                detail: [StartMenuPresentation.macLanguageAndTimeZoneDetail(isEnabled: state.shareMacLanguageAndTimeZone)]
+            ) {
+                LauncherSwitch(
+                    "Mac Language & Time Zone",
+                    isOn: state.shareMacLanguageAndTimeZone,
+                    set: actions.setShareMacLanguageAndTimeZone
+                )
             }
         } footer: {
             SectionNote("Changes apply the next time Omarchy starts.")

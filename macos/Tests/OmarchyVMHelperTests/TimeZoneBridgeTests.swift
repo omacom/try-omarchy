@@ -51,4 +51,45 @@ struct TimeZoneBridgeTests {
         #expect(HostTimeZone.current() == NSTimeZone.system.identifier)
         #expect(HostTimeZone.isValid(HostTimeZone.current()))
     }
+
+    @Test("Wake-only mode forwards wake prompts without publishing the Mac time zone")
+    func wakeOnlyBridge() throws {
+        let name = "dev.tryomarchy.test.host-wake-only.\(UUID().uuidString)"
+        let observation = try #require(HostWakeObservation(name: name))
+        var descriptors: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+        let peer = descriptors[1]
+        var peerClosed = false
+        defer { if !peerClosed { Darwin.close(peer) } }
+
+        let bridge = NativeTimeZoneBridge(descriptor: descriptors[0], publishTimeZone: false)
+        let finished = DispatchSemaphore(value: 0)
+        var runError: Error?
+        DispatchQueue.global().async {
+            do {
+                try bridge.run(wake: observation)
+            } catch {
+                runError = error
+            }
+            finished.signal()
+        }
+
+        let guestInput = Data("ignored\n".utf8)
+        _ = guestInput.withUnsafeBytes { Darwin.write(peer, $0.baseAddress, $0.count) }
+        var event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        #expect(Darwin.poll(&event, 1, 150) == 0)
+
+        notify_post(name)
+        event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        try #require(Darwin.poll(&event, 1, 2_000) == 1)
+        var buffer = [UInt8](repeating: 0, count: 128)
+        let count = Darwin.read(peer, &buffer, buffer.count)
+        #expect(count == HostWake.message.count)
+        #expect(Data(buffer.prefix(max(0, count))) == HostWake.message)
+
+        Darwin.close(peer)
+        peerClosed = true
+        try #require(finished.wait(timeout: .now() + 2) == .success)
+        #expect(runError == nil)
+    }
 }

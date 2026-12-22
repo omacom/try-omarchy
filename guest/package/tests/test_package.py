@@ -2339,6 +2339,30 @@ class TimeZone(unittest.TestCase):
         host.write_text("Europe/Lisbon\n")
         self.assertEqual(self.module.mac_zone(host, cmdline), "Europe/Lisbon")
 
+    def test_handles_wake_without_host_timezone_or_cmdline_token(self):
+        cmdline = self.tmp / "cmdline"
+        cmdline.write_text("omarchy.qemu_virgl=1 tryomarchy.keyboard=ansi\n")
+        host = self.tmp / "host-timezone"
+        port = self.tmp / "port"
+        port.write_bytes(b'{"type":"wake"}\n')
+        calls = []
+
+        with mock.patch.object(self.module, "HOST_CMDLINE", cmdline), \
+                mock.patch.object(self.module, "HOST_ZONE", host), \
+                mock.patch.object(self.module, "STATE", self.state), \
+                mock.patch.object(self.module, "PORT", port), \
+                mock.patch.object(self.module.boot_zone, "__defaults__", (cmdline,)), \
+                mock.patch.object(self.module.mac_zone, "__defaults__", (host, cmdline)), \
+                mock.patch("os.geteuid", return_value=0), \
+                mock.patch.object(self.module.sys, "argv", ["try-omarchy-timezone"]), \
+                mock.patch.object(self.module.subprocess, "run", side_effect=lambda args, **kw: calls.append(args)):
+            with self.assertRaisesRegex(OSError, "disconnected"):
+                self.module.main()
+
+        self.assertEqual(calls, [["/usr/bin/systemctl", "--no-block", "start", "try-omarchy-clock-recovery.service"]])
+        self.assertFalse(host.exists())
+        self.assertFalse(self.state.exists())
+
     def test_relinking_the_same_zone_keeps_following(self):
         self.link("Asia/Tokyo")
         self.sync("Asia/Tokyo")
@@ -2588,6 +2612,36 @@ class SetupFormDefaults(unittest.TestCase):
         self.assertEqual(self.defaults(), 'OMARCHY_FORM_TIMEZONE_DEFAULT="Same as macOS"\n')
         self.assertIsNone(self.defaults(mode="fixed", stale=True))
         self.assertIsNone(self.defaults(mac=False, stale=True))
+
+    def test_exits_cleanly_without_writing_when_cmdline_has_no_timezone(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        environment = tmp / "run/setup-form.env"
+        cmdline = tmp / "cmdline"
+        cmdline.write_text("omarchy.qemu_virgl=1 tryomarchy.keyboard=ansi\n")
+        host_zone = tmp / "host-timezone"
+        tool = tmp / "try-omarchy-timezone"
+        tool.write_text(
+            "#!/usr/bin/python3\n"
+            "import importlib.machinery, importlib.util, sys\n"
+            "from pathlib import Path\n"
+            f"loader = importlib.machinery.SourceFileLoader('tz', {str(FILES / 'usr/bin/try-omarchy-timezone')!r})\n"
+            "spec = importlib.util.spec_from_loader('tz', loader)\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(module)\n"
+            f"host = Path({str(host_zone)!r})\n"
+            f"cmdline = Path({str(cmdline)!r})\n"
+            "if sys.argv[1:] == ['--mirror-label']:\n"
+            "    print(module.mirror_label(host_zone=host, cmdline=cmdline))\n"
+            "elif sys.argv[1:] == ['--mode']:\n"
+            f"    print(module.current_mode(Path({str(tmp / 'timezone.json')!r})))\n"
+        )
+        tool.chmod(0o755)
+        result = subprocess.run([str(LIB / "setup-form-defaults")], capture_output=True, text=True,
+                                env={**os.environ, "TRY_OMARCHY_SETUP_FORM_ENV": str(environment),
+                                     "TRY_OMARCHY_TIMEZONE_COMMAND": str(tool)})
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(environment.exists())
 
     def test_only_owner_setup_sees_it(self):
         drop_in = (FILES / "usr/lib/systemd/system/omarchy-provision-owner.service.d"

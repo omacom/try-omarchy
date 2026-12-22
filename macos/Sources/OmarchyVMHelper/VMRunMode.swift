@@ -150,7 +150,6 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
             preferences: .systemDefaults,
             catalog: CoreAudioHostAudioDeviceProvider().catalog()
         ).environment
-        environment = LanguageLaunchConfiguration.make(baseEnvironment: environment).environment
         environment[VMRunBridges.environmentKey] = VMRunBridges.names(configuration.bridges)
         environment[ProductName.environmentKey] = configuration.productName
         environment[ProductName.iconEnvironmentKey] = configuration.iconPath
