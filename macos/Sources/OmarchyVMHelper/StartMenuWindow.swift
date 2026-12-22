@@ -41,7 +41,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let connectedUSBDevices: () -> [USBDeviceIdentity]
     private let saveUSBDevice: (USBDevicePreference) -> Void
     private let shareMacLanguageAndTimeZone: () -> Bool
-    private let setShareMacLanguageAndTimeZone: (Bool) -> Void
+    private let setShareMacLanguageAndTimeZone: (Bool) -> String?
     private let portForwardingStatus: () -> [PortForwardMapping]
     private let savePortForwarding: ([PortForwardMapping]) -> String?
     private let resources: () -> VMResources
@@ -69,7 +69,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let setUsesAllDisplays: (Bool) -> Void
     private let startAutomatically: () -> Bool
     private let setStartAutomatically: (Bool) -> String?
-    private let presentStartupSaveError: (NSAlert, NSWindow) -> Void
+    private let presentSaveError: (NSAlert, NSWindow) -> Void
     private let confirmAutomaticStartup: (NSAlert) -> NSApplication.ModalResponse
     private let presentSettingsResetConfirmation: (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void
     private let launch: () -> Void
@@ -154,7 +154,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         connectedUSBDevices: @escaping () -> [USBDeviceIdentity] = { [] },
         saveUSBDevice: @escaping (USBDevicePreference) -> Void = { _ in },
         shareMacLanguageAndTimeZone: @escaping () -> Bool = { true },
-        setShareMacLanguageAndTimeZone: @escaping (Bool) -> Void = { _ in },
+        setShareMacLanguageAndTimeZone: @escaping (Bool) -> String? = { _ in nil },
         portForwardingStatus: @escaping () -> [PortForwardMapping] = { [] },
         savePortForwarding: @escaping ([PortForwardMapping]) -> String? = { _ in nil },
         resources: @escaping () -> VMResources = { VMResourceLimits.current.defaults },
@@ -179,7 +179,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         setUsesAllDisplays: @escaping (Bool) -> Void = { _ in },
         startAutomatically: @escaping () -> Bool = { false },
         setStartAutomatically: @escaping (Bool) -> String? = { _ in nil },
-        presentStartupSaveError: @escaping (NSAlert, NSWindow) -> Void = { $0.beginSheetModal(for: $1) },
+        presentSaveError: @escaping (NSAlert, NSWindow) -> Void = { $0.beginSheetModal(for: $1) },
         confirmAutomaticStartup: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
         presentSettingsResetConfirmation: @escaping (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void = { alert, window, decide in
             alert.beginSheetModal(for: window) { decide($0 == .alertFirstButtonReturn) }
@@ -257,7 +257,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.setUsesAllDisplays = setUsesAllDisplays
         self.startAutomatically = startAutomatically
         self.setStartAutomatically = setStartAutomatically
-        self.presentStartupSaveError = presentStartupSaveError
+        self.presentSaveError = presentSaveError
         self.confirmAutomaticStartup = confirmAutomaticStartup
         self.presentSettingsResetConfirmation = presentSettingsResetConfirmation
         self.launch = launch
@@ -990,7 +990,14 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
 
     func changeShareMacLanguageAndTimeZone(_ isEnabled: Bool) {
         guard !controlsBusy else { return }
-        setShareMacLanguageAndTimeZone(isEnabled)
+        if let error = setShareMacLanguageAndTimeZone(isEnabled) {
+            state.shareMacLanguageAndTimeZone = shareMacLanguageAndTimeZone()
+            let alert = NSAlert()
+            alert.messageText = "Mac language and time zone couldn’t be saved"
+            alert.informativeText = error
+            presentSaveError(alert, window)
+            return
+        }
         state.shareMacLanguageAndTimeZone = isEnabled
         NSAccessibility.post(
             element: NSApplication.shared,
@@ -1055,7 +1062,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             let alert = NSAlert()
             alert.messageText = "Skip launcher couldn’t be saved"
             alert.informativeText = error
-            presentStartupSaveError(alert, window)
+            presentSaveError(alert, window)
         } else {
             state.startAutomatically = enabled
         }

@@ -118,7 +118,7 @@ struct StartMenuLauncherTests {
                 #expect(enabled == !wasEnabled)
                 return "The workspace is read-only."
             },
-            presentStartupSaveError: { alert, _ in
+            presentSaveError: { alert, _ in
                 errorsPresented += 1
                 #expect(alert.messageText == "Skip launcher couldn’t be saved")
                 #expect(alert.informativeText == "The workspace is read-only.")
@@ -327,7 +327,7 @@ struct StartMenuLauncherTests {
         var shareMacLanguageAndTimeZone = true
         let menu = makeMenu(
             shareMacLanguageAndTimeZone: { shareMacLanguageAndTimeZone },
-            setShareMacLanguageAndTimeZone: { shareMacLanguageAndTimeZone = $0 }
+            setShareMacLanguageAndTimeZone: { shareMacLanguageAndTimeZone = $0; return nil }
         )
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
@@ -338,6 +338,37 @@ struct StartMenuLauncherTests {
         menu.actions.setShareMacLanguageAndTimeZone(true)
         #expect(shareMacLanguageAndTimeZone)
         #expect(menu.state.shareMacLanguageAndTimeZone)
+    }
+
+    @Test("a failed Mac language and time zone save keeps the switch unchanged and explains the error",
+          arguments: [true, false])
+    func failedMacLanguageAndTimeZoneSave(wasEnabled: Bool) {
+        _ = NSApplication.shared
+        var attempts = 0
+        var errorsPresented = 0
+        var presentedWindow: NSWindow?
+        let menu = makeMenu(
+            shareMacLanguageAndTimeZone: { wasEnabled },
+            setShareMacLanguageAndTimeZone: { isEnabled in
+                attempts += 1
+                #expect(isEnabled == !wasEnabled)
+                return "settings.json is not a private file."
+            },
+            presentSaveError: { alert, targetWindow in
+                errorsPresented += 1
+                presentedWindow = targetWindow
+                #expect(alert.messageText == "Mac language and time zone couldn’t be saved")
+                #expect(alert.informativeText == "settings.json is not a private file.")
+            }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.shareMacLanguageAndTimeZone == wasEnabled)
+        menu.actions.setShareMacLanguageAndTimeZone(!wasEnabled)
+        #expect(attempts == 1)
+        #expect(menu.state.shareMacLanguageAndTimeZone == wasEnabled)
+        #expect(errorsPresented == 1)
+        #expect(presentedWindow === menu.window)
     }
 
     @Test("returning to the launcher keeps its view and skips storage probes")
@@ -684,7 +715,7 @@ struct StartMenuLauncherTests {
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
         usbState: @escaping () -> USBDeviceMenuState = { .disabled },
         shareMacLanguageAndTimeZone: @escaping () -> Bool = { true },
-        setShareMacLanguageAndTimeZone: @escaping (Bool) -> Void = { _ in },
+        setShareMacLanguageAndTimeZone: @escaping (Bool) -> String? = { _ in nil },
         resetSettings: @escaping () -> Void = {},
         videoAcceleration: @escaping () -> Bool = { false },
         setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
@@ -702,7 +733,7 @@ struct StartMenuLauncherTests {
         setUsesAllDisplays: @escaping (Bool) -> Void = { _ in },
         startAutomatically: @escaping () -> Bool = { false },
         setStartAutomatically: @escaping (Bool) -> String? = { _ in nil },
-        presentStartupSaveError: @escaping (NSAlert, NSWindow) -> Void = { _, _ in },
+        presentSaveError: @escaping (NSAlert, NSWindow) -> Void = { _, _ in },
         confirmAutomaticStartup: @escaping (NSAlert) -> NSApplication.ModalResponse = { _ in .alertFirstButtonReturn },
         presentSettingsResetConfirmation: @escaping (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void = { _, _, _ in },
         presentSeparateSpacesGuide: @escaping (NSAlert, NSWindow, @escaping (Bool) -> Void) -> Void = { _, _, _ in },
@@ -755,7 +786,7 @@ struct StartMenuLauncherTests {
             setUsesAllDisplays: setUsesAllDisplays,
             startAutomatically: startAutomatically,
             setStartAutomatically: setStartAutomatically,
-            presentStartupSaveError: presentStartupSaveError,
+            presentSaveError: presentSaveError,
             confirmAutomaticStartup: confirmAutomaticStartup,
             presentSettingsResetConfirmation: presentSettingsResetConfirmation,
             presentSeparateSpacesGuide: presentSeparateSpacesGuide,

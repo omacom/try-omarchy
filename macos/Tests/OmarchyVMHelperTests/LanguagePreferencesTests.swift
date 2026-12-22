@@ -16,16 +16,16 @@ struct MacLanguageAndTimeZonePreferenceStoreTests {
     }
 
     @Test("persists preference round-trip and ignores corrupt or unknown payloads")
-    func persistsAndValidates() {
+    func persistsAndValidates() throws {
         let suiteName = "MacLanguageAndTimeZonePreferenceStoreTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = MacLanguageAndTimeZonePreferenceStore(defaults: defaults)
-        store.save(MacLanguageAndTimeZonePreferences(isEnabled: false))
+        try store.save(MacLanguageAndTimeZonePreferences(isEnabled: false))
         #expect(store.load() == MacLanguageAndTimeZonePreferences(isEnabled: false))
 
-        store.save(MacLanguageAndTimeZonePreferences(isEnabled: true))
+        try store.save(MacLanguageAndTimeZonePreferences(isEnabled: true))
         #expect(store.load() == MacLanguageAndTimeZonePreferences(isEnabled: true))
 
         defaults.set(Data("not-json".utf8), forKey: MacLanguageAndTimeZonePreferenceStore.key)
@@ -35,6 +35,21 @@ struct MacLanguageAndTimeZonePreferenceStoreTests {
             Data(#"{"schemaVersion":99,"isEnabled":false}"#.utf8),
             forKey: MacLanguageAndTimeZonePreferenceStore.key
         )
+        #expect(store.load() == .defaults)
+    }
+
+    @Test("a non-private settings file rejects opt-out saves instead of silently dropping them")
+    func saveThrowsWhenSettingsFileIsNotPrivate() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let contents = #"{"schemaVersion":1,"settings":{}}"#
+        try fixture.writeSettingsFile(contents, permissions: 0o644)
+
+        let store = MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false))
+        #expect(throws: HelperError.self) {
+            try store.save(MacLanguageAndTimeZonePreferences(isEnabled: false))
+        }
+        #expect(try String(contentsOf: fixture.settingsURL, encoding: .utf8) == contents)
         #expect(store.load() == .defaults)
     }
 }

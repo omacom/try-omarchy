@@ -64,7 +64,7 @@ struct LauncherSettingsFileTests {
             .save(VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
         VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false))
             .save(VideoAccelerationPreferences(isEnabled: true))
-        MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false))
+        try MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings(legacy: false))
             .save(MacLanguageAndTimeZonePreferences(isEnabled: false))
 
         let reopened = fixture.vmSettings(legacy: false)
@@ -127,7 +127,7 @@ struct LauncherSettingsFileTests {
         SharedFolderPreferenceStore(storage: fixture.vmSettings()).save(pending)
         VideoAccelerationPreferenceStore(storage: fixture.vmSettings())
             .save(VideoAccelerationPreferences(isEnabled: true))
-        MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings())
+        try MacLanguageAndTimeZonePreferenceStore(storage: fixture.vmSettings())
             .save(MacLanguageAndTimeZonePreferences(isEnabled: false))
         #expect(!FileManager.default.fileExists(atPath: fixture.settingsURL.path))
         #expect(fixture.legacy.data(forKey: SharedFolderPreferenceStore.key) != nil)

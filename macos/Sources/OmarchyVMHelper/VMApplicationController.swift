@@ -299,7 +299,13 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
                 self?.macLanguageAndTimeZoneStore.load().isEnabled ?? true
             },
             setShareMacLanguageAndTimeZone: { [weak self] isEnabled in
-                self?.macLanguageAndTimeZoneStore.save(MacLanguageAndTimeZonePreferences(isEnabled: isEnabled))
+                guard let self else { return "The VM controller is unavailable." }
+                do {
+                    try self.macLanguageAndTimeZoneStore.save(
+                        MacLanguageAndTimeZonePreferences(isEnabled: isEnabled)
+                    )
+                    return nil
+                } catch { return error.localizedDescription }
             },
             portForwardingStatus: { [weak self] in
                 self?.portForwardingStore.load() ?? []
@@ -533,7 +539,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         fullscreenPreferenceStore.save(.defaults)
         keyboardRoutingPreferenceStore.save(.defaults)
         videoAccelerationPreferenceStore.save(.defaults)
-        macLanguageAndTimeZoneStore.save(.defaults)
+        try? macLanguageAndTimeZoneStore.save(.defaults)
         resourcePreferenceStore.clear()
         if let root = startupPreferenceRoot() {
             try? startupPreferenceStore.save(false, storageRoot: root)

@@ -518,7 +518,7 @@ struct VMRunLaunchSettingsTests {
         keyboard.media = .omarchy
         KeyboardRoutingPreferenceStore(storage: settings).save(keyboard)
         VideoAccelerationPreferenceStore(storage: settings).save(VideoAccelerationPreferences(isEnabled: true))
-        MacLanguageAndTimeZonePreferenceStore(storage: settings)
+        try MacLanguageAndTimeZonePreferenceStore(storage: settings)
             .save(MacLanguageAndTimeZonePreferences(isEnabled: false))
         try VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
 

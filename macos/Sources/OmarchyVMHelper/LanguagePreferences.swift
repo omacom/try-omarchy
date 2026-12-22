@@ -29,13 +29,12 @@ final class MacLanguageAndTimeZonePreferenceStore {
         return MacLanguageAndTimeZonePreferences(isEnabled: payload.isEnabled)
     }
 
-    func save(_ preferences: MacLanguageAndTimeZonePreferences) {
+    func save(_ preferences: MacLanguageAndTimeZonePreferences) throws {
         let payload = Payload(
             schemaVersion: Self.schemaVersion,
             isEnabled: preferences.isEnabled
         )
-        guard let data = try? JSONEncoder().encode(payload) else { return }
-        try? storage.setSettingData(data, forKey: Self.key)
+        try storage.setSettingData(JSONEncoder().encode(payload), forKey: Self.key)
     }
 
     private struct Payload: Codable {

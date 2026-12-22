@@ -270,7 +270,7 @@ final class VMRunSettingsWindow {
                 FullscreenPreferenceStore(storage: settings).save(.defaults)
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
                 VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
-                MacLanguageAndTimeZonePreferenceStore(storage: settings).save(.defaults)
+                try? MacLanguageAndTimeZonePreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
             },
             sharedFolderStatus: {
@@ -299,7 +299,10 @@ final class VMRunSettingsWindow {
             saveUSBDevice: { usbDeviceStore.save($0) },
             shareMacLanguageAndTimeZone: { macLanguageAndTimeZoneStore.load().isEnabled },
             setShareMacLanguageAndTimeZone: { isEnabled in
-                macLanguageAndTimeZoneStore.save(MacLanguageAndTimeZonePreferences(isEnabled: isEnabled))
+                do {
+                    try macLanguageAndTimeZoneStore.save(MacLanguageAndTimeZonePreferences(isEnabled: isEnabled))
+                    return nil
+                } catch { return error.localizedDescription }
             },
             portForwardingStatus: { portForwardingStore.load() },
             savePortForwarding: { mappings in
