@@ -286,7 +286,7 @@ not sleep/wake, physical audio, or long-session certification.
 
 ### Video acceleration
 
-By default (`OMARCHY_QEMU_GPU_VIDEO=0`), the guest VA-API device (`/dev/dri/renderD128`) exposes only `VAProfileNone` with no codec profiles, so video decoding and encoding run on the CPU. Enabling the Beta **Video Acceleration** setting (`OMARCHY_QEMU_GPU_VIDEO=1`) forwards guest H.264 and HEVC VA-API decoding and encoding through macOS VideoToolbox. Playback CPU, dropped frames, and battery cost need separate measurements.
+By default (`OMARCHY_QEMU_GPU_VIDEO=0`), the guest VA-API device (`/dev/dri/renderD128`) exposes only `VAProfileNone` with no codec profiles, so video decoding and encoding run on the CPU. Enabling the Beta **Video Acceleration** setting (`OMARCHY_QEMU_GPU_VIDEO=1`) forwards guest H.264 and HEVC VA-API decoding and encoding through macOS VideoToolbox, plus AV1 hardware decoding on Apple Silicon M3 and newer Macs. M1 and M2 Macs stay on H.264 and HEVC, and AV1 hardware encoding is not supported. Playback CPU, dropped frames, and battery cost need separate measurements.
 
 ### Verification and remaining work
 

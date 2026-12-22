@@ -104,6 +104,95 @@ if [[ $video_accel == 1 ]]; then
     bad "VA-API H.264 encode failed on /dev/dri/renderD128"
   fi
   rm -f "$vaapi_clip"
+
+  av1_probe_status=2
+  if as_user sh -c 'command -v vainfo >/dev/null 2>&1'; then
+    vainfo_out=$(as_user vainfo --display drm --device /dev/dri/renderD128 2>&1 || true)
+    if grep -qE 'VAProfileAV1Profile0[[:space:]]*:[[:space:]]*VAEntrypointVLD' <<<"$vainfo_out"; then
+      av1_probe_status=0
+    else
+      av1_probe_status=1
+    fi
+  else
+    as_user python3 -c '
+import ctypes, os, sys
+try:
+    va = ctypes.CDLL("libva.so.2")
+    va_drm = ctypes.CDLL("libva-drm.so.2")
+    va_drm.vaGetDisplayDRM.restype = ctypes.c_void_p
+    va.vaInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    va.vaMaxNumEntrypoints.argtypes = [ctypes.c_void_p]
+    va.vaQueryConfigEntrypoints.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    va.vaTerminate.argtypes = [ctypes.c_void_p]
+    fd = os.open("/dev/dri/renderD128", os.O_RDWR)
+except OSError:
+    sys.exit(2)
+try:
+    dpy = va_drm.vaGetDisplayDRM(fd)
+    if not dpy:
+        sys.exit(2)
+    maj, min_v = ctypes.c_int(), ctypes.c_int()
+    if va.vaInitialize(dpy, ctypes.byref(maj), ctypes.byref(min_v)) != 0:
+        sys.exit(2)
+    try:
+        max_ep = va.vaMaxNumEntrypoints(dpy)
+        if max_ep <= 0:
+            sys.exit(1)
+        eps = (ctypes.c_int * max_ep)()
+        num = ctypes.c_int(0)
+        rc = va.vaQueryConfigEntrypoints(dpy, 32, eps, ctypes.byref(num))
+        sys.exit(0 if rc == 0 and any(eps[i] == 1 for i in range(num.value)) else 1)
+    finally:
+        va.vaTerminate(dpy)
+finally:
+    os.close(fd)
+' >/dev/null 2>&1
+    av1_probe_status=$?
+  fi
+  if ((av1_probe_status == 0)); then
+    encoders_out=$(as_user ffmpeg -hide_banner -encoders 2>/dev/null || true)
+    av1_enc=""
+    av1_enc_opts=()
+    if grep -q ' libsvtav1 ' <<<"$encoders_out"; then
+      av1_enc=libsvtav1
+      av1_enc_opts=(-preset 10)
+    elif grep -q ' libaom-av1 ' <<<"$encoders_out"; then
+      av1_enc=libaom-av1
+      av1_enc_opts=(-cpu-used 8)
+    fi
+    if [[ -n $av1_enc ]]; then
+      for av1_case in "8-bit:yuv420p:nv12" "10-bit:yuv420p10le:p010le"; do
+        IFS=: read -r av1_label av1_in_fmt av1_out_fmt <<<"$av1_case"
+        av1_clip="/tmp/e2e-vaapi-av1-${av1_label}.ivf"
+        rm -f "$av1_clip"
+        if as_user env SVT_LOG=1 ffmpeg -hide_banner -loglevel error -y \
+          -f lavfi -i testsrc2=size=320x240:rate=30:duration=0.5 \
+          -pix_fmt "$av1_in_fmt" -c:v "$av1_enc" "${av1_enc_opts[@]}" "$av1_clip" && [[ -s $av1_clip ]]; then
+          av1_out=$(as_user ffmpeg -hide_banner -loglevel info \
+            -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
+            -hwaccel_output_format vaapi \
+            -i "$av1_clip" -vf "hwdownload,format=${av1_out_fmt},showinfo" -f null - 2>&1)
+          av1_status=$?
+          means=$(grep -oE 'mean:\[[0-9 ]+\]' <<<"$av1_out" || true)
+          if ((av1_status == 0)) && [[ -n $means ]] && grep -qvE '^mean:\[0( [0-9]+)*\]$' <<<"$means"; then
+            ok "VA-API decodes ${av1_label} AV1 (${av1_out_fmt}) with non-zero frames"
+          else
+            bad "VA-API ${av1_label} AV1 decode failed or produced blank frames"
+            tail -5 <<<"$av1_out" | sed 's/^/     /'
+          fi
+        else
+          bad "failed to generate ${av1_label} AV1 clip with ${av1_enc}"
+        fi
+        rm -f "$av1_clip"
+      done
+    else
+      note "no AV1 software encoder in ffmpeg; skipping VA-API AV1 decode check"
+    fi
+  elif ((av1_probe_status == 1)); then
+    note "VA-API does not advertise VAProfileAV1Profile0 (Mac without hardware AV1 decode)"
+  else
+    note "could not query VA-API profiles; skipping VA-API AV1 decode check"
+  fi
 else
   note "hardware video acceleration is off (OMARCHY_QEMU_GPU_VIDEO=0)"
 fi

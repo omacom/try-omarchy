@@ -14,6 +14,7 @@
 #endif
 
 #include "vrend/virgl_video_vt_syntax.h"
+#include "vrend/virgl_video_vt_syntax_av1.h"
 
 #if defined(__APPLE__) && !defined(VT_SYNTAX_TEST_ONLY)
 #include <IOSurface/IOSurface.h>
@@ -1150,6 +1151,621 @@ out:
     return ok;
 }
 
+static const uint8_t av1_keyframe_8bit_bs[198] = {
+    0xd7u, 0xffu, 0x26u, 0x48u, 0x23u, 0xceu, 0x75u, 0x40u, 0xb0u, 0x54u, 0xf7u, 0x65u,
+    0xabu, 0xe2u, 0xe4u, 0x84u, 0x40u, 0x7bu, 0x06u, 0x3du, 0xffu, 0x29u, 0x06u, 0x73u,
+    0xc8u, 0x1du, 0x56u, 0xc5u, 0xa4u, 0xf6u, 0xebu, 0x14u, 0xbbu, 0xaau, 0xfdu, 0xcdu,
+    0xdbu, 0x6bu, 0xedu, 0xe4u, 0x39u, 0x40u, 0x58u, 0x48u, 0x58u, 0xf9u, 0x8bu, 0xdfu,
+    0x69u, 0x1au, 0x40u, 0xe4u, 0x54u, 0xceu, 0xe6u, 0x7eu, 0x7eu, 0xc7u, 0x67u, 0x37u,
+    0xeau, 0x1eu, 0x54u, 0x6au, 0x3du, 0xafu, 0xf0u, 0x38u, 0x79u, 0x01u, 0xe3u, 0x93u,
+    0xcbu, 0x4du, 0xdfu, 0x4eu, 0x4fu, 0xf9u, 0x8bu, 0xcbu, 0x7cu, 0x38u, 0xf5u, 0x43u,
+    0x7cu, 0x2cu, 0x0bu, 0x42u, 0xe7u, 0x4du, 0xa3u, 0x8eu, 0x7bu, 0x01u, 0x47u, 0x75u,
+    0xb1u, 0xc7u, 0x80u, 0x60u, 0x4eu, 0xb5u, 0x6eu, 0x0du, 0x7au, 0x9bu, 0xdeu, 0xfbu,
+    0x48u, 0x07u, 0x28u, 0xa6u, 0xd5u, 0xbeu, 0x59u, 0xfdu, 0xfbu, 0xbdu, 0x93u, 0x32u,
+    0x02u, 0xcdu, 0x6eu, 0x7cu, 0xa5u, 0x25u, 0x8eu, 0xdbu, 0x0bu, 0x3eu, 0x8du, 0x7au,
+    0xa9u, 0x54u, 0x65u, 0xa2u, 0xaau, 0xe8u, 0x6fu, 0x6du, 0x9eu, 0xc2u, 0x71u, 0x43u,
+    0x51u, 0x94u, 0x3eu, 0x8eu, 0xaau, 0x79u, 0x1bu, 0x10u, 0x88u, 0xf8u, 0x83u, 0xd5u,
+    0xdau, 0x32u, 0xccu, 0x58u, 0x08u, 0x2du, 0x44u, 0x51u, 0x02u, 0x0fu, 0x63u, 0xe5u,
+    0xc1u, 0xc2u, 0xb5u, 0x03u, 0xcdu, 0x0au, 0x75u, 0x14u, 0xa3u, 0xaau, 0xa6u, 0x2au,
+    0xd0u, 0xd7u, 0xe5u, 0x13u, 0x2fu, 0xecu, 0x45u, 0xd7u, 0x17u, 0x62u, 0x34u, 0x88u,
+    0x34u, 0xc3u, 0x42u, 0xcdu, 0xf3u, 0xc0u,
+};
+
+static const uint8_t av1_keyframe_10bit_bs[216] = {
+    0xd7u, 0xffu, 0x26u, 0x48u, 0x23u, 0x13u, 0xc5u, 0x70u, 0x9cu, 0x9bu, 0x5fu, 0xe4u,
+    0xd4u, 0x3cu, 0xe1u, 0x4du, 0xd8u, 0x73u, 0xc9u, 0x11u, 0xcdu, 0x04u, 0x65u, 0x7eu,
+    0xaeu, 0x01u, 0xafu, 0x52u, 0xf0u, 0x61u, 0x74u, 0x7au, 0x0fu, 0xb9u, 0x3eu, 0xc4u,
+    0xe3u, 0xefu, 0x04u, 0x84u, 0x43u, 0xb6u, 0xdbu, 0x22u, 0x10u, 0x65u, 0xb4u, 0x4fu,
+    0x2au, 0x66u, 0x0fu, 0xfbu, 0x43u, 0xe3u, 0x29u, 0x9fu, 0x4au, 0xd7u, 0x7eu, 0x32u,
+    0x26u, 0x1au, 0x28u, 0x2bu, 0x69u, 0xb9u, 0xf4u, 0x74u, 0x57u, 0xfau, 0x69u, 0x74u,
+    0x92u, 0xeau, 0x34u, 0x4fu, 0x41u, 0xe6u, 0x4bu, 0x18u, 0xacu, 0x9cu, 0x21u, 0x62u,
+    0xf6u, 0x89u, 0x04u, 0x4eu, 0xbfu, 0x9fu, 0xb0u, 0xb7u, 0x0cu, 0x60u, 0x57u, 0x8du,
+    0x45u, 0x62u, 0x42u, 0x8eu, 0x11u, 0x19u, 0x4au, 0xf0u, 0xe5u, 0x82u, 0x4eu, 0x17u,
+    0x6du, 0xe2u, 0x57u, 0x17u, 0x8fu, 0xf5u, 0x77u, 0x3bu, 0xd3u, 0xf9u, 0xdfu, 0x26u,
+    0xf9u, 0x58u, 0x55u, 0xe3u, 0x99u, 0x01u, 0xc1u, 0x3au, 0x3fu, 0xaau, 0xdcu, 0x8du,
+    0x34u, 0x9au, 0xc9u, 0x1au, 0xb2u, 0x49u, 0xbfu, 0x5cu, 0x52u, 0x14u, 0xdbu, 0x42u,
+    0xa9u, 0xf2u, 0x21u, 0xcfu, 0x39u, 0xa0u, 0xb7u, 0xf5u, 0xf5u, 0xb4u, 0x5du, 0x2eu,
+    0x73u, 0x54u, 0x07u, 0xfbu, 0x8cu, 0x03u, 0xacu, 0x33u, 0x3bu, 0x28u, 0xe3u, 0x7du,
+    0x3eu, 0xeau, 0x87u, 0xe3u, 0xe3u, 0xc4u, 0x57u, 0xd1u, 0x45u, 0x1bu, 0x27u, 0x86u,
+    0x56u, 0x88u, 0xd0u, 0x35u, 0x23u, 0x79u, 0xf2u, 0xa1u, 0x57u, 0xdeu, 0xabu, 0xffu,
+    0xa1u, 0x36u, 0x29u, 0x6eu, 0x9eu, 0x85u, 0xeeu, 0xbfu, 0x57u, 0xacu, 0x9du, 0x7au,
+    0xb6u, 0x02u, 0x58u, 0xa9u, 0x9eu, 0x1fu, 0xb2u, 0x5cu, 0x99u, 0x34u, 0xf3u, 0xa0u,
+};
+
+static void init_av1_keyframe_desc(struct virgl_av1_picture_desc *desc,
+                                   bool is_10bit,
+                                   size_t bs_len)
+{
+    memset(desc, 0, sizeof(*desc));
+    desc->base.profile = PIPE_VIDEO_PROFILE_AV1_MAIN;
+    desc->picture_parameter.profile = 0;
+    desc->picture_parameter.order_hint_bits_minus_1 = 6;
+    desc->picture_parameter.bit_depth_idx = is_10bit ? 1u : 0u;
+    desc->picture_parameter.seq_info_fields.enable_filter_intra = 1;
+    desc->picture_parameter.seq_info_fields.enable_intra_edge_filter = 1;
+    desc->picture_parameter.seq_info_fields.enable_masked_compound = 1;
+    desc->picture_parameter.seq_info_fields.enable_order_hint = 1;
+    desc->picture_parameter.seq_info_fields.enable_cdef = 1;
+    desc->picture_parameter.seq_info_fields.ref_frame_mvs = 1;
+    desc->picture_parameter.frame_width = 128;
+    desc->picture_parameter.frame_height = 128;
+    desc->picture_parameter.max_width = 128;
+    desc->picture_parameter.max_height = 128;
+    desc->picture_parameter.primary_ref_frame = 7;
+    desc->picture_parameter.matrix_coefficients = 5;
+    desc->picture_parameter.refresh_frame_flags = 1;
+    desc->picture_parameter.pic_info_fields.frame_type = 0;
+    desc->picture_parameter.pic_info_fields.show_frame = 1;
+    desc->picture_parameter.pic_info_fields.error_resilient_mode = 1;
+    desc->picture_parameter.pic_info_fields.allow_screen_content_tools = 1;
+    desc->picture_parameter.pic_info_fields.uniform_tile_spacing_flag = 1;
+    desc->picture_parameter.superres_scale_denominator = 8;
+    desc->picture_parameter.filter_level[0] = 4;
+    desc->picture_parameter.filter_level[1] = 4;
+    desc->picture_parameter.filter_level_u = 4;
+    desc->picture_parameter.filter_level_v = 4;
+    desc->picture_parameter.loop_filter_info_fields.mode_ref_delta_enabled = 1;
+    desc->picture_parameter.ref_deltas[0] = 1;
+    desc->picture_parameter.ref_deltas[4] = -1;
+    desc->picture_parameter.ref_deltas[6] = -1;
+    desc->picture_parameter.ref_deltas[7] = -1;
+    desc->picture_parameter.base_qindex = 140;
+    desc->picture_parameter.qmatrix_fields.qm_y = 15;
+    desc->picture_parameter.qmatrix_fields.qm_u = 15;
+    desc->picture_parameter.qmatrix_fields.qm_v = 15;
+    desc->picture_parameter.mode_control_fields.tx_mode = 2;
+    desc->picture_parameter.cdef_damping_minus_3 = 2;
+    desc->picture_parameter.cdef_y_strengths[0] = 2;
+    desc->picture_parameter.cdef_uv_strengths[0] = is_10bit ? 2u : 0u;
+    desc->picture_parameter.tile_cols = 1;
+    desc->picture_parameter.tile_rows = 1;
+    desc->picture_parameter.width_in_sbs[0] = 2;
+    desc->picture_parameter.height_in_sbs[0] = 2;
+    for (unsigned i = 0; i < 7u; i++) {
+        desc->picture_parameter.wm[i].wmmat[2] = 65536;
+        desc->picture_parameter.wm[i].wmmat[5] = 65536;
+    }
+    desc->slice_parameter.slice_count = 1;
+    desc->slice_parameter.slice_data_offset[0] = 0;
+    desc->slice_parameter.slice_data_size[0] = (uint32_t)bs_len;
+}
+
+static bool test_av1_syntax_and_dpb(void)
+{
+    bool ok = false;
+    struct virgl_av1_picture_desc desc8, desc10, altref, hidden, bad;
+    struct vt_av1_seq_state s8, s8_ext, s10, s10_ext;
+    struct vt_av1_dpb_state dpb;
+    uint8_t av1c[VT_AV1_MAX_AV1C_BYTES];
+    size_t av1c_len = 0;
+    uint8_t *tu_buf = NULL;
+    size_t tu_len = 0, tu_cap = 0;
+    bool expect_frame = false;
+
+    CHECK_GOTO(vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                      PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                      VT_CHROMA_FORMAT_420, 1920u, 1080u),
+               "accept 1920x1080 AV1 Main decode", out);
+    CHECK_GOTO(vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                      PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                      VT_CHROMA_FORMAT_420,
+                                      VT_AV1_MAX_WIDTH, VT_AV1_MAX_HEIGHT),
+               "accept 8192x4352 AV1 Main decode", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                       PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                       VT_CHROMA_FORMAT_420, 1920u, 1080u),
+               "reject AV1 encode", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       3u, 1920u, 1080u),
+               "reject non-4:2:0 AV1 chroma format", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420,
+                                       VT_AV1_MAX_WIDTH + 2u, VT_AV1_MAX_HEIGHT),
+               "reject oversized AV1 width", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420,
+                                       VT_AV1_MAX_WIDTH, VT_AV1_MAX_HEIGHT + 2u),
+               "reject oversized AV1 height", out);
+    CHECK_GOTO(!vt_validate_codec_args(PIPE_VIDEO_PROFILE_AV1_PROFILE2,
+                                       PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                       VT_CHROMA_FORMAT_420, 1920u, 1080u),
+               "reject unsupported AV1 Profile 2", out);
+
+    init_av1_keyframe_desc(&desc8, false, sizeof(av1_keyframe_8bit_bs));
+    init_av1_keyframe_desc(&desc10, true, sizeof(av1_keyframe_10bit_bs));
+
+    CHECK_GOTO(vt_av1_build_av1c(&desc8, av1c, sizeof(av1c), &av1c_len, &s8) == 0,
+               "build 8-bit av1C", out);
+    CHECK_GOTO(av1c_len > 4u && av1c[0] == 0x81u && (av1c[1] >> 5) == 0u &&
+               (av1c[2] & 0x40u) == 0u && s8.valid,
+               "8-bit av1C header and seq state", out);
+    vt_av1_extract_seq_state(&desc8, &s8_ext);
+    CHECK_GOTO(vt_av1_seq_state_equal(&s8, &s8_ext),
+               "8-bit extracted seq state matches av1C seq state", out);
+
+    CHECK_GOTO(vt_av1_build_av1c(&desc10, av1c, sizeof(av1c), &av1c_len, &s10) == 0,
+               "build 10-bit av1C", out);
+    CHECK_GOTO(av1c_len > 4u && av1c[0] == 0x81u && (av1c[1] >> 5) == 0u &&
+               (av1c[2] & 0x40u) != 0u && s10.valid,
+               "10-bit av1C high_bitdepth flag and seq state", out);
+    vt_av1_extract_seq_state(&desc10, &s10_ext);
+    CHECK_GOTO(vt_av1_seq_state_equal(&s10, &s10_ext),
+               "10-bit extracted seq state matches av1C seq state", out);
+    CHECK_GOTO(!vt_av1_seq_state_equal(&s8, &s10),
+               "8-bit and 10-bit seq states differ", out);
+
+    vt_av1_dpb_reset(&dpb);
+    CHECK_GOTO(vt_av1_build_temporal_unit(&desc8, 100u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          true, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+               "build 8-bit keyframe temporal unit", out);
+    CHECK_GOTO(expect_frame && tu_len > sizeof(av1_keyframe_8bit_bs) &&
+               tu_buf[0] == 0x12u && tu_buf[1] == 0x00u,
+               "8-bit keyframe temporal unit starts with TD OBU and expects frame", out);
+    CHECK_GOTO(dpb.slots[0].valid && dpb.slots[0].vbuf_id == 100u,
+               "8-bit keyframe committed to DPB slot 0", out);
+
+    altref = desc8;
+    altref.ref[0] = 100u;
+    altref.picture_parameter.pic_info_fields.frame_type = 1;
+    altref.picture_parameter.pic_info_fields.show_frame = 0;
+    altref.picture_parameter.pic_info_fields.showable_frame = 1;
+    altref.picture_parameter.order_hint = 4;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&altref, 101u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+               "build hidden alt-ref temporal unit", out);
+    CHECK_GOTO(expect_frame && tu_len >= 3u &&
+               tu_buf[tu_len - 3u] == 0x1Au &&
+               tu_buf[tu_len - 2u] == 0x01u &&
+               (tu_buf[tu_len - 1u] & 0x8Fu) == 0x88u,
+               "hidden alt-ref emits 3-byte show_existing_frame trailer and expects frame", out);
+
+    hidden = altref;
+    hidden.picture_parameter.pic_info_fields.show_frame = 0;
+    hidden.picture_parameter.pic_info_fields.showable_frame = 0;
+    hidden.picture_parameter.order_hint = 8;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&hidden, 102u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+               "build hidden non-showable temporal unit", out);
+    CHECK_GOTO(!expect_frame,
+               "hidden non-showable frame sets expect_frame=false", out);
+
+    vt_av1_dpb_reset(&dpb);
+    CHECK_GOTO(vt_av1_build_temporal_unit(&desc10, 200u,
+                                          av1_keyframe_10bit_bs, sizeof(av1_keyframe_10bit_bs),
+                                          true, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+               "build 10-bit keyframe temporal unit", out);
+    CHECK_GOTO(expect_frame && tu_len > sizeof(av1_keyframe_10bit_bs) &&
+               tu_buf[0] == 0x12u && tu_buf[1] == 0x00u,
+               "10-bit keyframe temporal unit starts with TD OBU and expects frame", out);
+
+    bad = desc8;
+    bad.picture_parameter.profile = 1;
+    CHECK_GOTO(vt_av1_build_av1c(&bad, av1c, sizeof(av1c), &av1c_len, NULL) != 0,
+               "reject AV1 profile != 0", out);
+
+    bad = desc8;
+    bad.picture_parameter.bit_depth_idx = 2;
+    CHECK_GOTO(vt_av1_build_av1c(&bad, av1c, sizeof(av1c), &av1c_len, NULL) != 0,
+               "reject AV1 bit_depth_idx > 1", out);
+
+    bad = desc8;
+    bad.slice_parameter.slice_data_offset[0] = (uint32_t)sizeof(av1_keyframe_8bit_bs) - 4u;
+    bad.slice_parameter.slice_data_size[0] = 8u;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 300u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject OOB AV1 tile offset + size", out);
+
+    bad = desc8;
+    bad.slice_parameter.slice_data_offset[0] = 0xFFFFFFFCu;
+    bad.slice_parameter.slice_data_size[0] = 8u;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 301u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject wrapping AV1 tile offset + size", out);
+
+    bad = desc8;
+    bad.slice_parameter.slice_data_size[0] = 0u;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 302u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject zero AV1 tile size", out);
+
+    bad = desc8;
+    bad.slice_parameter.slice_count = 257u;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 303u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject AV1 slice_count > 256", out);
+
+    bad = desc8;
+    bad.picture_parameter.seq_info_fields.film_grain_params_present = 1;
+    bad.picture_parameter.film_grain_info.film_grain_info_fields.apply_grain = 1;
+    bad.picture_parameter.film_grain_info.num_y_points = 15;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 304u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject AV1 film grain num_y_points > 14", out);
+
+    bad.picture_parameter.film_grain_info.num_y_points = 2;
+    bad.picture_parameter.film_grain_info.point_y_value[0] = 50;
+    bad.picture_parameter.film_grain_info.point_y_value[1] = 50;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 305u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject non-increasing AV1 film grain point_y_value", out);
+
+    bad = desc8;
+    bad.picture_parameter.pic_info_fields.large_scale_tile = 1;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 306u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject AV1 large_scale_tile != 0", out);
+
+    /* Regression: use_ref_frame_mvs == 1 when seq_info_fields.ref_frame_mvs == 0
+     * must keep seq_state equal across keyframe -> inter and build frame header cleanly. */
+    {
+        struct virgl_av1_picture_desc kf_mvs = desc8;
+        struct virgl_av1_picture_desc inter_mvs = desc8;
+        struct vt_av1_seq_state seq_kf, seq_inter_0, seq_inter_1;
+        struct vt_av1_frame_plan plan;
+        uint8_t fh_obu[VT_AV1_MAX_FRM_HDR_BYTES];
+        size_t fh_len = 0;
+
+        kf_mvs.picture_parameter.seq_info_fields.enable_order_hint = 1;
+        kf_mvs.picture_parameter.seq_info_fields.ref_frame_mvs = 0;
+        kf_mvs.picture_parameter.pic_info_fields.use_ref_frame_mvs = 0;
+        vt_av1_extract_seq_state(&kf_mvs, &seq_kf);
+
+        inter_mvs = kf_mvs;
+        inter_mvs.picture_parameter.pic_info_fields.frame_type = 1;
+        inter_mvs.picture_parameter.pic_info_fields.use_ref_frame_mvs = 1;
+        inter_mvs.picture_parameter.seq_info_fields.ref_frame_mvs = 0;
+        vt_av1_extract_seq_state(&inter_mvs, &seq_inter_0);
+        inter_mvs.picture_parameter.seq_info_fields.ref_frame_mvs = 1;
+        vt_av1_extract_seq_state(&inter_mvs, &seq_inter_1);
+
+        CHECK_GOTO(vt_av1_seq_state_equal(&seq_kf, &seq_inter_0) &&
+                   vt_av1_seq_state_equal(&seq_kf, &seq_inter_1),
+                   "AV1 seq_state ignores per-frame ref_frame_mvs changes", out);
+
+        inter_mvs.picture_parameter.seq_info_fields.ref_frame_mvs = 0;
+        vt_av1_dpb_reset(&dpb);
+        dpb.slots[0].valid = true;
+        dpb.slots[0].vbuf_id = 400u;
+        memset(&plan, 0, sizeof(plan));
+        plan.refresh_frame_flags = 1u << 1;
+        CHECK_GOTO(vt_av1_build_frame_header_obu(&inter_mvs, &dpb, &plan,
+                                                 fh_obu, sizeof(fh_obu), &fh_len) == 0 &&
+                   fh_len > 2u,
+                   "AV1 frame header builds with use_ref_frame_mvs=1 and seq.ref_frame_mvs=0", out);
+    }
+
+    /* Regression: shadow DPB surface reuse after a KEY_FRAME retains the newest
+     * frame with a recycled vbuf_id instead of evicting it for a stale slot. */
+    {
+        struct virgl_av1_picture_desc f_inter = desc8;
+        unsigned kept_slot = VT_AV1_NUM_REF_FRAMES;
+
+        vt_av1_dpb_reset(&dpb);
+        CHECK_GOTO(vt_av1_build_temporal_unit(&desc8, 500u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              true, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "reuse test: keyframe populates all 8 DPB slots with vbuf_id=500", out);
+
+        f_inter.picture_parameter.pic_info_fields.frame_type = 1;
+        f_inter.picture_parameter.order_hint = 2;
+        f_inter.ref[0] = 500u;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&f_inter, 500u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "reuse test: inter frame reuses vbuf_id=500", out);
+
+        for (unsigned s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
+            if (dpb.slots[s].valid && dpb.slots[s].vbuf_id == 500u) {
+                CHECK_GOTO(kept_slot == VT_AV1_NUM_REF_FRAMES,
+                           "reuse test: stale keyframe slots cleared vbuf_id=500", out);
+                kept_slot = s;
+                CHECK_GOTO(dpb.slots[s].order_hint == 2u,
+                           "reuse test: only newest frame keeps vbuf_id=500", out);
+            }
+        }
+        CHECK_GOTO(kept_slot < VT_AV1_NUM_REF_FRAMES,
+                   "reuse test: newest frame with vbuf_id=500 is in DPB", out);
+
+        f_inter.picture_parameter.order_hint = 4;
+        f_inter.ref[0] = 500u;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&f_inter, 501u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "reuse test: subsequent inter frame with vbuf_id=501", out);
+        CHECK_GOTO(dpb.slots[kept_slot].valid &&
+                   dpb.slots[kept_slot].vbuf_id == 500u &&
+                   dpb.slots[kept_slot].order_hint == 2u,
+                   "reuse test: newest vbuf_id=500 frame retained after next frame", out);
+
+        /* Duplicate eviction pass must evict older lru_seq copy, never newer one. */
+        vt_av1_dpb_reset(&dpb);
+        for (unsigned s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
+            dpb.slots[s].valid = true;
+            dpb.slots[s].vbuf_id = 600u + s;
+            dpb.slots[s].lru_seq = 10u + s;
+        }
+        dpb.slots[0].vbuf_id = 555u;
+        dpb.slots[0].order_hint = 9u;
+        dpb.slots[0].lru_seq = 50u;
+        dpb.slots[3].vbuf_id = 555u;
+        dpb.slots[3].order_hint = 1u;
+        dpb.slots[3].lru_seq = 5u;
+        dpb.seq_counter = 50u;
+
+        f_inter.picture_parameter.pic_info_fields.frame_type = 2;
+        f_inter.picture_parameter.order_hint = 12;
+        memset(f_inter.ref, 0, sizeof(f_inter.ref));
+        CHECK_GOTO(vt_av1_build_temporal_unit(&f_inter, 700u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "duplicate eviction test: intra-only frame succeeds", out);
+        CHECK_GOTO(dpb.slots[0].vbuf_id == 555u && dpb.slots[0].order_hint == 9u &&
+                   dpb.slots[3].vbuf_id == 700u,
+                   "duplicate eviction evicts older lru_seq slot and preserves newer copy", out);
+    }
+
+    /* Regression: hidden showable KEY_FRAME preserves other DPB slots instead
+     * of triggering AV1 6.8.2 refresh_frame_flags=0xFF on show_existing_frame. */
+    {
+        struct virgl_av1_picture_desc f_inter = desc8;
+        struct virgl_av1_picture_desc fwd_kf = desc8;
+        unsigned count_fwd = 0;
+        bool kept_inter = false;
+
+        vt_av1_dpb_reset(&dpb);
+        CHECK_GOTO(vt_av1_build_temporal_unit(&desc8, 800u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              true, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "fwd keyframe test: initial keyframe", out);
+
+        f_inter.picture_parameter.pic_info_fields.frame_type = 1;
+        f_inter.picture_parameter.order_hint = 4;
+        f_inter.ref[0] = 800u;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&f_inter, 801u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "fwd keyframe test: inter frame vbuf_id=801", out);
+
+        fwd_kf.picture_parameter.pic_info_fields.frame_type = 0;
+        fwd_kf.picture_parameter.pic_info_fields.show_frame = 0;
+        fwd_kf.picture_parameter.pic_info_fields.showable_frame = 1;
+        fwd_kf.picture_parameter.order_hint = 10;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&fwd_kf, 802u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "fwd keyframe test: hidden showable KEY_FRAME builds", out);
+        CHECK_GOTO(expect_frame && tu_len >= 6u &&
+                   tu_buf[2] == 0x1Au && ((tu_buf[4] >> 5) & 0x3u) == 2u,
+                   "fwd keyframe synthesized as INTRA_ONLY in frame header", out);
+        for (unsigned s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
+            if (dpb.slots[s].valid && dpb.slots[s].vbuf_id == 802u)
+                count_fwd++;
+            if (dpb.slots[s].valid && dpb.slots[s].vbuf_id == 801u)
+                kept_inter = true;
+        }
+        CHECK_GOTO(count_fwd == 1u && kept_inter,
+                   "hidden showable KEY_FRAME updates one slot and preserves existing DPB slots", out);
+    }
+
+    /* Regression: out-of-range seg_info.feature_data is rejected cleanly. */
+    {
+        bad = desc8;
+        bad.picture_parameter.seg_info.segment_info_fields.enabled = 1;
+        bad.picture_parameter.seg_info.feature_mask[0] = 1u << 0;
+        bad.picture_parameter.seg_info.feature_data[0][0] = 256;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 900u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+                   "reject out-of-range signed AV1 seg_info.feature_data (+256)", out);
+
+        bad.picture_parameter.seg_info.feature_data[0][0] = -256;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 901u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+                   "reject out-of-range signed AV1 seg_info.feature_data (-256)", out);
+
+        bad = desc8;
+        bad.picture_parameter.seg_info.segment_info_fields.enabled = 1;
+        bad.picture_parameter.seg_info.feature_mask[0] = 1u << 5;
+        bad.picture_parameter.seg_info.feature_data[0][5] = -1;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 902u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+                   "reject negative unsigned AV1 seg_info.feature_data", out);
+
+        bad.picture_parameter.seg_info.feature_data[0][5] = 8;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 903u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+                   "reject >max unsigned AV1 seg_info.feature_data", out);
+    }
+
+    {
+        struct virgl_av1_picture_desc mesa_uniform = desc8;
+        static const uint8_t four_tile_bs[16] = {
+            0x01u, 0x02u, 0x03u, 0x04u,
+            0x05u, 0x06u, 0x07u, 0x08u,
+            0x09u, 0x0au, 0x0bu, 0x0cu,
+            0x0du, 0x0eu, 0x0fu, 0x10u,
+        };
+
+        mesa_uniform.picture_parameter.seq_info_fields.use_128x128_superblock = 1;
+        mesa_uniform.picture_parameter.frame_width = 1920;
+        mesa_uniform.picture_parameter.frame_height = 1080;
+        mesa_uniform.picture_parameter.max_width = 1920;
+        mesa_uniform.picture_parameter.max_height = 1080;
+        mesa_uniform.picture_parameter.pic_info_fields.uniform_tile_spacing_flag = 1;
+        mesa_uniform.picture_parameter.tile_cols = 2;
+        mesa_uniform.picture_parameter.tile_rows = 2;
+        mesa_uniform.picture_parameter.width_in_sbs[0] = 8;
+        mesa_uniform.picture_parameter.width_in_sbs[1] = 8;
+        mesa_uniform.picture_parameter.height_in_sbs[0] = 5;
+        mesa_uniform.picture_parameter.height_in_sbs[1] = 5;
+        mesa_uniform.slice_parameter.slice_count = 4;
+        for (unsigned t = 0; t < 4u; t++) {
+            mesa_uniform.slice_parameter.slice_data_offset[t] = t * 4u;
+            mesa_uniform.slice_parameter.slice_data_size[t] = 4u;
+            mesa_uniform.slice_parameter.slice_data_row[t] = (uint16_t)(t / 2u);
+            mesa_uniform.slice_parameter.slice_data_col[t] = (uint16_t)(t % 2u);
+        }
+        vt_av1_dpb_reset(&dpb);
+        CHECK_GOTO(vt_av1_build_temporal_unit(&mesa_uniform, 950u,
+                                              four_tile_bs, sizeof(four_tile_bs),
+                                              true, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "accept Mesa unclamped 1920x1080 uniform 2x2 tiles", out);
+        CHECK_GOTO(expect_frame && tu_len > sizeof(four_tile_bs),
+                   "1920x1080 uniform 2x2 tile temporal unit built", out);
+
+        mesa_uniform.picture_parameter.width_in_sbs[1] = 9;
+        CHECK_GOTO(vt_av1_build_temporal_unit(&mesa_uniform, 951u,
+                                              four_tile_bs, sizeof(four_tile_bs),
+                                              true, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+                   "reject invalid uniform tile width_in_sbs", out);
+    }
+
+    {
+        struct virgl_av1_picture_desc pyr = desc8;
+        static const uint8_t pyr_ohs[VT_AV1_NUM_REF_FRAMES] = {
+            0u, 32u, 16u, 8u, 4u, 2u, 1u, 3u
+        };
+
+        vt_av1_dpb_reset(&dpb);
+        for (unsigned s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
+            dpb.slots[s].valid = true;
+            dpb.slots[s].vbuf_id = 1000u + s;
+            dpb.slots[s].order_hint = pyr_ohs[s];
+            dpb.slots[s].frame_type = (s == 0u) ? 0u : 1u;
+            dpb.slots[s].was_golden = (s == 0u);
+            dpb.slots[s].lru_seq = (uint64_t)(s + 1u);
+            pyr.ref[s] = 1000u + s;
+        }
+        dpb.seq_counter = VT_AV1_NUM_REF_FRAMES;
+
+        pyr.picture_parameter.seq_info_fields.enable_order_hint = 1;
+        pyr.picture_parameter.order_hint_bits_minus_1 = 6;
+        pyr.picture_parameter.pic_info_fields.frame_type = 1;
+        pyr.picture_parameter.pic_info_fields.show_frame = 0;
+        pyr.picture_parameter.pic_info_fields.showable_frame = 1;
+        pyr.picture_parameter.order_hint = 6;
+        pyr.picture_parameter.primary_ref_frame = 2;
+        pyr.picture_parameter.ref_frame_idx[0] = 4;
+        pyr.picture_parameter.ref_frame_idx[1] = 7;
+        pyr.picture_parameter.ref_frame_idx[2] = 5;
+        pyr.picture_parameter.ref_frame_idx[3] = 0;
+        pyr.picture_parameter.ref_frame_idx[4] = 3;
+        pyr.picture_parameter.ref_frame_idx[5] = 6;
+        pyr.picture_parameter.ref_frame_idx[6] = 1;
+
+        CHECK_GOTO(vt_av1_build_temporal_unit(&pyr, 1008u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "full 8-slot alt-ref pyramid frame builds", out);
+        CHECK_GOTO(dpb.slots[2].vbuf_id == 1002u && dpb.slots[2].order_hint == 16u &&
+                   dpb.slots[6].vbuf_id == 1008u && dpb.slots[6].order_hint == 6u,
+                   "preserve future alt-ref and evict oldest past short-term slot", out);
+
+        vt_av1_dpb_reset(&dpb);
+        {
+            static const uint8_t gop2_ohs[VT_AV1_NUM_REF_FRAMES] = {
+                62u, 32u, 80u, 61u, 64u, 63u, 72u, 96u
+            };
+            for (unsigned s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
+                dpb.slots[s].valid = true;
+                dpb.slots[s].vbuf_id = 1100u + s;
+                dpb.slots[s].order_hint = gop2_ohs[s];
+                dpb.slots[s].frame_type = 1u;
+                dpb.slots[s].was_golden = (s == 1u);
+                dpb.slots[s].lru_seq = (uint64_t)(s + 1u);
+                pyr.ref[s] = 1100u + s;
+            }
+            dpb.seq_counter = VT_AV1_NUM_REF_FRAMES;
+        }
+        pyr.picture_parameter.order_hint = 68;
+        pyr.picture_parameter.primary_ref_frame = 4;
+        pyr.picture_parameter.ref_frame_idx[0] = 5;
+        pyr.picture_parameter.ref_frame_idx[1] = 0;
+        pyr.picture_parameter.ref_frame_idx[2] = 3;
+        pyr.picture_parameter.ref_frame_idx[3] = 4;
+        pyr.picture_parameter.ref_frame_idx[4] = 6;
+        pyr.picture_parameter.ref_frame_idx[5] = 1;
+        pyr.picture_parameter.ref_frame_idx[6] = 7;
+
+        CHECK_GOTO(vt_av1_build_temporal_unit(&pyr, 1108u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "GOP-boundary alt-ref frame builds", out);
+        CHECK_GOTO(dpb.slots[1].vbuf_id == 1101u && dpb.slots[1].was_golden &&
+                   dpb.slots[3].vbuf_id == 1108u && dpb.slots[3].order_hint == 68u &&
+                   dpb.slots[4].was_golden,
+                   "protect previous golden frame over short-term past slot and mark new golden", out);
+    }
+
+    puts("PASS: AV1 syntax, av1C, DPB, temporal unit synthesis, and untrusted-guest validation");
+    ok = true;
+out:
+    free(tu_buf);
+    return ok;
+}
+
 #ifndef VT_SYNTAX_TEST_ONLY
 static const GLubyte *GLAPIENTRY stub_get_string(GLenum name)
 {
@@ -1303,28 +1919,49 @@ static bool require_vt_hw(void)
 static bool test_caps_and_resource_limits(void)
 {
     bool ok = false;
-    static const struct {
+    struct expected_vcap {
         uint32_t profile;
         uint32_t entrypoint;
         uint32_t max_w;
         uint32_t max_h;
         uint32_t max_lvl;
         uint32_t fmt;
-    } expected[10] = {
+    };
+    static const struct expected_vcap expected_dec[5] = {
         { 8u,  1u, 4096u, 4096u, 52u,  PIPE_FORMAT_NV12 },
         { 9u,  1u, 4096u, 4096u, 52u,  PIPE_FORMAT_NV12 },
         { 11u, 1u, 4096u, 4096u, 52u,  PIPE_FORMAT_NV12 },
         { 15u, 1u, 8192u, 8192u, 186u, PIPE_FORMAT_NV12 },
         { 16u, 1u, 8192u, 8192u, 186u, PIPE_FORMAT_P010 },
+    };
+    static const struct expected_vcap expected_av1_dec = {
+        PIPE_VIDEO_PROFILE_AV1_MAIN, PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+        VT_AV1_MAX_WIDTH, VT_AV1_MAX_HEIGHT, 17u, PIPE_FORMAT_NV12
+    };
+    static const struct expected_vcap expected_enc[5] = {
         { 8u,  4u, 4096u, 4096u, 52u,  PIPE_FORMAT_NV12 },
         { 9u,  4u, 4096u, 4096u, 52u,  PIPE_FORMAT_NV12 },
         { 11u, 4u, 4096u, 4096u, 52u,  PIPE_FORMAT_NV12 },
         { 15u, 4u, 8192u, 4320u, 186u, PIPE_FORMAT_NV12 },
         { 16u, 4u, 8192u, 4320u, 186u, PIPE_FORMAT_P010 },
     };
+    struct expected_vcap expected[11];
+    unsigned expected_count = 0;
+#ifdef __APPLE__
+    bool av1_ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+#else
+    bool av1_ok = false;
+#endif
     union virgl_caps caps;
     struct virgl_video_codec *codecs[VT_MAX_ACTIVE_CODECS];
     struct virgl_video_buffer *buffers[VT_MAX_ACTIVE_BUFFERS];
+
+    for (unsigned i = 0; i < 5u; i++)
+        expected[expected_count++] = expected_dec[i];
+    if (av1_ok)
+        expected[expected_count++] = expected_av1_dec;
+    for (unsigned i = 0; i < 5u; i++)
+        expected[expected_count++] = expected_enc[i];
 
     memset(codecs, 0, sizeof(codecs));
     memset(buffers, 0, sizeof(buffers));
@@ -1346,11 +1983,21 @@ static bool test_caps_and_resource_limits(void)
     if (caps.v2.num_video_caps == 0u) {
         CHECK_GOTO(!require_vt_hw(),
                    "OMARCHY_REQUIRE_VT=1 set but VideoToolbox hardware decode unavailable", out);
-        puts("SKIP: VideoToolbox hardware decode unavailable; skipping 10-caps assertion");
+        puts("SKIP: VideoToolbox hardware decode unavailable; skipping caps assertion");
     } else {
-        CHECK_GOTO(caps.v2.num_video_caps == 10u, "num_video_caps == 10 when initialized", out);
-        for (unsigned i = 0; i < 10u; i++) {
+        bool saw_av1_dec = false;
+        bool saw_av1_enc = false;
+
+        CHECK_GOTO(caps.v2.num_video_caps == expected_count,
+                   "num_video_caps matches expected H.264/HEVC/AV1 entries", out);
+        for (unsigned i = 0; i < expected_count; i++) {
             const struct virgl_video_caps *vc = &caps.v2.video_caps[i];
+            if (vc->profile == PIPE_VIDEO_PROFILE_AV1_MAIN &&
+                vc->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
+                saw_av1_dec = true;
+            if (vc->profile == PIPE_VIDEO_PROFILE_AV1_MAIN &&
+                vc->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
+                saw_av1_enc = true;
             CHECK_GOTO(vc->profile == expected[i].profile &&
                        vc->entrypoint == expected[i].entrypoint &&
                        vc->max_width == expected[i].max_w &&
@@ -1363,6 +2010,9 @@ static bool test_caps_and_resource_limits(void)
                        vc->supports_interlaced == 0u,
                        "virgl_video_caps entry matches Mesa 26.3 VideoToolbox contract", out);
         }
+        CHECK_GOTO(saw_av1_dec == av1_ok,
+                   "AV1 decode cap matches VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)", out);
+        CHECK_GOTO(!saw_av1_enc, "AV1 encode is never advertised", out);
     }
 
     {
@@ -2546,6 +3196,149 @@ static bool test_apple_videotoolbox_roundtrip(void)
            run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
                                     PIPE_FORMAT_P010, "HEVC Main10 P010");
 }
+
+struct av1_decode_test_state {
+    bool decode_called;
+    bool is_16bit;
+    uint32_t y_w;
+    uint32_t y_h;
+    uint64_t y_mean;
+    uint64_t uv_mean;
+};
+
+static struct av1_decode_test_state av1_dec_state;
+
+static void av1_decode_completed_cb(UNUSED struct virgl_video_codec *codec,
+                                    const struct virgl_video_dma_buf *dmabuf)
+{
+    IOSurfaceRef ios;
+
+    if (!dmabuf || !dmabuf->iosurface)
+        return;
+
+    ios = (IOSurfaceRef)dmabuf->iosurface;
+    if (IOSurfaceLock(ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        const uint8_t *y_base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 0);
+        size_t y_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 0);
+        size_t y_w = IOSurfaceGetWidthOfPlane(ios, 0);
+        size_t y_h = IOSurfaceGetHeightOfPlane(ios, 0);
+        const uint8_t *uv_base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 1);
+        size_t uv_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 1);
+        size_t uv_w = IOSurfaceGetWidthOfPlane(ios, 1);
+        size_t uv_h = IOSurfaceGetHeightOfPlane(ios, 1);
+
+        if (y_base && uv_base && y_w == 128u && y_h == 128u && uv_w == 64u && uv_h == 64u) {
+            uint64_t y_sum = 0;
+            uint64_t uv_sum = 0;
+
+            if (dmabuf->is_16bit) {
+                for (size_t r = 0; r < y_h; r++) {
+                    const uint16_t *row = (const uint16_t *)(y_base + r * y_bpr);
+                    for (size_t c = 0; c < y_w; c++)
+                        y_sum += row[c];
+                }
+                for (size_t r = 0; r < uv_h; r++) {
+                    const uint16_t *row = (const uint16_t *)(uv_base + r * uv_bpr);
+                    for (size_t c = 0; c < uv_w * 2u; c++)
+                        uv_sum += row[c];
+                }
+            } else {
+                for (size_t r = 0; r < y_h; r++) {
+                    const uint8_t *row = y_base + r * y_bpr;
+                    for (size_t c = 0; c < y_w; c++)
+                        y_sum += row[c];
+                }
+                for (size_t r = 0; r < uv_h; r++) {
+                    const uint8_t *row = uv_base + r * uv_bpr;
+                    for (size_t c = 0; c < uv_w * 2u; c++)
+                        uv_sum += row[c];
+                }
+            }
+            av1_dec_state.decode_called = true;
+            av1_dec_state.is_16bit = dmabuf->is_16bit;
+            av1_dec_state.y_w = (uint32_t)y_w;
+            av1_dec_state.y_h = (uint32_t)y_h;
+            av1_dec_state.y_mean = y_sum / (y_w * y_h);
+            av1_dec_state.uv_mean = uv_sum / (uv_w * uv_h * 2u);
+        }
+        IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
+    }
+}
+
+static bool run_apple_av1_decode_case(bool is_10bit, const char *label)
+{
+    bool ok = false;
+    bool vt_inited = false;
+    const uint8_t *bs = is_10bit ? av1_keyframe_10bit_bs : av1_keyframe_8bit_bs;
+    const size_t bs_len = is_10bit ? sizeof(av1_keyframe_10bit_bs) : sizeof(av1_keyframe_8bit_bs);
+    const void *bs_ptr = bs;
+    const unsigned bs_size = (unsigned)bs_len;
+    struct virgl_video_callbacks cbs = {
+        .decode_completed = av1_decode_completed_cb,
+    };
+    struct virgl_video_create_codec_args dec_args = {
+        .profile = PIPE_VIDEO_PROFILE_AV1_MAIN,
+        .entrypoint = PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+        .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
+        .level = 17u,
+        .width = 128u,
+        .height = 128u,
+        .max_references = 8u,
+    };
+    struct virgl_video_create_buffer_args buf_args = {
+        .format = is_10bit ? PIPE_FORMAT_P010 : PIPE_FORMAT_NV12,
+        .width = 128u,
+        .height = 128u,
+        .interlaced = false,
+    };
+    struct virgl_video_codec *dec_codec = NULL;
+    struct virgl_video_buffer *dst_buf = NULL;
+    union virgl_picture_desc dec_desc;
+
+    memset(&av1_dec_state, 0, sizeof(av1_dec_state));
+    CHECK_GOTO(virgl_video_init(-1, &cbs, 0u) == 0, "init virgl_video_vt for AV1 decode", out);
+    vt_inited = true;
+
+    dec_codec = virgl_video_create_codec(&dec_args);
+    dst_buf = virgl_video_create_buffer(&buf_args);
+    CHECK_GOTO(dec_codec && dst_buf, "create AV1 decoder and target buffer", out);
+
+    memset(&dec_desc, 0, sizeof(dec_desc));
+    init_av1_keyframe_desc(&dec_desc.av1, is_10bit, bs_len);
+
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst_buf) == 0, "AV1 decode begin_frame", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst_buf, &dec_desc,
+                                            1u, &bs_ptr, &bs_size) == 0,
+               "AV1 decode_bitstream", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_buf) == 0, "AV1 decode end_frame", out);
+
+    CHECK_GOTO(av1_dec_state.decode_called &&
+               av1_dec_state.is_16bit == is_10bit &&
+               av1_dec_state.y_w == 128u && av1_dec_state.y_h == 128u &&
+               av1_dec_state.y_mean > 0u && av1_dec_state.uv_mean > 0u,
+               "virgl_video_vt AV1 decode produced non-zero luma and chroma planes", out);
+    printf("PASS: hardware virgl_video_vt 128x128 %s decode (y_mean=%llu uv_mean=%llu)\n",
+           label, (unsigned long long)av1_dec_state.y_mean, (unsigned long long)av1_dec_state.uv_mean);
+    ok = true;
+out:
+    if (dec_codec)
+        virgl_video_destroy_codec(dec_codec);
+    if (dst_buf)
+        virgl_video_destroy_buffer(dst_buf);
+    if (vt_inited)
+        virgl_video_destroy();
+    return ok;
+}
+
+static bool test_apple_av1_decode(void)
+{
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
+        puts("SKIP: VTIsHardwareDecodeSupported(AV1) unavailable on this Mac");
+        return true;
+    }
+    return run_apple_av1_decode_case(false, "AV1 Main 8-bit NV12") &&
+           run_apple_av1_decode_case(true, "AV1 Main 10-bit P010");
+}
 #endif
 #endif
 
@@ -2559,12 +3352,14 @@ int main(void)
     ok = ok && test_hevc_param_set_synthesis();
     ok = ok && test_hevc_inter_rps_reconstruction();
     ok = ok && test_framing_and_untrusted_bounds();
+    ok = ok && test_av1_syntax_and_dpb();
 #ifndef VT_SYNTAX_TEST_ONLY
     ok = ok && test_caps_and_resource_limits();
 #ifdef __APPLE__
     ok = ok && test_vrend_video_resource_validation();
     ok = ok && test_apple_vrend_encode_completed_hardening();
     ok = ok && test_apple_videotoolbox_roundtrip();
+    ok = ok && test_apple_av1_decode();
 #endif
 #endif
     return ok ? 0 : 1;

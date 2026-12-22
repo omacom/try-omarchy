@@ -75,7 +75,7 @@ capability bit 19 clear: Mesa 26.3 reads it as support for GBM format and layout
 queries, which a Mac has no GBM to answer. The guest runs
 Omarchy's own aarch64 Hyprland package unpatched.
 
-Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`). Turning on the Beta **Video Acceleration** setting sets `OMARCHY_QEMU_GPU_VIDEO=1` and starts `virtio-gpu-gl-pci` with `video=on`. Guest Mesa VA-API (`virtio_gpu_drv_video.so`) then forwards H.264 and HEVC decoding and encoding through `virglrenderer` to macOS VideoToolbox.
+Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`). Turning on the Beta **Video Acceleration** setting sets `OMARCHY_QEMU_GPU_VIDEO=1` and starts `virtio-gpu-gl-pci` with `video=on`. Guest Mesa VA-API (`virtio_gpu_drv_video.so`) then forwards H.264 and HEVC decoding and encoding through `virglrenderer` to macOS VideoToolbox. On Apple Silicon M3 and newer Macs, it also forwards AV1 hardware decoding; M1 and M2 Macs stay on H.264 and HEVC, and AV1 hardware encoding is not supported.
 
 Storage, networking, audio, and input use their matching
 QEMU virtual devices and host backends.
