@@ -265,13 +265,10 @@ expect_av1=0
 if [[ $video_accel == 1 ]]; then
   expect_av1=$(/usr/bin/python3 -c '
 import ctypes
-try:
-    vt = ctypes.CDLL("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox")
-    vt.VTIsHardwareDecodeSupported.argtypes = [ctypes.c_uint32]
-    vt.VTIsHardwareDecodeSupported.restype = ctypes.c_bool
-    print(1 if vt.VTIsHardwareDecodeSupported(0x61763031) else 0)
-except Exception:
-    print(0)
+vt = ctypes.CDLL("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox")
+vt.VTIsHardwareDecodeSupported.argtypes = [ctypes.c_uint32]
+vt.VTIsHardwareDecodeSupported.restype = ctypes.c_bool
+print(1 if vt.VTIsHardwareDecodeSupported(0x61763031) else 0)
 ')
 fi
 guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "$video_accel" "$expect_av1" 2>&1 | record

@@ -1439,6 +1439,17 @@ static bool test_av1_syntax_and_dpb(void)
                                           VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
                "reject AV1 large_scale_tile != 0", out);
 
+    bad = desc8;
+    bad.picture_parameter.seq_info_fields.enable_order_hint = 1;
+    bad.picture_parameter.order_hint_bits_minus_1 = 31;
+    bad.picture_parameter.pic_info_fields.frame_type = 1;
+    bad.ref[0] = 9999u;
+    CHECK_GOTO(vt_av1_build_temporal_unit(&bad, 307u,
+                                          av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                          false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                          VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+               "reject AV1 order_hint_bits_minus_1 > 7 without shift UB", out);
+
     /* Regression: use_ref_frame_mvs == 1 when seq_info_fields.ref_frame_mvs == 0
      * must keep seq_state equal across keyframe -> inter and build frame header cleanly. */
     {

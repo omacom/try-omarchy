@@ -192,6 +192,8 @@ finally:
     fi
   elif [[ $expect_av1 == 1 ]]; then
     bad "Mac supports hardware AV1 decode, but guest VA-API does not advertise VAProfileAV1Profile0"
+  elif ((av1_probe_status == 2)); then
+    note "could not query VA-API profiles; skipping VA-API AV1 decode check"
   else
     note "Mac does not support hardware AV1 decode; skipping VA-API AV1 decode check"
   fi

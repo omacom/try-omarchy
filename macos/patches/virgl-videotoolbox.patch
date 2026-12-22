@@ -4440,10 +4440,10 @@ index 0000000..287634d
 +#endif /* VIRGL_VIDEO_VT_SYNTAX_H */
 diff --git a/src/vrend/virgl_video_vt_syntax_av1.c b/src/vrend/virgl_video_vt_syntax_av1.c
 new file mode 100644
-index 0000000..ff24e09
+index 0000000..670533a
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax_av1.c
-@@ -0,0 +1,2078 @@
+@@ -0,0 +1,2084 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -4793,7 +4793,7 @@ index 0000000..ff24e09
 +    int diff;
 +    int m;
 +
-+    if (!enable_order_hint)
++    if (!enable_order_hint || order_hint_bits_minus_1 > 7u)
 +        return 0;
 +    diff = a - b;
 +    m = 1 << order_hint_bits_minus_1;
@@ -5219,7 +5219,9 @@ index 0000000..ff24e09
 +                    if ((pass == 1u || pass == 2u) &&
 +                        !frame_is_intra && s == plan->ref_frame_idx[0])
 +                        continue;
-+                    if ((pass == 0u || pass == 1u) &&
++                    if (pass == 0u && dpb->slots[s].frame_type == AV1_FRAME_KEY)
++                        continue;
++                    if (pass == 1u &&
 +                        (dpb->slots[s].frame_type == AV1_FRAME_KEY ||
 +                         dpb->slots[s].was_golden))
 +                        continue;
@@ -6407,11 +6409,15 @@ index 0000000..ff24e09
 +    size_t tg_leb_len;
 +    size_t total_len;
 +    uint8_t *p;
++    uint16_t max_w = 0;
++    uint16_t max_h = 0;
 +    uint32_t i;
 +
 +    if (!desc || !dpb || !out_buf || !out_len || !out_cap || !out_expect_frame)
 +        return -1;
 +    if (!bitstream || bitstream_len == 0)
++        return -1;
++    if (validate_seq_fields(desc, &max_w, &max_h) != 0)
 +        return -1;
 +    if (desc->picture_parameter.pic_info_fields.large_scale_tile != 0)
 +        return -1;
