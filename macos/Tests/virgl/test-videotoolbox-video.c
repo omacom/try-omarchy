@@ -1757,6 +1757,107 @@ static bool test_av1_syntax_and_dpb(void)
                    dpb.slots[3].vbuf_id == 1108u && dpb.slots[3].order_hint == 68u &&
                    dpb.slots[4].was_golden,
                    "protect previous golden frame over short-term past slot and mark new golden", out);
+
+        vt_av1_dpb_reset(&dpb);
+        {
+            static const uint8_t svt_ohs[VT_AV1_NUM_REF_FRAMES] = {
+                0u, 30u, 32u, 34u, 35u, 38u, 48u, 64u
+            };
+            for (unsigned s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
+                dpb.slots[s].valid = true;
+                dpb.slots[s].vbuf_id = 1200u + s;
+                dpb.slots[s].order_hint = svt_ohs[s];
+                dpb.slots[s].frame_type = (s == 0u) ? 0u : 1u;
+                dpb.slots[s].was_golden = (s == 0u);
+                dpb.slots[s].lru_seq = (uint64_t)(s + 1u);
+                pyr.ref[s] = 1200u + s;
+            }
+            dpb.seq_counter = VT_AV1_NUM_REF_FRAMES;
+        }
+        pyr.picture_parameter.pic_info_fields.show_frame = 0;
+        pyr.picture_parameter.pic_info_fields.showable_frame = 1;
+        pyr.picture_parameter.order_hint = 40;
+        pyr.picture_parameter.primary_ref_frame = 2;
+        pyr.picture_parameter.ref_frame_idx[0] = 2;
+        pyr.picture_parameter.ref_frame_idx[1] = 3;
+        pyr.picture_parameter.ref_frame_idx[2] = 4;
+        pyr.picture_parameter.ref_frame_idx[3] = 2;
+        pyr.picture_parameter.ref_frame_idx[4] = 5;
+        pyr.picture_parameter.ref_frame_idx[5] = 6;
+        pyr.picture_parameter.ref_frame_idx[6] = 7;
+
+        CHECK_GOTO(vt_av1_build_temporal_unit(&pyr, 1208u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "unreferenced keyframe protection frame 35 builds", out);
+        CHECK_GOTO(dpb.slots[0].vbuf_id == 1200u && dpb.slots[0].order_hint == 0u &&
+                   dpb.slots[1].vbuf_id == 1208u && dpb.slots[1].order_hint == 40u,
+                   "evict unreferenced short-term past slot before unreferenced keyframe", out);
+
+        dpb.slots[0].was_golden = false;
+        pyr.ref[1] = 1208u;
+        pyr.picture_parameter.pic_info_fields.show_frame = 1;
+        pyr.picture_parameter.pic_info_fields.showable_frame = 0;
+        pyr.picture_parameter.order_hint = 36;
+        pyr.picture_parameter.primary_ref_frame = 0;
+        pyr.picture_parameter.ref_frame_idx[0] = 4;
+        pyr.picture_parameter.ref_frame_idx[1] = 3;
+        pyr.picture_parameter.ref_frame_idx[2] = 2;
+        pyr.picture_parameter.ref_frame_idx[3] = 0;
+        pyr.picture_parameter.ref_frame_idx[4] = 5;
+        pyr.picture_parameter.ref_frame_idx[5] = 1;
+        pyr.picture_parameter.ref_frame_idx[6] = 6;
+
+        CHECK_GOTO(vt_av1_build_temporal_unit(&pyr, 1209u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "frame 36 referencing preserved keyframe as GOLDEN_FRAME builds", out);
+        CHECK_GOTO(dpb.slots[0].vbuf_id == 1200u && dpb.slots[0].order_hint == 0u &&
+                   dpb.slots[0].was_golden,
+                   "frame 36 resolves GOLDEN_FRAME to preserved keyframe oh=0", out);
+
+        vt_av1_dpb_reset(&dpb);
+        dpb.slots[0].valid = true;
+        dpb.slots[0].vbuf_id = 1300u;
+        dpb.slots[0].order_hint = 48u;
+        dpb.slots[0].frame_type = 1u;
+        dpb.slots[0].lru_seq = 1u;
+        dpb.slots[1].valid = true;
+        dpb.slots[1].vbuf_id = 1301u;
+        dpb.slots[1].order_hint = 0u;
+        dpb.slots[1].frame_type = 0u;
+        dpb.slots[1].lru_seq = 2u;
+        dpb.slots[2].valid = true;
+        dpb.slots[2].vbuf_id = 1302u;
+        dpb.slots[2].order_hint = 32u;
+        dpb.slots[2].frame_type = 1u;
+        dpb.slots[2].lru_seq = 3u;
+        dpb.slots[3].valid = true;
+        dpb.slots[3].vbuf_id = 1303u;
+        dpb.slots[3].order_hint = 40u;
+        dpb.slots[3].frame_type = 1u;
+        dpb.slots[3].lru_seq = 4u;
+        dpb.seq_counter = 4u;
+
+        memset(pyr.ref, 0, sizeof(pyr.ref));
+        pyr.ref[0] = 9999u;
+        pyr.ref[1] = 1301u;
+        pyr.picture_parameter.pic_info_fields.show_frame = 1;
+        pyr.picture_parameter.pic_info_fields.showable_frame = 0;
+        pyr.picture_parameter.order_hint = 36;
+        pyr.picture_parameter.primary_ref_frame = 7;
+        for (unsigned r = 0; r < VT_AV1_REFS_PER_FRAME; r++)
+            pyr.picture_parameter.ref_frame_idx[r] = (r == 3u) ? 0u : 1u;
+
+        CHECK_GOTO(vt_av1_build_temporal_unit(&pyr, 1310u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) == 0,
+                   "DPB-miss fallback frame builds", out);
+        CHECK_GOTO(dpb.slots[2].was_golden && !dpb.slots[0].was_golden && !dpb.slots[1].was_golden,
+                   "DPB-miss fallback selects closest past slot instead of future alt-ref", out);
     }
 
     puts("PASS: AV1 syntax, av1C, DPB, temporal unit synthesis, and untrusted-guest validation");

@@ -3,17 +3,19 @@
 # What only the real VM has, as root in the guest: the Mac on the other side of
 # the virtio ports, VirGL on the Mac's GPU, and the shared folder.
 #
-#   vm-checks.sh USER MAC_TIME_ZONE [SHARE_TOKEN] [VIDEO_ACCEL]
+#   vm-checks.sh USER MAC_TIME_ZONE [SHARE_TOKEN] [VIDEO_ACCEL] [EXPECT_AV1]
 #
 # SHARE_TOKEN: the content of e2e-from-mac.txt in the shared folder; the
 # guest writes e2e-from-guest.txt back. VIDEO_ACCEL: 1 when
-# OMARCHY_QEMU_GPU_VIDEO=1 is enabled. Prints "ok", "FAIL" or "note" lines.
+# OMARCHY_QEMU_GPU_VIDEO=1 is enabled. EXPECT_AV1: 1 when the Mac host
+# supports hardware AV1 decode. Prints "ok", "FAIL" or "note" lines.
 
 set -uo pipefail
 user=$1
 mac_zone=$2
 share_token=${3:-}
 video_accel=${4:-0}
+expect_av1=${5:-0}
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; }
 note() { echo "note $*"; }
@@ -188,10 +190,10 @@ finally:
     else
       note "no AV1 software encoder in ffmpeg; skipping VA-API AV1 decode check"
     fi
-  elif ((av1_probe_status == 1)); then
-    note "VA-API does not advertise VAProfileAV1Profile0 (Mac without hardware AV1 decode)"
+  elif [[ $expect_av1 == 1 ]]; then
+    bad "Mac supports hardware AV1 decode, but guest VA-API does not advertise VAProfileAV1Profile0"
   else
-    note "could not query VA-API profiles; skipping VA-API AV1 decode check"
+    note "Mac does not support hardware AV1 decode; skipping VA-API AV1 decode check"
   fi
 else
   note "hardware video acceleration is off (OMARCHY_QEMU_GPU_VIDEO=0)"

@@ -4440,10 +4440,10 @@ index 0000000..287634d
 +#endif /* VIRGL_VIDEO_VT_SYNTAX_H */
 diff --git a/src/vrend/virgl_video_vt_syntax_av1.c b/src/vrend/virgl_video_vt_syntax_av1.c
 new file mode 100644
-index 0000000..ce5f86c
+index 0000000..ff24e09
 --- /dev/null
 +++ b/src/vrend/virgl_video_vt_syntax_av1.c
-@@ -0,0 +1,2059 @@
+@@ -0,0 +1,2078 @@
 +/**************************************************************************
 + *
 + * Copyright (C) 2026 Omarchy
@@ -5093,6 +5093,25 @@ index 0000000..ce5f86c
 +                    }
 +                }
 +            }
++            if (found < 0 && desc->picture_parameter.seq_info_fields.enable_order_hint) {
++                uint8_t oh_bits_m1 = desc->picture_parameter.order_hint_bits_minus_1;
++                int cur_oh = (int)desc->picture_parameter.order_hint;
++                int best_dist = 0;
++
++                for (s = 0; s < VT_AV1_NUM_REF_FRAMES; s++) {
++                    int dist;
++
++                    if (!dpb->slots[s].valid)
++                        continue;
++                    dist = av1_get_relative_dist(true, oh_bits_m1,
++                                                 (int)dpb->slots[s].order_hint,
++                                                 cur_oh);
++                    if (dist < 0 && (found < 0 || dist > best_dist)) {
++                        best_dist = dist;
++                        found = (int)s;
++                    }
++                }
++            }
 +            if (found < 0 && dpb->slots[guest_slot].valid)
 +                found = (int)guest_slot;
 +            if (found < 0) {
@@ -5200,7 +5219,7 @@ index 0000000..ce5f86c
 +                    if ((pass == 1u || pass == 2u) &&
 +                        !frame_is_intra && s == plan->ref_frame_idx[0])
 +                        continue;
-+                    if (pass == 1u &&
++                    if ((pass == 0u || pass == 1u) &&
 +                        (dpb->slots[s].frame_type == AV1_FRAME_KEY ||
 +                         dpb->slots[s].was_golden))
 +                        continue;
