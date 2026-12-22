@@ -16,6 +16,7 @@ touch_id=${TRY_OMARCHY_TOUCH_ID:-/usr/bin/try-omarchy-touch-id}
 bitwarden=${TRY_OMARCHY_BITWARDEN_EXECUTABLE:-/opt/Bitwarden/bitwarden-app}
 policy_source=${TRY_OMARCHY_BITWARDEN_POLICY_SOURCE:-/usr/share/try-omarchy/com.bitwarden.Bitwarden.policy}
 policy_target=${TRY_OMARCHY_BITWARDEN_POLICY_TARGET:-/etc/polkit-1/actions/com.bitwarden.Bitwarden.policy}
+wants_dir=${TRY_OMARCHY_BITWARDEN_WANTS_DIR:-/etc/systemd/system/multi-user.target.wants}
 action_id=com.bitwarden.Bitwarden.unlock
 as_root() {
   if [[ -n ${TRY_OMARCHY_SUDO-sudo} ]]; then
@@ -37,6 +38,17 @@ enabled() {
   systemctl is-enabled --quiet "$unit" 2>/dev/null
 }
 
+any_enabled() {
+  local link
+  for link in "$wants_dir"/try-omarchy-bitwarden-touch-id@*.service; do
+    [[ -e $link || -L $link ]] || continue
+    if systemctl is-enabled --quiet "$(basename "$link")" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 confirm() {
   gum confirm "$1"
 }
@@ -45,13 +57,24 @@ refresh_menu() {
   omarchy menu refresh >/dev/null 2>&1 || true
 }
 
+reload_polkit_for_action() {
+  as_root systemctl try-reload-or-restart polkit.service
+  if ! pkaction --action-id "$action_id" >/dev/null 2>&1; then
+    as_root systemctl try-restart polkit.service
+  fi
+  if ! pkaction --action-id "$action_id" >/dev/null 2>&1; then
+    echo "Polkit did not register $action_id from $policy_target." >&2
+    exit 1
+  fi
+}
+
 ensure_polkit_policy() {
   if pkaction --action-id "$action_id" >/dev/null 2>&1; then
     return
   fi
   if [[ -e $policy_target || -L $policy_target ]]; then
     if [[ ! -L $policy_target && -f $policy_target ]] && cmp -s "$policy_source" "$policy_target"; then
-      as_root systemctl try-reload-or-restart polkit.service
+      reload_polkit_for_action
       return
     fi
     echo "Existing polkit policy at $policy_target does not register $action_id; leaving it unchanged." >&2
@@ -59,18 +82,26 @@ ensure_polkit_policy() {
   fi
   as_root install -d -m 0755 "$(dirname "$policy_target")"
   as_root install -m 0644 "$policy_source" "$policy_target"
-  as_root systemctl try-reload-or-restart polkit.service
+  reload_polkit_for_action
 }
 
 remove_polkit_policy() {
+  if any_enabled; then
+    return
+  fi
   if [[ ! -L $policy_target && -f $policy_target ]] && cmp -s "$policy_source" "$policy_target"; then
     as_root rm -f "$policy_target"
     as_root systemctl try-reload-or-restart polkit.service
+    if pkaction --action-id "$action_id" >/dev/null 2>&1 &&
+      [[ ! -f /usr/share/polkit-1/actions/com.bitwarden.Bitwarden.policy ]]; then
+      as_root systemctl try-restart polkit.service
+    fi
   fi
 }
 
 enable_unlock() {
   if enabled; then
+    ensure_polkit_policy
     echo "Touch ID unlock is already enabled for Bitwarden."
     return
   fi

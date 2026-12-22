@@ -2717,7 +2717,8 @@ class OnePassword(unittest.TestCase):
             subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-59 0.1.0-58', "bash",
                             str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
             calls = log.read_text().splitlines()
-            restart = "try-restart try-omarchy-onepassword-touch-id@*.service try-omarchy-bitwarden-touch-id@*.service"
+            restart = ("try-restart --no-block try-omarchy-onepassword-touch-id@*.service "
+                       "try-omarchy-bitwarden-touch-id@*.service")
             self.assertIn("daemon-reload", calls)
             self.assertIn(restart, calls)
             self.assertLess(calls.index("daemon-reload"), calls.index(restart))
@@ -2746,20 +2747,39 @@ class Bitwarden(unittest.TestCase):
         self.touch_id.chmod(0o755)
         self.policy_source = FILES / "usr/share/try-omarchy/com.bitwarden.Bitwarden.policy"
         self.policy_target = self.tmp / "etc/polkit-1/actions/com.bitwarden.Bitwarden.policy"
-        self.enabled_flag = self.tmp / "enabled"
+        self.wants_dir = self.tmp / "wants"
+        self.wants_dir.mkdir()
         self.pkaction_present = self.tmp / "pkaction-present"
+        self.polkit_reloaded = self.tmp / "polkit-reloaded"
+        self.polkit_restarted = self.tmp / "polkit-restarted"
         (self.bin / "gum").write_text("#!/bin/bash\nexit 0\n")
         (self.bin / "omarchy").write_text("#!/bin/bash\nexit 0\n")
-        (self.bin / "pkaction").write_text(f'#!/bin/bash\n[[ -e "{self.pkaction_present}" ]]\n')
+        (self.bin / "pkaction").write_text(f'''#!/bin/bash
+[[ -e "{self.pkaction_present}" ]] && exit 0
+[[ ${"{PKACTION_BROKEN:-0}"} == 1 ]] && exit 1
+if [[ ${"{PKACTION_NEEDS_RESTART:-0}"} == 1 ]]; then
+  [[ -e "{self.polkit_restarted}" ]] || exit 1
+else
+  [[ -e "{self.polkit_reloaded}" || -e "{self.polkit_restarted}" ]] || exit 1
+fi
+[[ -f "{self.policy_target}" ]] && grep -Fq "<action id=\\"$2\\">" "{self.policy_target}"
+''')
         (self.bin / "systemctl").write_text(f'''#!/bin/bash
+for unit in "$@"; do :; done
 if [[ $1 == is-enabled ]]; then
-  [[ -e "{self.enabled_flag}" ]]
+  [[ -e "{self.wants_dir}/$unit" ]]
   exit $?
 fi
 printf 'systemctl %s\\n' "$*" >>"{self.log}"
 case $1 in
-  enable) touch "{self.enabled_flag}" ;;
-  disable) rm -f "{self.enabled_flag}" ;;
+  enable) touch "{self.wants_dir}/$unit" ;;
+  disable) rm -f "{self.wants_dir}/$unit" ;;
+  try-reload-or-restart)
+    if [[ -f "{self.policy_target}" ]]; then touch "{self.polkit_reloaded}"; else rm -f "{self.polkit_reloaded}"; fi
+    ;;
+  try-restart)
+    if [[ -f "{self.policy_target}" ]]; then touch "{self.polkit_restarted}"; else rm -f "{self.polkit_restarted}" "{self.polkit_reloaded}"; fi
+    ;;
 esac
 ''')
         for tool in self.bin.iterdir():
@@ -2772,6 +2792,7 @@ esac
             "TRY_OMARCHY_TOUCH_ID": str(self.touch_id),
             "TRY_OMARCHY_BITWARDEN_POLICY_SOURCE": str(self.policy_source),
             "TRY_OMARCHY_BITWARDEN_POLICY_TARGET": str(self.policy_target),
+            "TRY_OMARCHY_BITWARDEN_WANTS_DIR": str(self.wants_dir),
             "TRY_OMARCHY_SUDO": "",
         }
 
@@ -2791,6 +2812,7 @@ esac
         result = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env)
         self.assertTrue(self.policy_target.is_file())
         self.assertEqual(self.policy_target.read_text(), self.policy_source.read_text())
+        run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock", env=self.env)
         self.assertEqual(self.log.read_text().splitlines(), [
             "systemctl try-reload-or-restart polkit.service",
             "systemctl enable --now try-omarchy-bitwarden-touch-id@test.service",
@@ -2803,10 +2825,50 @@ esac
 
         run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
         self.assertFalse(self.policy_target.exists())
+        self.assertNotEqual(
+            run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock",
+                env=self.env, check=False).returncode,
+            0,
+        )
         self.assertEqual(self.log.read_text().splitlines()[-2:], [
             "systemctl disable --now try-omarchy-bitwarden-touch-id@test.service",
             "systemctl try-reload-or-restart polkit.service",
         ])
+
+    def test_keeps_shared_policy_while_another_user_remains_enabled_and_repairs_missing_policy(self):
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=self.env)
+        other_env = {**self.env, "TRY_OMARCHY_BITWARDEN_USER": "other"}
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=other_env)
+        self.assertTrue(self.policy_target.is_file())
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.assertTrue(self.policy_target.is_file())
+        run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock", env=other_env)
+
+        self.policy_target.unlink()
+        self.polkit_reloaded.unlink(missing_ok=True)
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable", env=other_env)
+        self.assertTrue(self.policy_target.is_file())
+        run(self.bin / "pkaction", "--action-id", "com.bitwarden.Bitwarden.unlock", env=other_env)
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=other_env)
+        self.assertFalse(self.policy_target.exists())
+
+    def test_restarts_polkit_when_reload_does_not_register_and_fails_when_unregistered(self):
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+            env={**self.env, "PKACTION_NEEDS_RESTART": "1"})
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "systemctl try-reload-or-restart polkit.service",
+            "systemctl try-restart polkit.service",
+            "systemctl enable --now try-omarchy-bitwarden-touch-id@test.service",
+        ])
+
+        run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
+        self.log.write_text("")
+        failed = run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "enable",
+                     env={**self.env, "PKACTION_BROKEN": "1"}, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse((self.wants_dir / "try-omarchy-bitwarden-touch-id@test.service").exists())
 
     def test_skips_policy_when_already_registered_and_keeps_user_edited_policy(self):
         self.pkaction_present.touch()
@@ -2834,7 +2896,7 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(self.policy_target.is_symlink())
 
-        self.enabled_flag.touch()
+        (self.wants_dir / "try-omarchy-bitwarden-touch-id@test.service").touch()
         run(FILES / "usr/bin/try-omarchy-bitwarden-touch-id", "disable", env=self.env)
         self.assertTrue(self.policy_target.is_symlink())
 
