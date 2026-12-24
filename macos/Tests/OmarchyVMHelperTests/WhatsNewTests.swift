@@ -6,7 +6,7 @@ import Testing
 struct WhatsNewTests {
     @Test("shows once per version, and only to someone who already has a VM")
     func dueOncePerVersionAfterAnUpdate() {
-        let older = AppReleaseVersion("1.4.0")!
+        let older = AppReleaseVersion("1.5.0")!
         let newer = AppReleaseVersion("9.0.0")!
 
         #expect(WhatsNew.isDue(seen: nil, hasExistingVM: true))

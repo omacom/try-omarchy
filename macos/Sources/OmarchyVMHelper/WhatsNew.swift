@@ -6,7 +6,6 @@ import SwiftUI
 /// try it from there. See docs/releasing.md.
 enum WhatsNew {
     enum Setting {
-        case allDisplays
         case videoAcceleration
     }
 

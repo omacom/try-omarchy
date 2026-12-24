@@ -584,23 +584,14 @@ private struct WhatsNewSheet: View {
                 Section {
                     ForEach(WhatsNew.items) { item in
                         SettingRow(icon: SettingIcon(item.symbol, item.color), title: item.title,
-                                   badge: item.badge, detail: [detail(for: item)], detailLineLimit: nil) {
-                            switch item.setting {
-                            case .allDisplays:
-                                LauncherSwitch(
-                                    "All Displays",
-                                    isOn: state.immersive && state.usesAllDisplays,
-                                    set: actions.setUsesAllDisplays
-                                )
-                            case .videoAcceleration:
+                                   badge: item.badge, detail: [item.detail], detailLineLimit: nil) {
+                            if item.setting == .videoAcceleration {
                                 LauncherSwitch(
                                     "Video Acceleration",
                                     isOn: state.videoAcceleration,
                                     set: actions.setVideoAcceleration
                                 )
                                 .disabled(!state.settingsEnabled)
-                            case nil:
-                                EmptyView()
                             }
                         }
                     }
@@ -623,15 +614,6 @@ private struct WhatsNewSheet: View {
             .padding(.bottom, 20)
         }
         .frame(width: 520)
-    }
-
-    private func detail(for item: WhatsNew.Item) -> String {
-        guard item.setting == .allDisplays else { return item.detail }
-        if state.immersive, state.usesAllDisplays, !state.displaysHaveSeparateSpaces {
-            return StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: false)
-        }
-        guard !state.immersive else { return item.detail }
-        return item.detail + " Turning it on also turns on Immersive Mode."
     }
 }
 
