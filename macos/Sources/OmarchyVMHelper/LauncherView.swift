@@ -584,13 +584,14 @@ private struct WhatsNewSheet: View {
                 Section {
                     ForEach(WhatsNew.items) { item in
                         SettingRow(icon: SettingIcon(item.symbol, item.color), title: item.title,
-                                   detail: [detail(for: item)]) {
-                            if item.setting == .allDisplays {
+                                   badge: item.badge, detail: [item.detail], detailLineLimit: nil) {
+                            if item.setting == .videoAcceleration {
                                 LauncherSwitch(
-                                    "All Displays",
-                                    isOn: state.immersive && state.usesAllDisplays,
-                                    set: actions.setUsesAllDisplays
+                                    "Video Acceleration",
+                                    isOn: state.videoAcceleration,
+                                    set: actions.setVideoAcceleration
                                 )
+                                .disabled(!state.settingsEnabled)
                             }
                         }
                     }
@@ -613,15 +614,6 @@ private struct WhatsNewSheet: View {
             .padding(.bottom, 20)
         }
         .frame(width: 520)
-    }
-
-    private func detail(for item: WhatsNew.Item) -> String {
-        guard item.setting == .allDisplays else { return item.detail }
-        if state.immersive, state.usesAllDisplays, !state.displaysHaveSeparateSpaces {
-            return StartMenuPresentation.displaysDetail(isEnabled: true, displaysHaveSeparateSpaces: false)
-        }
-        guard !state.immersive else { return item.detail }
-        return item.detail + " Turning it on also turns on Immersive Mode."
     }
 }
 
