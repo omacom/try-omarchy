@@ -36,10 +36,6 @@ runtime and measured each on an M4 Max:
   ~21 ms at 48 kHz stereo) so normal frame jitter and `hda_timer_sync_adjust`
   refills pass unharmed while debt beyond a long stall is forgiven and QEMU's
   ring covers it. Codec property `pace` (default on).
-- `virgl-videotoolbox-async-decode.patch`: when beta hardware video
-  acceleration is enabled, VideoToolbox frame decoding runs on a per-codec
-  serial queue instead of blocking QEMU's main loop and BQL, so 1 ms audio
-  timers keep running while one or more hardware video streams play.
 - `qemu-sdl-audio-capture-thread.patch` and
   `qemu-sdl-audio-playback-thread.patch`: SDL opens, switches and closes the
   Mac's recording and playback devices on threads of their own. Before, a
@@ -49,6 +45,8 @@ runtime and measured each on an M4 Max:
   The guest now gets silence until the device opens, or plays to nobody if it
   never does; QEMU's log says "Try Omarchy: sound: the Mac's audio device
   does not answer" and "... works again".
+
+Try Omarchy also applies `virgl-videotoolbox-async-decode.patch` to `virglrenderer`: when beta hardware video acceleration is enabled, VideoToolbox frame decoding runs on a per-session serial GCD queue instead of blocking QEMU's main loop and BQL during `END_FRAME`. Decoding still waits synchronously (bounded to 1 s per frame) if the guest draws from, copies, encodes, or reuses a target texture before its decode finishes, or if a session reaches its queued-frame bound. Set `TRYOMARCHY_VIDEO_DECODE_SYNC=1` to restore synchronous decoding for diagnostics.
 
 In the guest, the `try-omarchy` package starts RTKit with `--no-canary`.
 RTKit's watchdog takes any 10 s in which the VM did not run while its clock

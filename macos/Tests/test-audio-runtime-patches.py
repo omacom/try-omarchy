@@ -128,6 +128,7 @@ typedef struct {
     int64_t budget;
 } HDAAudioStream;
 
+static int64_t test_bps = 48000 * 4;
 static int64_t forgiven_events = 0;
 static int64_t forgiven_bytes = 0;
 
@@ -139,7 +140,7 @@ static inline int64_t muldiv64(int64_t a, int64_t b, int64_t c)
 static inline int64_t hda_bytes_per_second(HDAAudioStream *st)
 {
     (void)st;
-    return 48000 * 4;
+    return test_bps;
 }
 
 static void trace_hda_audio_pace_forgive(const char *name, int64_t excess)
@@ -151,12 +152,14 @@ static void trace_hda_audio_pace_forgive(const char *name, int64_t excess)
 
 """ + pace_impl + """
 
-int main(void)
+static void run_rate_checks(int64_t bps)
 {
     Node node = { "out" };
     HDAAudioState state = { .pace = true };
     HDAAudioStream st = { .node = &node, .state = &state, .run_ns = 0, .buft_start = 0 };
-    int64_t bps = hda_bytes_per_second(&st);
+    test_bps = bps;
+    forgiven_events = 0;
+    forgiven_bytes = 0;
 
     /* Prime past HDA_PACE_PRIME (250 ms). */
     int64_t t = 250 * SCALE_MS;
@@ -176,19 +179,59 @@ int main(void)
     }
     assert(forgiven_events == 0);
 
-    /* A half-ring refill pull (B_SIZE / 2) from hda_timer_sync_adjust must not be forgiven back. */
-    int64_t pull = B_SIZE / 2;
-    int64_t got = hda_audio_output_pace(&st, t, st.wpos + pull, pull);
-    assert(forgiven_events == 0);
-    assert(got <= B_SIZE / 2);
-
-    /* A long 80 ms stall must still cap the burst at B_SIZE / 2 and forgive the excess. */
-    t += 80 * SCALE_MS;
+    /* Combined 15 ms jitter + 4 ms hda_timer_sync_adjust pull fits within half-ring burst. */
+    st.buft_start -= 4 * SCALE_MS;
+    t += 15 * SCALE_MS;
     int64_t wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
+    int64_t to_transfer = wanted - st.wpos;
+    assert(to_transfer <= B_SIZE / 2);
+    int64_t got = hda_audio_output_pace(&st, t, wanted, to_transfer);
+    assert(got == to_transfer);
+    assert(forgiven_events == 0);
+    /* Partial backend consumption leaves the remainder available on the next tick. */
+    int64_t half = (got / 2) & -4;
+    st.wpos += half;
+    st.budget -= half;
+    got = hda_audio_output_pace(&st, t, wanted, wanted - st.wpos);
+    assert(got == wanted - st.wpos);
+    assert(forgiven_events == 0);
+    st.wpos += got;
+    st.budget -= got;
+
+    /* A long 80 ms stall caps the burst at B_SIZE / 2 and forgives the excess. */
+    t += 80 * SCALE_MS;
+    wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
     got = hda_audio_output_pace(&st, t, wanted, MIN(B_SIZE, wanted - st.wpos));
     assert(got == B_SIZE / 2);
     assert(forgiven_events == 1);
     assert(forgiven_bytes > 0);
+    st.wpos += got;
+    st.budget -= got;
+
+    /* Simulated 1 s Mac sleep/wake caps cleanly and resumes normal 10 ms ticks without extra forgives. */
+    t += 1000 * SCALE_MS;
+    wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
+    got = hda_audio_output_pace(&st, t, wanted, MIN(B_SIZE, wanted - st.wpos));
+    assert(got == B_SIZE / 2);
+    assert(forgiven_events == 2);
+    st.wpos += got;
+    st.budget -= got;
+    for (int i = 0; i < 10; i++) {
+        t += 10 * SCALE_MS;
+        wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
+        to_transfer = wanted - st.wpos;
+        got = hda_audio_output_pace(&st, t, wanted, to_transfer);
+        assert(got == to_transfer);
+        st.wpos += got;
+        st.budget -= got;
+    }
+    assert(forgiven_events == 2);
+}
+
+int main(void)
+{
+    run_rate_checks(48000 * 4);
+    run_rate_checks(44100 * 4);
     return 0;
 }
 """,
