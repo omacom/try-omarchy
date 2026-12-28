@@ -17,11 +17,13 @@ draws, clears, compute dispatches, blits, copies, transfers, cursor/scanout
 reads, encode uploads, and target/plane reuse flush pending pictures before
 touching them. Drain completed pictures in vrend_renderer_poll() /
 vrend_renderer_check_fences(), track per-upload GLsync completion in the
-issuing GL context while preserving original guest fences, tear down sessions
-asynchronously on their serial queue without blocking QEMU's main loop, bound
-retained worker jobs both per session and globally across detached runners
-with monotonic deadlines, preserve indexed GL color masks and conditional
-rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
+issuing GL context (issuing GPU-side glWaitSync on cross-context texture use
+and preserving original guest fences, while skipping upload sync allocation
+in synchronous diagnostic mode), tear down sessions asynchronously on their
+serial queue without blocking QEMU's main loop, bound retained worker jobs
+both per session and globally across detached runners with monotonic
+deadlines, preserve indexed GL color masks and conditional rendering state,
+and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 
 --- a/src/vrend/virgl_video.h
 +++ b/src/vrend/virgl_video.h
@@ -363,7 +365,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    uint64_t seq;
 +
 +    pthread_mutex_lock(&vt_async_mtx);
-+    seq = vt_retiring_seq ? vt_retiring_seq : vt_decode_seq_gen;
++    seq = vt_retiring_seq;
 +    pthread_mutex_unlock(&vt_async_mtx);
 +    return seq;
 +}
@@ -978,25 +980,29 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
          return -1;
 --- a/src/vrend/vrend_video.h
 +++ b/src/vrend/vrend_video.h
-@@ -92,4 +92,15 @@
+@@ -92,4 +92,19 @@
                            uint32_t cdc_handle,
                            uint32_t tgt_handle);
  
 +struct vrend_resource;
 +extern unsigned vrend_video_pending_total;
-+bool vrend_video_has_pending_work(void);
++extern unsigned vrend_video_upload_sync_count;
++static inline bool vrend_video_has_pending_work(void)
++{
++    return vrend_video_pending_total > 0 || vrend_video_upload_sync_count > 0;
++}
 +void vrend_video_decode_poll(void);
 +uint64_t vrend_video_decode_seq(void);
 +bool vrend_video_decode_done(uint64_t seq);
 +bool vrend_video_uploads_done(uint64_t seq);
 +void vrend_video_uploads_wait(uint64_t seq);
 +bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms);
-+void vrend_video_finish_pending(const struct vrend_resource *res);
++void vrend_video_finish_pending(struct vrend_resource *res);
 +
  #endif /* VREND_VIDEO_H */
 --- a/src/vrend/vrend_video.c
 +++ b/src/vrend/vrend_video.c
-@@ -120,8 +120,55 @@
+@@ -120,7 +120,127 @@
  
      uint32_t num_planes;
      struct vrend_video_plane planes[3];
@@ -1005,14 +1011,16 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    struct vrend_resource *pending_res[3];
 +#endif
  };
- 
++
 +unsigned vrend_video_pending_total = 0;
++unsigned vrend_video_upload_sync_count = 0;
 +
 +#ifdef __APPLE__
 +struct vrend_video_upload_sync {
 +    struct list_head head;
 +    uint64_t seq;
 +    GLsync sync;
++    CGLContextObj cgl_ctx;
 +};
 +
 +static struct list_head vrend_video_upload_syncs = {
@@ -1020,11 +1028,39 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    &vrend_video_upload_syncs,
 +};
 +
-+static void vrend_video_record_upload_sync(void)
++static struct vrend_resource *vrend_video_decode_plane_res(
++        struct vrend_video_buffer *buf, unsigned idx);
++
++static void vrend_video_prune_signaled_syncs(void)
 +{
-+    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        if (!entry->sync || glClientWaitSync(entry->sync, 0, 0) != GL_TIMEOUT_EXPIRED) {
++            if (entry->sync) {
++                glDeleteSync(entry->sync);
++                entry->sync = NULL;
++            }
++            list_del(&entry->head);
++            if (vrend_video_upload_sync_count > 0)
++                vrend_video_upload_sync_count--;
++            free(entry);
++        }
++    }
++}
++
++static void vrend_video_record_upload_sync(struct vrend_video_buffer *buf,
++                                           CGLContextObj cgl_ctx)
++{
++    uint64_t seq = virgl_video_decode_retiring_seq();
++    GLsync sync;
 +    struct vrend_video_upload_sync *entry;
 +
++    if (!seq)
++        return;
++
++    vrend_video_prune_signaled_syncs();
++
++    sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 +    if (!sync)
 +        return;
 +    entry = calloc(1, sizeof(*entry));
@@ -1032,9 +1068,51 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +        glDeleteSync(sync);
 +        return;
 +    }
-+    entry->seq = virgl_video_decode_retiring_seq();
++    entry->seq = seq;
 +    entry->sync = sync;
++    entry->cgl_ctx = cgl_ctx;
 +    list_addtail(&entry->head, &vrend_video_upload_syncs);
++    vrend_video_upload_sync_count++;
++
++    if (buf) {
++        for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++) {
++            struct vrend_resource *res = vrend_video_decode_plane_res(buf, i);
++            if (res)
++                res->video_upload_seq = seq;
++        }
++    }
++}
++
++static void vrend_video_wait_upload_sync(struct vrend_resource *res,
++                                         CGLContextObj cur_ctx)
++{
++    bool found = false;
++
++    if (!res || !res->video_upload_seq || !cur_ctx)
++        return;
++
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        if (entry->seq != res->video_upload_seq)
++            continue;
++        found = true;
++        if (entry->sync) {
++            if (glClientWaitSync(entry->sync, 0, 0) != GL_TIMEOUT_EXPIRED) {
++                glDeleteSync(entry->sync);
++                entry->sync = NULL;
++                list_del(&entry->head);
++                if (vrend_video_upload_sync_count > 0)
++                    vrend_video_upload_sync_count--;
++                free(entry);
++                res->video_upload_seq = 0;
++            } else if (entry->cgl_ctx && entry->cgl_ctx != cur_ctx) {
++                glWaitSync(entry->sync, 0, GL_TIMEOUT_IGNORED);
++            }
++        }
++        break;
++    }
++    if (!found)
++        res->video_upload_seq = 0;
 +}
 +
 +static void vrend_video_clear_upload_syncs(void)
@@ -1042,17 +1120,17 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
 +                             &vrend_video_upload_syncs, head) {
 +        list_del(&entry->head);
-+        if (entry->sync)
++        if (entry->sync && CGLGetCurrentContext())
 +            glDeleteSync(entry->sync);
 +        free(entry);
 +    }
++    vrend_video_upload_sync_count = 0;
 +}
 +#endif
-+
+ 
  static struct vrend_video_codec *vrend_video_codec(
          struct virgl_video_codec *codec)
- {
-@@ -343,18 +390,18 @@
+@@ -343,18 +463,18 @@
      glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &st->tex_rect);
      st->scissor = glIsEnabled(GL_SCISSOR_TEST);
      st->srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
@@ -1075,7 +1153,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      if (st->srgb)
          glEnable(GL_FRAMEBUFFER_SRGB);
      if (st->scissor)
-@@ -382,6 +429,19 @@
+@@ -382,6 +502,19 @@
          *gl_type = is_16bit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
          *bytes_per_texel = is_16bit ? 4u : 2u;
      }
@@ -1095,7 +1173,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  }
  
  static void upload_iosurface_uv_to_planar(struct vrend_video_buffer *buf,
-@@ -398,10 +458,8 @@
+@@ -398,10 +531,8 @@
          io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
          return;
  
@@ -1108,11 +1186,13 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
      save_apple_unpack_state(&ps);
  
-@@ -623,13 +681,12 @@
+@@ -623,13 +754,14 @@
                        dmabuf->format == PIPE_FORMAT_YV12));
      direct_planes = is_3plane_420 ? 1u : 2u;
      save_apple_gl_state(&st);
 +    vrend_video_pause_render_condition(true);
++    for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++)
++        vrend_video_wait_upload_sync(vrend_video_decode_plane_res(buf, i), cgl_ctx);
      glGenFramebuffers(2, fbos);
  
      for (unsigned i = 0; i < direct_planes && i < io_planes &&
@@ -1124,17 +1204,17 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
          GLenum internal_fmt, gl_fmt, gl_type;
          size_t bytes_per_texel, io_w, io_h;
          GLint copy_w, copy_h;
-@@ -707,7 +764,9 @@
+@@ -707,7 +839,9 @@
  
      if (fbos[0] || fbos[1])
          glDeleteFramebuffers(2, fbos);
 +    vrend_video_pause_render_condition(false);
      restore_apple_gl_state(&st);
-+    vrend_video_record_upload_sync();
++    vrend_video_record_upload_sync(buf, cgl_ctx);
      glFlush();
      return 0;
  }
-@@ -821,6 +880,7 @@
+@@ -821,6 +955,7 @@
          return -1;
  
      save_apple_gl_state(&st);
@@ -1142,7 +1222,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      glGenFramebuffers(2, fbos);
  
      for (unsigned i = 0; i < direct_planes; i++) {
-@@ -919,6 +979,7 @@
+@@ -919,6 +1054,7 @@
  
      if (fbos[0] || fbos[1])
          glDeleteFramebuffers(2, fbos);
@@ -1150,7 +1230,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      restore_apple_gl_state(&st);
      if (!ok)
          return -1;
-@@ -1060,10 +1121,166 @@
+@@ -1060,10 +1196,169 @@
  
      (void)codec;
  
@@ -1171,17 +1251,17 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +            return true;
 +    }
 +    return false;
- }
- 
++}
++
 +static bool target_is_buffer(struct virgl_video_buffer *target, void *arg)
 +{
 +    return vrend_video_buffer(target) == arg;
 +}
- 
++
 +static void vrend_video_finish_buffer_and_planes(struct vrend_video_context *ctx,
 +                                                 struct vrend_video_buffer *buf)
 +{
-+    if (!buf || vrend_video_pending_total == 0)
++    if (!buf || !vrend_video_has_pending_work())
 +        return;
 +    if (buf->pending_jobs > 0)
 +        virgl_video_decode_finish(target_is_buffer, buf);
@@ -1189,18 +1269,18 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +        for (unsigned i = 0; i < buf->num_planes; i++) {
 +            struct vrend_resource *res =
 +                vrend_renderer_ctx_res_lookup(ctx->ctx, buf->planes[i].res_handle);
-+            if (res && res->video_pending > 0)
++            if (res && (res->video_pending > 0 || res->video_upload_seq > 0))
 +                vrend_video_finish_pending(res);
 +        }
 +    }
-+}
-+
+ }
+ 
 +static void vrend_video_decode_pending(struct virgl_video_codec *codec,
 +                                       struct virgl_video_buffer *target,
 +                                       bool pending)
 +{
 +    struct vrend_video_buffer *buf = vrend_video_buffer(target);
-+
+ 
 +    (void)codec;
 +    if (!buf)
 +        return;
@@ -1231,14 +1311,11 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    }
 +}
 +
-+bool vrend_video_has_pending_work(void)
-+{
-+    return vrend_video_pending_total > 0 || !list_is_empty(&vrend_video_upload_syncs);
-+}
-+
 +void vrend_video_decode_poll(void)
 +{
 +    virgl_video_decode_poll();
++    if (vrend_video_upload_sync_count > 0 && CGLGetCurrentContext())
++        vrend_video_prune_signaled_syncs();
 +}
 +
 +uint64_t vrend_video_decode_seq(void)
@@ -1267,6 +1344,8 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +            entry->sync = NULL;
 +        }
 +        list_del(&entry->head);
++        if (vrend_video_upload_sync_count > 0)
++            vrend_video_upload_sync_count--;
 +        free(entry);
 +    }
 +    return true;
@@ -1287,6 +1366,8 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +            entry->sync = NULL;
 +        }
 +        list_del(&entry->head);
++        if (vrend_video_upload_sync_count > 0)
++            vrend_video_upload_sync_count--;
 +        free(entry);
 +    }
 +}
@@ -1296,28 +1377,30 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    return virgl_video_decode_wait(seq, timeout_ms);
 +}
 +
-+void vrend_video_finish_pending(const struct vrend_resource *res)
++void vrend_video_finish_pending(struct vrend_resource *res)
 +{
-+    if (!res || !res->video_pending)
++    if (!res)
 +        return;
-+    virgl_video_decode_finish(target_has_plane, (void *)res);
++    if (res->video_pending)
++        virgl_video_decode_finish(target_has_plane, res);
++    if (res->video_upload_seq)
++        vrend_video_wait_upload_sync(res, CGLGetCurrentContext());
 +}
 +#else
-+bool vrend_video_has_pending_work(void) { return false; }
 +void vrend_video_decode_poll(void) {}
 +uint64_t vrend_video_decode_seq(void) { return 0; }
 +bool vrend_video_decode_done(uint64_t seq) { (void)seq; return true; }
 +bool vrend_video_uploads_done(uint64_t seq) { (void)seq; return true; }
 +void vrend_video_uploads_wait(uint64_t seq) { (void)seq; }
 +bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms) { (void)seq; (void)timeout_ms; return true; }
-+void vrend_video_finish_pending(const struct vrend_resource *res) { (void)res; }
++void vrend_video_finish_pending(struct vrend_resource *res) { (void)res; }
 +#endif
 +
 +
  static void vrend_video_enocde_upload_picture(
                                  struct virgl_video_codec *codec,
                                  const struct virgl_video_dma_buf *dmabuf)
-@@ -1343,6 +1560,9 @@
+@@ -1343,6 +1638,9 @@
  
  static struct virgl_video_callbacks video_callbacks = {
      .decode_completed           = vrend_video_decode_completed,
@@ -1327,7 +1410,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      .encode_upload_picture      = vrend_video_enocde_upload_picture,
      .encode_completed           = vrend_video_encode_completed,
  };
-@@ -1360,6 +1580,9 @@
+@@ -1360,6 +1658,9 @@
  void vrend_video_fini(void)
  {
      virgl_video_destroy();
@@ -1337,18 +1420,18 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  }
  
  int vrend_video_fill_caps(union virgl_caps *caps)
-@@ -1898,6 +2121,10 @@
-     cdc->feed_handle = feed_handle;
+@@ -1899,6 +2200,10 @@
      cdc->dest_handle = dest_handle;
      cdc->has_encode_handles = true;
-+
+ 
 +#ifdef __APPLE__
 +    vrend_video_finish_buffer_and_planes(ctx, src);
 +#endif
- 
++
      int ret = virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
      if (ret != 0) {
-@@ -1920,6 +2147,10 @@
+         cdc->feed_handle = 0;
+@@ -1920,6 +2225,10 @@
      if (!cdc || !tgt)
          return -1;
  
@@ -1361,15 +1444,16 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
-@@ -122,6 +122,7 @@
+@@ -122,6 +122,8 @@
     struct list_head head;
     bool is_imported;
     bool bgra_swizzled;
 +   uint32_t video_pending;
++   uint64_t video_upload_seq;
  };
  
  #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
-@@ -650,6 +651,7 @@
+@@ -650,6 +652,7 @@
  void vrend_context_emit_string_marker(struct vrend_context *ctx, GLsizei length, const char * message);
  
  struct vrend_video_context *vrend_context_get_video_ctx(struct vrend_context *ctx);
@@ -1387,89 +1471,95 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
     union {
        GLsync glsyncobj;
-@@ -4918,6 +4919,16 @@
+@@ -4894,6 +4895,17 @@
+ 
     if (ctx->ctx_switch_pending)
        vrend_finish_context_switch(ctx);
- 
++
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
++   if (unlikely(vrend_video_has_pending_work())) {
 +      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
 +         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture &&
-+             sub_ctx->surf[i]->texture->video_pending)
++             (sub_ctx->surf[i]->texture->video_pending ||
++              sub_ctx->surf[i]->texture->video_upload_seq))
 +            vrend_video_finish_pending(sub_ctx->surf[i]->texture);
 +      }
 +   }
 +#endif
-+
+ 
     vrend_update_frontface_state(sub_ctx);
     if (sub_ctx->stencil_state_dirty)
-       vrend_update_stencil_state(sub_ctx);
-@@ -4986,6 +4997,11 @@
+@@ -4962,6 +4974,12 @@
+    if (!has_feature(feat_clear_texture)) {
        return EINVAL;
     }
- 
++
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total && res->video_pending))
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
 +      vrend_video_finish_pending(res);
 +#endif
-+
+ 
     /* 32-bit BGRA resources are always reordered to RGBA ordering before
      * submission to the host driver. Reorder red/blue color bytes in
-     * the clear color to match. */
-@@ -5039,6 +5055,12 @@
+@@ -5015,6 +5033,12 @@
+                                  surf->format);
        return;
     }
- 
++
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total && surf->texture &&
-+                surf->texture->video_pending))
++   if (unlikely(vrend_video_has_pending_work() && surf->texture &&
++                (surf->texture->video_pending || surf->texture->video_upload_seq)))
 +      vrend_video_finish_pending(surf->texture);
 +#endif
-+
+ 
     if (render_condition_enabled == false)
        vrend_pause_render_condition(ctx, true);
- 
-@@ -6056,6 +6078,16 @@
- 
+@@ -6034,6 +6058,17 @@
     if (ctx->ctx_switch_pending)
        vrend_finish_context_switch(ctx);
-+
+ 
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
++   if (unlikely(vrend_video_has_pending_work())) {
 +      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
 +         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture &&
-+             sub_ctx->surf[i]->texture->video_pending)
++             (sub_ctx->surf[i]->texture->video_pending ||
++              sub_ctx->surf[i]->texture->video_upload_seq))
 +            vrend_video_finish_pending(sub_ctx->surf[i]->texture);
 +      }
 +   }
 +#endif
- 
++
     vrend_update_frontface_state(sub_ctx);
     if (ctx->sub->stencil_state_dirty)
-@@ -6113,6 +6145,31 @@
+       vrend_update_stencil_state(sub_ctx);
+@@ -6090,6 +6125,34 @@
        }
     }
  
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
++   if (unlikely(vrend_video_has_pending_work())) {
 +      for (int s = PIPE_SHADER_VERTEX; s < PIPE_SHADER_COMPUTE; s++) {
 +         struct vrend_shader_view *sv = &sub_ctx->views[s];
 +         for (int i = 0; i < sv->max_num_views; i++) {
 +            if (sv->views[i] && sv->views[i]->texture &&
-+                sv->views[i]->texture->video_pending)
++                (sv->views[i]->texture->video_pending ||
++                 sv->views[i]->texture->video_upload_seq))
 +               vrend_video_finish_pending(sv->views[i]->texture);
 +         }
 +         uint32_t mask = sub_ctx->images_used_mask[s];
 +         while (mask) {
 +            int i = u_bit_scan(&mask);
 +            if (sub_ctx->image_views[s][i].texture &&
-+                sub_ctx->image_views[s][i].texture->video_pending)
++                (sub_ctx->image_views[s][i].texture->video_pending ||
++                 sub_ctx->image_views[s][i].texture->video_upload_seq))
 +               vrend_video_finish_pending(sub_ctx->image_views[s][i].texture);
 +         }
 +      }
 +      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
 +         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture &&
-+             sub_ctx->surf[i]->texture->video_pending)
++             (sub_ctx->surf[i]->texture->video_pending ||
++              sub_ctx->surf[i]->texture->video_upload_seq))
 +            vrend_video_finish_pending(sub_ctx->surf[i]->texture);
 +      }
 +   }
@@ -1478,32 +1568,34 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
     vrend_draw_bind_objects(sub_ctx, program_select_result == PROGRAMM_NEW);
     vrend_fill_sysval_uniform_block(sub_ctx);
  
-@@ -6390,6 +6447,24 @@
-       glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, indirect_res->gl_id);
+@@ -6368,6 +6431,26 @@
     else
        glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
-+
+ 
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
++   if (unlikely(vrend_video_has_pending_work())) {
 +      struct vrend_shader_view *sv = &sub_ctx->views[PIPE_SHADER_COMPUTE];
 +      for (int i = 0; i < sv->max_num_views; i++) {
 +         if (sv->views[i] && sv->views[i]->texture &&
-+             sv->views[i]->texture->video_pending)
++             (sv->views[i]->texture->video_pending ||
++              sv->views[i]->texture->video_upload_seq))
 +            vrend_video_finish_pending(sv->views[i]->texture);
 +      }
 +      uint32_t mask = sub_ctx->images_used_mask[PIPE_SHADER_COMPUTE];
 +      while (mask) {
 +         int i = u_bit_scan(&mask);
 +         if (sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture &&
-+             sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture->video_pending)
++             (sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture->video_pending ||
++              sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture->video_upload_seq))
 +            vrend_video_finish_pending(sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture);
 +      }
 +   }
 +#endif
- 
++
     if (indirect_res) {
        glDispatchComputeIndirect(indirect_offset);
-@@ -7425,6 +7500,13 @@
+    } else {
+@@ -7402,6 +7485,13 @@
        flush_eventfd(vrend_state.eventfd);
        mtx_lock(&vrend_state.poll_mutex);
  
@@ -1517,7 +1609,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
        /* queries must be checked before fences are retired. */
        vrend_renderer_check_queries();
  
-@@ -7443,6 +7525,12 @@
+@@ -7420,6 +7510,12 @@
  
     bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
     do_wait(fence, /* can_block */ true);
@@ -1530,39 +1622,41 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
     mtx_lock(&vrend_state.fence_mutex);
     if (vrend_state.use_async_fence_cb) {
-@@ -10251,6 +10339,11 @@
+@@ -10228,6 +10324,12 @@
     if (!vrend_hw_switch_context(ctx, true))
        return EINVAL;
  
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total && res->video_pending))
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
 +      vrend_video_finish_pending(res);
 +#endif
 +
     assert(check_transfer_iovec(res, info));
     if (info->iovec && info->iovec_cnt) {
        iov = info->iovec;
-@@ -10361,6 +10454,11 @@
+@@ -10337,6 +10439,12 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
        return EINVAL;
     }
- 
++
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total && res->video_pending))
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
 +      vrend_video_finish_pending(res);
 +#endif
-+
+ 
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
     if (res->gbm_bo) {
-       assert(!info->synchronized);
-@@ -10519,6 +10617,15 @@
+@@ -10496,6 +10604,15 @@
        return EINVAL;
     }
  
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
-+      if (src_res->video_pending)
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
 +         vrend_video_finish_pending(src_res);
-+      if (dst_res->video_pending)
++      if (dst_res->video_pending || dst_res->video_upload_seq)
 +         vrend_video_finish_pending(dst_res);
 +   }
 +#endif
@@ -1570,57 +1664,57 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
     if (dst_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
        bool use_gbm = true;
-@@ -10584,6 +10691,15 @@
+@@ -10559,7 +10676,16 @@
+    if (!check_iov_bounds(src_res, info, dst_res->iov, dst_res->num_iovs)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
        return EINVAL;
-    }
- 
-+#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
-+      if (src_res->video_pending)
-+         vrend_video_finish_pending(src_res);
-+      if (dst_res->video_pending)
-+         vrend_video_finish_pending(dst_res);
 +   }
-+#endif
 +
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
++         vrend_video_finish_pending(src_res);
++      if (dst_res->video_pending || dst_res->video_upload_seq)
++         vrend_video_finish_pending(dst_res);
+    }
++#endif
+ 
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
     if (src_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
-       bool use_gbm = true;
-@@ -11095,7 +11211,16 @@
+@@ -11072,7 +11198,16 @@
                                     dstx, dsty, dstz, src_box)) {
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, dst_handle);
        return;
 +   }
 +
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
-+      if (src_res->video_pending)
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
 +         vrend_video_finish_pending(src_res);
-+      if (dst_res->video_pending)
++      if (dst_res->video_pending || dst_res->video_upload_seq)
 +         vrend_video_finish_pending(dst_res);
     }
 +#endif
  
     VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: From %s ms:%d [%d, %d, %d]+[%d, %d, %d] lvl:%d "
                                     "To %s ms:%d [%d, %d, %d]\n",
-@@ -11675,7 +11800,16 @@
-       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_BLIT_AREA_OUT_OF_RANGE,
-                                  info->dst.box.depth);
+@@ -11654,6 +11789,15 @@
        return;
-+   }
-+
-+#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total)) {
-+      if (src_res->video_pending)
-+         vrend_video_finish_pending(src_res);
-+      if (dst_res->video_pending)
-+         vrend_video_finish_pending(dst_res);
     }
-+#endif
  
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
++         vrend_video_finish_pending(src_res);
++      if (dst_res->video_pending || dst_res->video_upload_seq)
++         vrend_video_finish_pending(dst_res);
++   }
++#endif
++
     if (info->render_condition_enable == false)
        vrend_pause_render_condition(ctx, true);
-@@ -11794,6 +11928,11 @@
+ 
+@@ -11771,6 +11915,11 @@
     fence->ctx = ctx;
     fence->flags = flags;
     fence->fence_id = fence_id;
@@ -1632,7 +1726,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
  #ifdef HAVE_EPOXY_EGL_H
     if (vrend_state.use_egl_fence) {
-@@ -11863,7 +12002,14 @@
+@@ -11840,7 +11989,14 @@
     list_inithead(&retired_fences);
  
     if (vrend_state.sync_thread) {
@@ -1647,7 +1741,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
        mtx_lock(&vrend_state.fence_mutex);
        list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
           /* vrend_free_fences_for_context might have marked the fence invalid
-@@ -11874,6 +12020,16 @@
+@@ -11851,6 +12007,16 @@
              continue;
           }
  
@@ -1664,7 +1758,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
           if (need_fence_retire_signal_locked(fence, &vrend_state.fence_list)) {
              list_del(&fence->fences);
              list_addtail(&fence->fences, &retired_fences);
-@@ -11882,10 +12038,25 @@
+@@ -11859,10 +12025,25 @@
           }
        }
        mtx_unlock(&vrend_state.fence_mutex);
@@ -1690,7 +1784,7 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
           if (do_wait(fence, /* can_block */ false)) {
              list_del(&fence->fences);
              list_addtail(&fence->fences, &retired_fences);
-@@ -12429,6 +12600,12 @@
+@@ -12406,6 +12587,12 @@
                                         ctx->sub->cond_render_gl_mode);
        }
     }
@@ -1703,27 +1797,28 @@ rendering state, and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  }
  
  void vrend_render_condition(struct vrend_context *ctx,
-@@ -13597,6 +13774,11 @@
+@@ -13574,6 +13761,12 @@
        free(data2);
        return NULL;
     }
 +
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total && res->video_pending))
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
 +      vrend_video_finish_pending(res);
 +#endif
  
     if (has_feature(feat_arb_robustness)) {
        glBindTexture(res->target, res->gl_id);
-@@ -14009,6 +14191,11 @@
+@@ -13985,5 +14178,11 @@
+ 
     assert(tex->base.target == GL_TEXTURE_2D);
     assert(!util_format_is_depth_or_stencil(tex->base.base.format));
- 
++
 +#ifdef ENABLE_VIDEO
-+   if (unlikely(vrend_video_pending_total && tex->base.video_pending))
++   if (unlikely(vrend_video_has_pending_work() &&
++                (tex->base.video_pending || tex->base.video_upload_seq)))
 +      vrend_video_finish_pending(&tex->base);
 +#endif
-+
-    glBindTexture(GL_TEXTURE_2D, tex->base.gl_id);
  
-    if (tex_conv->flags & VIRGL_TEXTURE_NEED_SWIZZLE) {
+    glBindTexture(GL_TEXTURE_2D, tex->base.gl_id);

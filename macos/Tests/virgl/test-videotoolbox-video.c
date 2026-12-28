@@ -1210,6 +1210,7 @@ static unsigned stub_color_maski_zero_calls = 0;
 static GLenum stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
 static unsigned stub_fence_sync_created = 0;
 static unsigned stub_fence_sync_deleted = 0;
+static unsigned stub_wait_sync_calls = 0;
 
 static GLsync GLAPIENTRY stub_fence_sync(UNUSED GLenum condition, UNUSED GLbitfield flags)
 {
@@ -1220,6 +1221,11 @@ static GLenum GLAPIENTRY stub_client_wait_sync(UNUSED GLsync sync, UNUSED GLbitf
                                                UNUSED GLuint64 timeout)
 {
     return stub_client_wait_sync_result;
+}
+static void GLAPIENTRY stub_wait_sync(UNUSED GLsync sync, UNUSED GLbitfield flags,
+                                      UNUSED GLuint64 timeout)
+{
+    stub_wait_sync_calls++;
 }
 static void GLAPIENTRY stub_delete_sync(GLsync sync)
 {
@@ -1348,6 +1354,7 @@ static void install_gl_stubs(void)
     epoxy_glFinish = stub_finish;
     epoxy_glFenceSync = stub_fence_sync;
     epoxy_glClientWaitSync = stub_client_wait_sync;
+    epoxy_glWaitSync = stub_wait_sync;
     epoxy_glDeleteSync = stub_delete_sync;
     epoxy_glDeleteTextures = stub_delete_names;
     epoxy_glDeleteFramebuffers = stub_delete_fbos;
@@ -2864,6 +2871,7 @@ static bool test_vrend_video_async_integration(void)
     CGLPixelFormatObj pix = NULL;
     GLint npix = 0;
     CGLContextObj cgl_ctx = NULL;
+    CGLContextObj cgl_ctx2 = NULL;
     struct vrend_context ctx = { 0 };
     struct vrend_video_context *vctx = NULL;
     struct vrend_resource y_tex, uv_tex, swap_y_tex;
@@ -2891,7 +2899,12 @@ static bool test_vrend_video_async_integration(void)
     }
 
     if (CGLChoosePixelFormat(attrs, &pix, &npix) != kCGLNoError || !pix ||
-        CGLCreateContext(pix, NULL, &cgl_ctx) != kCGLNoError || !cgl_ctx) {
+        CGLCreateContext(pix, NULL, &cgl_ctx) != kCGLNoError || !cgl_ctx ||
+        CGLCreateContext(pix, cgl_ctx, &cgl_ctx2) != kCGLNoError || !cgl_ctx2) {
+        if (cgl_ctx) {
+            CGLReleaseContext(cgl_ctx);
+            cgl_ctx = NULL;
+        }
         if (pix)
             CGLReleasePixelFormat(pix);
         CHECK_GOTO(!require_vt_hw(),
@@ -3065,6 +3078,7 @@ static bool test_vrend_video_async_integration(void)
     stub_color_maski_zero_calls = 0;
     stub_fence_sync_created = 0;
     stub_fence_sync_deleted = 0;
+    stub_wait_sync_calls = 0;
     stub_client_wait_sync_result = GL_TIMEOUT_EXPIRED;
     CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "prod async begin 1", out);
     CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
@@ -3080,8 +3094,15 @@ static bool test_vrend_video_async_integration(void)
                "finish_pending cleared plane markers", out);
     CHECK_GOTO(stub_fence_sync_created == 1u && !vrend_video_uploads_done(async_seq1),
                "pending upload GLsync holds dependent guest fence until GPU signals", out);
+    /* Cross-context texture use before upload GLsync signals must emit GPU glWaitSync. */
+    CGLSetCurrentContext(cgl_ctx2);
+    vrend_video_finish_pending(&y_tex);
+    CHECK_GOTO(stub_wait_sync_calls == 1u,
+               "cross-context texture use issues glWaitSync on un-signaled upload", out);
+    CGLSetCurrentContext(cgl_ctx);
     stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
-    CHECK_GOTO(vrend_video_uploads_done(async_seq1) && stub_fence_sync_deleted == 1u,
+    CHECK_GOTO(vrend_video_uploads_done(async_seq1) && stub_fence_sync_deleted == 1u &&
+               vrend_video_upload_sync_count == 0u,
                "signaled upload GLsync releases guest fence and deletes sync object", out);
     CHECK_GOTO(stub_tex_upload_count == 2u &&
                stub_tex_upload_ids[0] == 501u && stub_tex_upload_ids[1] == 502u,
@@ -3116,7 +3137,23 @@ static bool test_vrend_video_async_integration(void)
     CHECK_GOTO(feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_SUCCESS && stub_tex_upload_count == 4u,
                "same-target reuse + shared-plane encode completed all uploads and succeeded", out);
 
-    /* Case 4: destroy context while a decode is in flight -> releases all refs and clears pending counters. */
+    /* Case 4: TRYOMARCHY_VIDEO_DECODE_SYNC=1 must not allocate or leak upload GLsyncs. */
+    {
+        CHECK_GOTO(vrend_video_uploads_done(vrend_video_decode_seq()) &&
+                   vrend_video_upload_sync_count == 0u,
+                   "prior async upload syncs drained before sync-mode check", out);
+        unsigned created_before = stub_fence_sync_created;
+        setenv("TRYOMARCHY_VIDEO_DECODE_SYNC", "1", 1);
+        CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "sync mode begin", out);
+        CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+                   "sync mode decode", out);
+        CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "sync mode end", out);
+        unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
+        CHECK_GOTO(stub_fence_sync_created == created_before && vrend_video_upload_sync_count == 0u,
+                   "synchronous diagnostic decode allocates no upload GLsyncs", out);
+    }
+
+    /* Case 5: destroy context while a decode is in flight -> releases all refs and clears pending counters. */
     CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "inflight ctx destroy begin", out);
     CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
                "inflight ctx destroy decode", out);
@@ -3131,6 +3168,7 @@ static bool test_vrend_video_async_integration(void)
     puts("PASS: vrend_video async integration snapshots planes, preserves MRT masks, serializes reuse/encode, and cleans up refs");
     ok = true;
 out:
+    unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
     stub_get_tex_active = false;
     free(vcl_avcc);
     if (vctx)
@@ -3138,6 +3176,8 @@ out:
     if (ctx.res_hash)
         vrend_ctx_resource_fini_table(ctx.res_hash);
     vrend_video_fini();
+    if (cgl_ctx2)
+        CGLReleaseContext(cgl_ctx2);
     if (cgl_ctx) {
         CGLSetCurrentContext(NULL);
         CGLReleaseContext(cgl_ctx);
