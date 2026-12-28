@@ -105,6 +105,7 @@ virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writema
 virgl_2d_view_array_sampler_patch="$native_dir/patches/virgl-2d-view-array-sampler.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
 pinned_bottles="$native_dir/pinned-runtime-bottles.sh"
+verify_tar_tree="$native_dir/verify-tar-tree.py"
 
 qemu_commit=c3d48b7d1e89604920e5b81b91140c2ad39a1943
 qemu_root="qemu-$qemu_commit"
@@ -211,12 +212,13 @@ pip_sha256=71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e
 
 # Build the same renderer and patches as the 1.0.42 bottle, targeting 15.0.
 # The published bottle targets Tahoe; lowering only QEMU's target is insufficient.
-# Pin the commit behind 1.3.0, keeping the renderer source independent of its tag.
+# Pin the commit behind 1.3.0 and verify the canonical source tree SHA-256 so
+# GitLab archive re-packing (prefix or compression changes) cannot break builds.
 virgl_commit=ca50e008863837e094747a69974dde3ae148aeaa
-virgl_source_root="virglrenderer-1.3.0"
-virgl_archive_name="virglrenderer-$virgl_commit.tar.gz"
+virgl_source_root="virglrenderer-$virgl_commit"
+virgl_archive_name="$virgl_source_root.tar.gz"
 virgl_url="https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/$virgl_commit/$virgl_archive_name"
-virgl_sha256=088040d130eaa0458a978fe7867fbfb1fcf1fdff52bf3b27a00658828bc4189f
+virgl_tree_sha256=0e362edfbd98dde028966cd637979b12f59a69d7b722cc8edd9e2c72e07436fc
 # The tap's v1.0.42 tag moves when its CI changes, so pin the commit.
 virgl_tap_commit=e7daef144d249a38d6206153e6146539f893eae2
 virgl_tap_root="homebrew-virglrenderer-$virgl_tap_commit"
@@ -342,6 +344,8 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing Cocoa side-buttons patch: $side_buttons_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
+[[ -f $verify_tar_tree && ! -L $verify_tar_tree ]] || \
+  die "missing archive tree verifier: $verify_tar_tree"
 if [[ -n $archive_cache ]]; then
   [[ $archive_cache == /* ]] || die "--archive-dir must be an absolute path"
   [[ -d $archive_cache && ! -L $archive_cache ]] || \
@@ -421,6 +425,43 @@ obtain_and_verify() {
   install -m 0644 "$cached" "$output"
 }
 
+obtain_and_verify_tree() {
+  local label=$1
+  local url=$2
+  local expected_tree_sha=$3
+  local output=$4
+  local cached
+
+  if [[ -n $archive_cache ]]; then
+    cached="$archive_cache/${output##*/}"
+    [[ -f $cached && ! -L $cached ]] || \
+      die "archive cache is missing a regular ${output##*/}"
+    python3 "$verify_tar_tree" "$cached" "$expected_tree_sha" || \
+      die "$label cache tree verification failed"
+    log "Using cached $label"
+    install -m 0644 "$cached" "$output"
+    return
+  fi
+
+  if [[ -n ${OMARCHY_DOWNLOAD_CACHE:-} ]]; then
+    cached="$OMARCHY_DOWNLOAD_CACHE/${output##*/}"
+    if [[ -f $cached && ! -L $cached ]] && \
+      python3 "$verify_tar_tree" "$cached" "$expected_tree_sha" >/dev/null 2>&1; then
+      log "Using the downloaded $label"
+      install -m 0644 "$cached" "$output"
+      return
+    fi
+  fi
+
+  log "Downloading $label"
+  curl --fail --location --silent --show-error \
+    --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --connect-timeout 20 \
+    --output "$output" "$url"
+  python3 "$verify_tar_tree" "$output" "$expected_tree_sha" || \
+    die "$label tree verification failed"
+  pinned_download_to_cache "$output"
+}
+
 verify_file_sha() {
   local label=$1
   local path=$2
@@ -476,7 +517,7 @@ obtain_and_verify "QEMU $qemu_commit" "$qemu_url" "$qemu_sha256" "$qemu_archive"
 obtain_and_verify "keycodemapdb $keycodemap_commit" "$keycodemap_url" "$keycodemap_sha256" "$keycodemap_archive"
 obtain_and_verify "dtc $dtc_commit" "$dtc_url" "$dtc_sha256" "$dtc_archive"
 obtain_and_verify "Ninja $ninja_version" "$ninja_url" "$ninja_sha256" "$ninja_archive"
-obtain_and_verify "virglrenderer source" "$virgl_url" "$virgl_sha256" "$virgl_archive"
+obtain_and_verify_tree "virglrenderer source" "$virgl_url" "$virgl_tree_sha256" "$virgl_archive"
 obtain_and_verify "virglrenderer patches and regression tests" "$virgl_tap_url" "$virgl_tap_sha256" "$virgl_tap_archive"
 obtain_and_verify "PyYAML source" "$pyyaml_url" "$pyyaml_sha256" "$pyyaml_archive"
 obtain_and_verify "ANGLE $angle_version" "$angle_url" "$angle_sha256" "$angle_archive"
@@ -497,7 +538,6 @@ obtain_and_verify "pip" "$pip_url" "$pip_sha256" "$pip_archive"
 validate_tar_root "QEMU $qemu_commit" "$qemu_archive" "$qemu_root" "$listing_dir/qemu.txt"
 validate_tar_root "keycodemapdb" "$keycodemap_archive" "$keycodemap_root" "$listing_dir/keycodemapdb.txt"
 validate_tar_root "dtc" "$dtc_archive" "$dtc_root" "$listing_dir/dtc.txt"
-validate_tar_root "virglrenderer" "$virgl_archive" "$virgl_source_root" "$listing_dir/virglrenderer.txt"
 validate_tar_root "virglrenderer patches" "$virgl_tap_archive" "$virgl_tap_root" "$listing_dir/virgl-tap.txt"
 validate_tar_root "PyYAML" "$pyyaml_archive" "$pyyaml_root" "$listing_dir/pyyaml.txt"
 validate_tar_root "ANGLE" "$angle_archive" "angle/$angle_version" "$listing_dir/angle.txt"
@@ -514,7 +554,8 @@ patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$udp_patch"
 verify_file_sha "Darwin asynchronous TCP close patch" "$close_patch" "$close_patch_sha256"
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$close_patch"
 tar -xzf "$qemu_archive" -C "$source_parent"
-tar -xzf "$virgl_archive" -C "$source_parent"
+mkdir -p "$source_parent/$virgl_source_root"
+tar -xf "$virgl_archive" -C "$source_parent/$virgl_source_root" --strip-components=1
 tar -xzf "$virgl_tap_archive" -C "$source_parent"
 tar -xzf "$pyyaml_archive" -C "$tool_root"
 # Use the pinned pure-Python YAML implementation for generated Gallium tables.
