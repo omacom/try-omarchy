@@ -222,7 +222,27 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
          return;
      }
  
-@@ -3651,6 +3732,14 @@
+@@ -3089,7 +3170,19 @@
+ - (void) mouseExited:(NSEvent *)event
+ {
+     if (isAbsoluteEnabled && isMouseGrabbed) {
++        NSWindow *window = [self window];
++        if ([self usesImmersivePointerTracking] && [self coversNotch] &&
++            [NSApp isActive] && [window isKeyWindow] &&
++            [window level] == NSStatusWindowLevel && !menuTracking &&
++            !notchLeaving && !head->full_screen_entering && !keyboard_released) {
++            NSScreen *screen = [window screen];
++            NSRect strip, rest;
++            NSDivideRect([screen frame], &strip, &rest, cocoa_notch_strip(screen), NSMaxYEdge);
++            if (NSMouseInRect([NSEvent mouseLocation], strip, NO)) {
++                return;
++            }
++        }
+         [self ungrabMouse];
+     }
+ }
+ 
+@@ -3651,6 +3744,14 @@
      head->full_screen_entering = false;
      warn_report("Try Omarchy: display %u failed to enter full screen (active %d, level %ld)",
                  head->index + 1, [NSApp isActive], (long)[window level]);
@@ -237,7 +257,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  }
  
  - (void)windowDidEnterFullScreen:(NSNotification *)notification
-@@ -3687,6 +3776,7 @@
+@@ -3687,6 +3788,7 @@
      [fullScreenMenuItem setTitle:@"Enter Full Screen"];
      [view head]->full_screen_wanted = false;
      [view setNotchLeaving:false];
@@ -245,7 +265,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      [view resizeWindow];
      [view updateScale];
      [view updateUIInfo];
-@@ -3874,13 +3964,16 @@
+@@ -3874,13 +3976,16 @@
  /* Stretches video to fit host monitor size */
  - (void)zoomToFit:(id) sender
  {
@@ -268,7 +288,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
          [heads[i].view resizeWindow];
      }
  }
-@@ -4180,7 +4273,7 @@
+@@ -4180,7 +4285,7 @@
      fullScreenMenuItem = [[[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(doToggleFullScreen:) keyEquivalent:@"f"] autorelease];
      [menu addItem:fullScreenMenuItem];
      menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom To Fit" action:@selector(zoomToFit:) keyEquivalent:@""] autorelease];
@@ -277,7 +297,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      [menu addItem: menuItem];
      menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom Interpolation" action:@selector(toggleZoomInterpolation:) keyEquivalent:@""] autorelease];
      [menuItem setState: zoom_interpolation ? NSControlStateValueOn : NSControlStateValueOff];
-@@ -5192,6 +5285,19 @@
+@@ -5192,6 +5297,19 @@
      if (!notch_panel_enabled) {
          info_report("Try Omarchy: full screen stays below the camera strip (TRYOMARCHY_NOTCH=0)");
      }
@@ -297,7 +317,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      cocoa_notch_hook_install();
      cocoa_add_heads(controller);
  
-@@ -5216,11 +5322,5 @@
+@@ -5216,11 +5334,5 @@
          left_command_key_enabled = 0;
      }
  

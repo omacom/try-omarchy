@@ -106,6 +106,77 @@ class CocoaFullscreenLaunchTests(unittest.TestCase):
                       "    cocoa_apply_zoom_to_fit([view window]);\n"
                       "    [view resizeWindow];", text)
 
+    def test_mouse_exit_in_camera_strip(self) -> None:
+        method = block(patched(), "- (void) mouseExited:(NSEvent *)event")
+        source = """
+#import <AppKit/AppKit.h>
+#include <stdbool.h>
+#include <assert.h>
+
+static NSPoint point;
+static bool keyboard_released, active, key, immersive, covered;
+static NSInteger level;
+static CGFloat cocoa_notch_strip(NSScreen *screen) { return screen ? 38 : 0; }
+
+@interface Probe : NSObject {
+@public
+    BOOL isAbsoluteEnabled, isMouseGrabbed, menuTracking, notchLeaving;
+    struct { bool full_screen_entering; } *head;
+}
+@end
+@implementation Probe
+- (NSWindow *)window { return (NSWindow *)self; }
+- (NSScreen *)screen { return (NSScreen *)self; }
+- (NSRect)frame { return NSMakeRect(-1710, 40, 1710, 1112); }
+- (BOOL)isActive { return active; }
+- (BOOL)isKeyWindow { return key; }
+- (NSInteger)level { return level; }
+- (bool)usesImmersivePointerTracking { return immersive; }
+- (bool)coversNotch { return covered; }
+- (void)ungrabMouse { isMouseGrabbed = NO; }
++ (NSPoint)mouseLocation { return point; }
+#undef NSApp
+#define NSApp self
+#define NSEvent Probe
+""" + method + """
+@end
+
+int main(void) {
+    Probe *p = [Probe new];
+    p->head = calloc(1, sizeof *p->head);
+    active = key = immersive = covered = true;
+    level = NSStatusWindowLevel;
+    p->isAbsoluteEnabled = YES;
+    for (int i = 0; i < 12; ++i) {
+        p->isMouseGrabbed = YES;
+        point = NSMakePoint(-1690, 1133);
+        if (i == 1) point.y = 1152;
+        if (i == 2) point.y = 1100;
+        if (i == 3) point.x = 1;
+        active = i != 4;
+        key = i != 5;
+        immersive = i != 6;
+        covered = i != 7;
+        keyboard_released = i == 8;
+        p->menuTracking = i == 9;
+        p->notchLeaving = i == 10;
+        p->head->full_screen_entering = i == 11;
+        [p mouseExited:nil];
+        assert(p->isMouseGrabbed == (i < 2));
+    }
+    free(p->head);
+    [p release];
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "exit"
+            compiler = shlex.split(os.environ.get("CC", "cc"))
+            subprocess.run(compiler + ["-Wall", "-Werror", "-x", "objective-c", "-",
+                                       "-framework", "AppKit", "-o", str(binary)],
+                           input=source, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_window_server_bounds_check_and_aspect_clear_compile_and_run(self) -> None:
         text = patched()
         self.assertIn("bool notchBoundsWarned;", text)
