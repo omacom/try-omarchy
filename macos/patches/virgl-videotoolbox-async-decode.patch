@@ -1,0 +1,1877 @@
+From: Try Omarchy contributors
+Subject: [PATCH] virglrenderer: decode VideoToolbox frames off QEMU's main loop
+
+Applies after virgl-videotoolbox.patch.
+
+VTDecompressionSessionDecodeFrame blocks on an out-of-process XPC round-trip to
+VTDecoderXPCService, and VTDecompressionSessionWaitForAsynchronousFrames held
+QEMU's main thread (and BQL) for the whole decode of every frame. With one or
+more hardware-decoded video streams playing, QEMU's 1 ms SDL audio and HDA DMA
+timers starved behind video decode, causing continuous crackling on the Mac.
+
+Hand each decoded picture to a per-session serial GCD queue (vt_dec_runner)
+with synchronous VideoToolbox execution inside that worker thread and
+real-time priority, returning from END_FRAME immediately on QEMU's main loop.
+Snapshot and retain target plane resources while a decode is in flight so GL
+draws, clears, compute dispatches, blits, copies, transfers, cursor/scanout
+reads, encode uploads, and target/plane reuse flush pending pictures before
+touching them. Drain completed pictures in vrend_renderer_poll() /
+vrend_renderer_check_fences(), track per-upload GLsync completion in the
+issuing GL context (issuing GPU-side glWaitSync on cross-context texture use
+and preserving original guest fences, while skipping upload sync allocation
+in synchronous diagnostic mode), tear down sessions asynchronously on their
+serial queue without blocking QEMU's main loop, bound retained worker jobs
+both per session and globally across detached runners with monotonic
+deadlines, preserve indexed GL color masks and conditional rendering state,
+and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
+
+--- a/src/vrend/virgl_video.h
++++ b/src/vrend/virgl_video.h
+@@ -117,6 +117,14 @@
+     void (*decode_completed)(struct virgl_video_codec *codec,
+                              const struct virgl_video_dma_buf *dmabuf);
+ 
++#ifdef __APPLE__
++    /* Marks a target video buffer's planes while asynchronous decoding is in
++     * flight so GL draws, blits and transfers flush pending pictures first. */
++    void (*decode_pending)(struct virgl_video_codec *codec,
++                           struct virgl_video_buffer *target,
++                           bool pending);
++#endif
++
+     /* Upload the picture data to be encoded to the video buffer */
+     void (*encode_upload_picture)(struct virgl_video_codec *codec,
+                                   const struct virgl_video_dma_buf *dmabuf);
+@@ -165,5 +173,17 @@
+ int virgl_video_end_frame(struct virgl_video_codec *codec,
+                           struct virgl_video_buffer *target);
+ 
++#ifdef __APPLE__
++typedef bool (*virgl_video_target_match_fn)(struct virgl_video_buffer *target,
++                                            void *arg);
++
++void virgl_video_decode_poll(void);
++uint64_t virgl_video_decode_seq(void);
++uint64_t virgl_video_decode_retiring_seq(void);
++bool virgl_video_decode_done(uint64_t seq);
++bool virgl_video_decode_wait(uint64_t seq, uint32_t timeout_ms);
++void virgl_video_decode_finish(virgl_video_target_match_fn match, void *arg);
++#endif
++
+ #endif /* VIRGL_VIDEO_H */
+ 
+--- a/src/vrend/virgl_video_vt.c
++++ b/src/vrend/virgl_video_vt.c
+@@ -5,12 +5,17 @@
+  *
+  **************************************************************************/
+ 
++#include <errno.h>
++#include <inttypes.h>
+ #include <limits.h>
++#include <pthread.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
++#include <dispatch/dispatch.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <CoreMedia/CoreMedia.h>
+ #include <CoreVideo/CoreVideo.h>
+@@ -34,10 +39,37 @@
+     void *opaque;
+ };
+ 
+-struct vt_decode_frame_ctx {
++#define VT_DEC_MAX_QUEUED       8u
++#define VT_DEC_MAX_TOTAL_QUEUED 32u
++#define VT_DEC_TIMEOUT_MS       1000u
++
++struct vt_dec_runner {
++    VTDecompressionSessionRef session;
++    dispatch_queue_t queue;
++    unsigned worker_pending;
++    bool canceled;
++    bool broken;
++    int refs;
++};
++
++struct vt_decode_job {
++    uint64_t seq;
++    struct virgl_video_codec *codec;
++    struct virgl_video_buffer *target;
++    struct vt_dec_runner *runner;
++    CMSampleBufferRef sample_buf;
+     CVPixelBufferRef pixel_buffer;
++    enum pipe_format target_format;
++    bool want_16bit;
+     OSStatus status;
+-    bool active;
++    bool async_mode;
++    bool cb_called;
++    bool done;
++    bool canceled;
++    bool pending_notified;
++    uint64_t submit_ns;
++    int refs;
++    struct vt_decode_job *next;
+ };
+ 
+ struct vt_encode_frame_ctx {
+@@ -66,10 +98,9 @@
+     union virgl_picture_desc frame_desc;
+     bool frame_has_desc;
+ 
+-    VTDecompressionSessionRef dec_session;
++    struct vt_dec_runner *dec_runner;
+     CMVideoFormatDescriptionRef dec_fmt;
+     bool dec_is_16bit;
+-    struct vt_decode_frame_ctx dec_frame_ctx;
+     struct vt_hevc_rps_state hevc_rps;
+     uint8_t last_vps[256];
+     size_t last_vps_len;
+@@ -103,7 +134,479 @@
+ static uint32_t vt_active_codecs = 0;
+ static uint32_t vt_active_buffers = 0;
+ static uint32_t vt_next_buffer_id = 1;
++
++static pthread_mutex_t vt_async_mtx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t vt_async_cond = PTHREAD_COND_INITIALIZER;
++static struct vt_decode_job *vt_jobs_head = NULL;
++static struct vt_decode_job *vt_jobs_tail = NULL;
++static uint64_t vt_decode_seq_gen = 0;
++static uint64_t vt_retiring_seq = 0;
++static unsigned vt_total_worker_pending = 0;
++static unsigned vt_timeout_warn_count = 0;
++
++static uint64_t vt_now_ns(void)
++{
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++static int vt_cond_wait_until_ns(pthread_cond_t *cond,
++                                 pthread_mutex_t *mtx,
++                                 uint64_t deadline_ns)
++{
++    uint64_t now = vt_now_ns();
++    uint64_t rem_ns;
++    struct timespec rel;
++
++    if (now >= deadline_ns)
++        return ETIMEDOUT;
++    rem_ns = deadline_ns - now;
++    rel.tv_sec = (time_t)(rem_ns / 1000000000ULL);
++    rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
++    return pthread_cond_timedwait_relative_np(cond, mtx, &rel);
++}
++
++static bool vt_decode_use_async(void)
++{
++    const char *sync_env;
++
++    if (!vt_callbacks || !vt_callbacks->decode_pending)
++        return false;
++    sync_env = getenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
++    return !(sync_env && strcmp(sync_env, "1") == 0);
++}
++
++static void vt_runner_unref(struct vt_dec_runner *runner)
++{
++    bool should_free = false;
++
++    if (!runner)
++        return;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    if (--runner->refs == 0)
++        should_free = true;
++    pthread_mutex_unlock(&vt_async_mtx);
++
++    if (should_free) {
++        if (runner->session) {
++            VTDecompressionSessionInvalidate(runner->session);
++            CFRelease(runner->session);
++        }
++        if (runner->queue)
++            dispatch_release(runner->queue);
++        free(runner);
++    }
++}
++
++static void vt_job_unref(struct vt_decode_job *job)
++{
++    bool should_free = false;
++    CVPixelBufferRef pb = NULL;
++    struct vt_dec_runner *runner = NULL;
++
++    if (!job)
++        return;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    if (--job->refs == 0) {
++        pb = job->pixel_buffer;
++        job->pixel_buffer = NULL;
++        runner = job->runner;
++        job->runner = NULL;
++        should_free = true;
++    }
++    pthread_mutex_unlock(&vt_async_mtx);
++
++    if (pb)
++        CVPixelBufferRelease(pb);
++    if (runner)
++        vt_runner_unref(runner);
++    if (should_free)
++        free(job);
++}
++
++static void vt_job_retire_on_vrend(struct vt_decode_job *job)
++{
++    CVPixelBufferRef pb;
++    OSStatus status;
++    bool canceled;
++    bool done;
++    bool pending_notified;
++    struct virgl_video_codec *codec;
++    struct virgl_video_buffer *target;
++    bool want_16bit;
++    enum pipe_format target_format;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    pb = job->pixel_buffer;
++    job->pixel_buffer = NULL;
++    status = job->status;
++    canceled = job->canceled;
++    done = job->done;
++    pending_notified = job->pending_notified;
++    job->pending_notified = false;
++    codec = job->codec;
++    target = job->target;
++    want_16bit = job->want_16bit;
++    target_format = job->target_format;
++    if (!done) {
++        job->canceled = true;
++        if (job->runner)
++            job->runner->broken = true;
++    }
++    pthread_mutex_unlock(&vt_async_mtx);
++
++    if (!canceled && done && pb && status == noErr && target) {
++        IOSurfaceRef ios = CVPixelBufferGetIOSurface(pb);
++        if (ios && vt_callbacks && vt_callbacks->decode_completed) {
++            struct virgl_video_dma_buf local_dmabuf;
++
++            memset(&local_dmabuf, 0, sizeof(local_dmabuf));
++            local_dmabuf.buf = target;
++            local_dmabuf.iosurface = (void *)ios;
++            local_dmabuf.format = target_format;
++            local_dmabuf.is_16bit = want_16bit;
++            local_dmabuf.width = (uint32_t)CVPixelBufferGetWidth(pb);
++            local_dmabuf.height = (uint32_t)CVPixelBufferGetHeight(pb);
++            local_dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
++            local_dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
++            vt_callbacks->decode_completed(codec, &local_dmabuf);
++        }
++    } else if (!canceled && !done) {
++        if (vt_timeout_warn_count < 5u) {
++            vt_timeout_warn_count++;
++            virgl_warn("virgl_video_vt: async decode timed out after %u ms (seq=%" PRIu64 ")\n",
++                       VT_DEC_TIMEOUT_MS, job->seq);
++        }
++    } else if (!canceled && status != noErr &&
++               status != kVTVideoDecoderReferenceMissingErr) {
++        virgl_error("virgl_video_vt: async decode failed (status=%d has_pb=%d)\n",
++                    (int)status, pb != NULL ? 1 : 0);
++    }
++
++    if (pending_notified && target && vt_callbacks && vt_callbacks->decode_pending)
++        vt_callbacks->decode_pending(codec, target, false);
++
++    if (pb)
++        CVPixelBufferRelease(pb);
++    vt_job_unref(job);
++}
++
++static bool vt_job_is_codec_head_locked(const struct vt_decode_job *target_job)
++{
++    for (struct vt_decode_job *it = vt_jobs_head; it && it != target_job; it = it->next) {
++        if (it->codec == target_job->codec)
++            return false;
++    }
++    return true;
++}
+ 
++static void vt_job_unlink_locked(struct vt_decode_job *prev,
++                                 struct vt_decode_job *job)
++{
++    if (prev)
++        prev->next = job->next;
++    else
++        vt_jobs_head = job->next;
++    if (vt_jobs_tail == job)
++        vt_jobs_tail = prev;
++    job->next = NULL;
++}
++
++void virgl_video_decode_poll(void)
++{
++    for (;;) {
++        struct vt_decode_job *ready = NULL;
++        struct vt_decode_job *prev = NULL;
++        struct vt_decode_job *cur;
++        uint64_t now = vt_now_ns();
++
++        pthread_mutex_lock(&vt_async_mtx);
++        for (cur = vt_jobs_head; cur; prev = cur, cur = cur->next) {
++            bool timed_out = (now >= cur->submit_ns) &&
++                             ((now - cur->submit_ns) >= (uint64_t)VT_DEC_TIMEOUT_MS * 1000000ULL);
++            if (!vt_job_is_codec_head_locked(cur))
++                continue;
++            if (cur->done || cur->canceled || timed_out) {
++                if (timed_out && !cur->done && cur->runner)
++                    cur->runner->broken = true;
++                vt_job_unlink_locked(prev, cur);
++                vt_retiring_seq = cur->seq;
++                ready = cur;
++                break;
++            }
++        }
++        pthread_mutex_unlock(&vt_async_mtx);
++
++        if (!ready)
++            break;
++        vt_job_retire_on_vrend(ready);
++        pthread_mutex_lock(&vt_async_mtx);
++        vt_retiring_seq = 0;
++        pthread_cond_broadcast(&vt_async_cond);
++        pthread_mutex_unlock(&vt_async_mtx);
++    }
++}
++
++uint64_t virgl_video_decode_seq(void)
++{
++    uint64_t seq;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    seq = vt_decode_seq_gen;
++    pthread_mutex_unlock(&vt_async_mtx);
++    return seq;
++}
++
++uint64_t virgl_video_decode_retiring_seq(void)
++{
++    uint64_t seq;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    seq = vt_retiring_seq;
++    pthread_mutex_unlock(&vt_async_mtx);
++    return seq;
++}
++
++bool virgl_video_decode_done(uint64_t seq)
++{
++    bool done;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    done = (!vt_jobs_head || vt_jobs_head->seq > seq) &&
++           (vt_retiring_seq == 0 || vt_retiring_seq > seq);
++    pthread_mutex_unlock(&vt_async_mtx);
++    return done;
++}
++
++bool virgl_video_decode_wait(uint64_t seq, uint32_t timeout_ms)
++{
++    uint64_t deadline_ns = vt_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
++    bool done;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    for (;;) {
++        bool any_unfinished = false;
++        for (struct vt_decode_job *it = vt_jobs_head; it && it->seq <= seq; it = it->next) {
++            if (!it->done && !it->canceled) {
++                any_unfinished = true;
++                break;
++            }
++        }
++        if (!any_unfinished) {
++            done = true;
++            break;
++        }
++        if (vt_cond_wait_until_ns(&vt_async_cond, &vt_async_mtx, deadline_ns) == ETIMEDOUT) {
++            done = false;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&vt_async_mtx);
++    return done;
++}
++
++void virgl_video_decode_finish(virgl_video_target_match_fn match, void *arg)
++{
++    virgl_video_decode_poll();
++
++    for (;;) {
++        struct virgl_video_codec *wait_codec = NULL;
++        uint64_t wait_seq = 0;
++        uint64_t deadline_ns = 0;
++        bool need_wait = false;
++
++        pthread_mutex_lock(&vt_async_mtx);
++        for (struct vt_decode_job *it = vt_jobs_head; it; it = it->next) {
++            if (!it->canceled && it->target &&
++                (!match || match(it->target, arg))) {
++                wait_codec = it->codec;
++                wait_seq = it->seq;
++                break;
++            }
++        }
++        if (wait_codec) {
++            for (struct vt_decode_job *it = vt_jobs_head; it && it->seq <= wait_seq; it = it->next) {
++                if (it->codec == wait_codec && !it->done && !it->canceled) {
++                    need_wait = true;
++                    deadline_ns = it->submit_ns + (uint64_t)VT_DEC_TIMEOUT_MS * 1000000ULL;
++                    break;
++                }
++            }
++            if (need_wait)
++                (void)vt_cond_wait_until_ns(&vt_async_cond, &vt_async_mtx, deadline_ns);
++        }
++        pthread_mutex_unlock(&vt_async_mtx);
++
++        if (!wait_codec)
++            break;
++        virgl_video_decode_poll();
++    }
++}
++
++static void vt_teardown_runner_fn(void *ctx)
++{
++    struct vt_dec_runner *runner = ctx;
++
++    if (runner->session) {
++        VTDecompressionSessionInvalidate(runner->session);
++        CFRelease(runner->session);
++        runner->session = NULL;
++    }
++    if (runner->queue) {
++        dispatch_release(runner->queue);
++        runner->queue = NULL;
++    }
++    vt_runner_unref(runner);
++}
++
++static void vt_decode_worker_fn(void *ctx)
++{
++    struct vt_decode_job *job = ctx;
++    struct vt_dec_runner *runner = job->runner;
++    CMSampleBufferRef sbuf = job->sample_buf;
++    VTDecodeInfoFlags flags = 0;
++    OSStatus st = noErr;
++    bool skip = false;
++
++    job->sample_buf = NULL;
++
++    pthread_mutex_lock(&vt_async_mtx);
++    if (job->canceled || runner->canceled || runner->broken) {
++        skip = true;
++        job->cb_called = true;
++        job->status = (job->canceled || runner->canceled)
++            ? noErr : kVTVideoDecoderMalfunctionErr;
++        job->done = true;
++        pthread_cond_broadcast(&vt_async_cond);
++    }
++    pthread_mutex_unlock(&vt_async_mtx);
++
++    if (!skip) {
++        bool cb_called;
++
++        st = VTDecompressionSessionDecodeFrame(runner->session, sbuf, 0, job, &flags);
++        pthread_mutex_lock(&vt_async_mtx);
++        cb_called = job->cb_called;
++        pthread_mutex_unlock(&vt_async_mtx);
++
++        if (st == noErr && !cb_called)
++            (void)VTDecompressionSessionWaitForAsynchronousFrames(runner->session);
++
++        pthread_mutex_lock(&vt_async_mtx);
++        if (!job->cb_called)
++            job->status = st;
++        job->done = true;
++        if (st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr ||
++            job->status == kVTInvalidSessionErr ||
++            job->status == kVTVideoDecoderMalfunctionErr)
++            runner->broken = true;
++        pthread_cond_broadcast(&vt_async_cond);
++        pthread_mutex_unlock(&vt_async_mtx);
++    }
++
++    CFRelease(sbuf);
++    pthread_mutex_lock(&vt_async_mtx);
++    if (runner->worker_pending > 0)
++        runner->worker_pending--;
++    if (vt_total_worker_pending > 0)
++        vt_total_worker_pending--;
++    pthread_cond_broadcast(&vt_async_cond);
++    pthread_mutex_unlock(&vt_async_mtx);
++
++    vt_job_unref(job);
++}
++
++static void vt_decode_drain_codec_bounded(struct virgl_video_codec *codec)
++{
++    uint64_t deadline_ns = vt_now_ns() + (uint64_t)VT_DEC_TIMEOUT_MS * 1000000ULL;
++
++    if (!codec)
++        return;
++
++    for (;;) {
++        bool has_job = false;
++        bool head_ready = false;
++        uint64_t now = vt_now_ns();
++
++        pthread_mutex_lock(&vt_async_mtx);
++        for (struct vt_decode_job *it = vt_jobs_head; it; it = it->next) {
++            if (it->codec == codec && !it->canceled) {
++                bool timed_out = (now >= it->submit_ns) &&
++                                 ((now - it->submit_ns) >= (uint64_t)VT_DEC_TIMEOUT_MS * 1000000ULL);
++                has_job = true;
++                head_ready = it->done || timed_out;
++                break;
++            }
++        }
++        if (!has_job) {
++            pthread_mutex_unlock(&vt_async_mtx);
++            break;
++        }
++        if (!head_ready) {
++            int wret = vt_cond_wait_until_ns(&vt_async_cond, &vt_async_mtx, deadline_ns);
++            pthread_mutex_unlock(&vt_async_mtx);
++            virgl_video_decode_poll();
++            if (wret == ETIMEDOUT)
++                break;
++        } else {
++            pthread_mutex_unlock(&vt_async_mtx);
++            virgl_video_decode_poll();
++        }
++    }
++    virgl_video_decode_poll();
++}
++
++static void vt_detach_dec_runner(struct virgl_video_codec *codec, bool cancel_jobs)
++{
++    struct vt_dec_runner *old_runner;
++
++    if (!codec)
++        return;
++
++    if (!cancel_jobs)
++        vt_decode_drain_codec_bounded(codec);
++
++    pthread_mutex_lock(&vt_async_mtx);
++    old_runner = codec->dec_runner;
++    codec->dec_runner = NULL;
++    if (old_runner)
++        old_runner->canceled = true;
++    for (struct vt_decode_job *it = vt_jobs_head; it; it = it->next) {
++        if (it->codec == codec)
++            it->canceled = true;
++    }
++    pthread_cond_broadcast(&vt_async_cond);
++    pthread_mutex_unlock(&vt_async_mtx);
++
++    for (;;) {
++        struct vt_decode_job *job = NULL;
++        struct vt_decode_job *prev = NULL;
++        struct vt_decode_job *cur;
++
++        pthread_mutex_lock(&vt_async_mtx);
++        for (cur = vt_jobs_head; cur; prev = cur, cur = cur->next) {
++            if (cur->codec == codec) {
++                vt_job_unlink_locked(prev, cur);
++                job = cur;
++                break;
++            }
++        }
++        pthread_mutex_unlock(&vt_async_mtx);
++
++        if (!job)
++            break;
++        vt_job_retire_on_vrend(job);
++    }
++
++    if (old_runner) {
++        if (old_runner->queue)
++            dispatch_async_f(old_runner->queue, old_runner, vt_teardown_runner_fn);
++        else
++            vt_runner_unref(old_runner);
++    }
++}
++
+ static void vt_release_cf(CFTypeRef ref)
+ {
+     if (ref)
+@@ -157,16 +660,7 @@
+ 
+ static void vt_destroy_dec_session(struct virgl_video_codec *codec)
+ {
+-    codec->dec_frame_ctx.active = false;
+-    if (codec->dec_session) {
+-        VTDecompressionSessionInvalidate(codec->dec_session);
+-        CFRelease(codec->dec_session);
+-        codec->dec_session = NULL;
+-    }
+-    if (codec->dec_frame_ctx.pixel_buffer) {
+-        CVPixelBufferRelease(codec->dec_frame_ctx.pixel_buffer);
+-        codec->dec_frame_ctx.pixel_buffer = NULL;
+-    }
++    vt_detach_dec_runner(codec, true);
+     if (codec->dec_fmt) {
+         CFRelease(codec->dec_fmt);
+         codec->dec_fmt = NULL;
+@@ -218,6 +712,7 @@
+ 
+ void virgl_video_destroy(void)
+ {
++    virgl_video_decode_poll();
+     vt_initialized = false;
+     vt_callbacks = NULL;
+ }
+@@ -435,7 +930,37 @@
+ {
+     if (!buffer)
+         return;
++
++    for (;;) {
++        struct vt_decode_job *job = NULL;
++        struct vt_decode_job *prev = NULL;
++        struct vt_decode_job *cur;
++        struct virgl_video_codec *pending_codec = NULL;
++        bool pending_notified = false;
++
++        pthread_mutex_lock(&vt_async_mtx);
++        for (cur = vt_jobs_head; cur; prev = cur, cur = cur->next) {
++            if (cur->target == buffer) {
++                cur->canceled = true;
++                cur->target = NULL;
++                pending_notified = cur->pending_notified;
++                cur->pending_notified = false;
++                pending_codec = cur->codec;
++                vt_job_unlink_locked(prev, cur);
++                job = cur;
++                break;
++            }
++        }
++        pthread_cond_broadcast(&vt_async_cond);
++        pthread_mutex_unlock(&vt_async_mtx);
+ 
++        if (!job)
++            break;
++        if (pending_notified && vt_callbacks && vt_callbacks->decode_pending)
++            vt_callbacks->decode_pending(pending_codec, buffer, false);
++        vt_job_unref(job);
++    }
++
+     free(buffer);
+     if (vt_active_buffers > 0)
+         vt_active_buffers--;
+@@ -523,19 +1048,32 @@
+                                     CMTime presentationTimeStamp,
+                                     CMTime presentationDuration)
+ {
+-    struct vt_decode_frame_ctx *fctx = sourceFrameRefCon;
++    struct vt_decode_job *job = sourceFrameRefCon;
+ 
+     (void)decompressionOutputRefCon;
+     (void)infoFlags;
+     (void)presentationTimeStamp;
+     (void)presentationDuration;
+ 
+-    if (!fctx || !fctx->active)
++    if (!job)
+         return;
+ 
+-    fctx->status = status;
+-    if (status == noErr && imageBuffer && !fctx->pixel_buffer)
+-        fctx->pixel_buffer = CVPixelBufferRetain(imageBuffer);
++    if (!job->async_mode) {
++        job->cb_called = true;
++        job->status = status;
++        if (status == noErr && imageBuffer && !job->pixel_buffer)
++            job->pixel_buffer = CVPixelBufferRetain(imageBuffer);
++        job->done = true;
++        return;
++    }
++
++    pthread_mutex_lock(&vt_async_mtx);
++    job->cb_called = true;
++    job->status = status;
++    if (status == noErr && imageBuffer && !job->canceled &&
++        (!job->runner || !job->runner->canceled) && !job->pixel_buffer)
++        job->pixel_buffer = CVPixelBufferRetain(imageBuffer);
++    pthread_mutex_unlock(&vt_async_mtx);
+ }
+ 
+ static int vt_create_decompression_session(struct virgl_video_codec *codec,
+@@ -588,16 +1126,34 @@
+         return -1;
+     }
+ 
+-    if (codec->dec_session) {
+-        VTDecompressionSessionInvalidate(codec->dec_session);
+-        CFRelease(codec->dec_session);
+-    }
+-    if (codec->dec_fmt)
+-        CFRelease(codec->dec_fmt);
++    (void)VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime,
++                               kCFBooleanTrue);
+ 
+-    codec->dec_session = session;
+-    codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
+-    codec->dec_is_16bit = want_16bit;
++    {
++        struct vt_dec_runner *runner = calloc(1, sizeof(*runner));
++        dispatch_queue_t queue = dispatch_queue_create("dev.tryomarchy.vt-decode",
++                                                       DISPATCH_QUEUE_SERIAL);
++        if (!runner || !queue) {
++            if (queue)
++                dispatch_release(queue);
++            free(runner);
++            VTDecompressionSessionInvalidate(session);
++            CFRelease(session);
++            return -1;
++        }
++        runner->session = session;
++        runner->queue = queue;
++        runner->refs = 1;
++
++        if (codec->dec_runner)
++            vt_detach_dec_runner(codec, true);
++        if (codec->dec_fmt)
++            CFRelease(codec->dec_fmt);
++
++        codec->dec_runner = runner;
++        codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
++        codec->dec_is_16bit = want_16bit;
++    }
+     return 0;
+ }
+ 
+@@ -686,11 +1242,11 @@
+     bool fmt_current = true;
+     CMBlockBufferRef block_buf = NULL;
+     CMSampleBufferRef sample_buf = NULL;
+-    struct vt_decode_frame_ctx *fctx = &codec->dec_frame_ctx;
+     CVPixelBufferRef decoded_pb;
+     OSStatus cb_status;
+     VTDecodeInfoFlags info_flags = 0;
+     OSStatus status;
++    bool runner_broken = false;
+ 
+     int ret = -1;
+ 
+@@ -787,11 +1343,20 @@
+     sps_changed = bytes_differ(sps_ptr, sps_len, codec->last_sps, codec->last_sps_len);
+     pps_changed = bytes_differ(pps_ptr, pps_len, codec->last_pps, codec->last_pps_len);
+ 
+-    if (!codec->dec_session || !codec->dec_fmt || want_16bit != codec->dec_is_16bit) {
++    if (codec->dec_runner) {
++        pthread_mutex_lock(&vt_async_mtx);
++        runner_broken = codec->dec_runner->broken;
++        pthread_mutex_unlock(&vt_async_mtx);
++    }
++
++    if (!codec->dec_runner || !codec->dec_fmt ||
++        want_16bit != codec->dec_is_16bit || runner_broken) {
++        if (codec->dec_runner)
++            vt_detach_dec_runner(codec, runner_broken);
+         if (vt_create_decompression_session(codec, new_fmt, want_16bit) != 0)
+             goto out;
+     } else if (vps_changed || sps_changed || pps_changed) {
+-        if (VTDecompressionSessionCanAcceptFormatDescription(codec->dec_session, new_fmt)) {
++        if (VTDecompressionSessionCanAcceptFormatDescription(codec->dec_runner->session, new_fmt)) {
+             if (!is_sync &&
+                 vt_prepend_changed_param_sets(codec, is_hevc,
+                                               vps_changed, vps_ptr, vps_len,
+@@ -801,6 +1366,7 @@
+             CFRelease(codec->dec_fmt);
+             codec->dec_fmt = (CMVideoFormatDescriptionRef)CFRetain(new_fmt);
+         } else if (is_sync) {
++            vt_detach_dec_runner(codec, false);
+             if (vt_create_decompression_session(codec, new_fmt, want_16bit) != 0)
+                 goto out;
+         } else {
+@@ -860,21 +1426,96 @@
+         goto out;
+     }
+ 
+-    fctx->pixel_buffer = NULL;
+-    fctx->status = noErr;
+-    fctx->active = true;
++    if (vt_decode_use_async()) {
++        struct vt_dec_runner *runner = codec->dec_runner;
++        struct vt_decode_job *job;
++        uint64_t deadline_ns = vt_now_ns() + (uint64_t)VT_DEC_TIMEOUT_MS * 1000000ULL;
++        bool queue_available = false;
+ 
+-    status = VTDecompressionSessionDecodeFrame(codec->dec_session,
+-                                               sample_buf,
+-                                               0,
+-                                               fctx,
+-                                               &info_flags);
+-    VTDecompressionSessionWaitForAsynchronousFrames(codec->dec_session);
+-    fctx->active = false;
+-    decoded_pb = fctx->pixel_buffer;
+-    cb_status = fctx->status;
+-    fctx->pixel_buffer = NULL;
++        for (;;) {
++            virgl_video_decode_poll();
++            pthread_mutex_lock(&vt_async_mtx);
++            if (runner->broken || runner->canceled) {
++                pthread_mutex_unlock(&vt_async_mtx);
++                break;
++            }
++            if (runner->worker_pending < VT_DEC_MAX_QUEUED &&
++                vt_total_worker_pending < VT_DEC_MAX_TOTAL_QUEUED) {
++                queue_available = true;
++                pthread_mutex_unlock(&vt_async_mtx);
++                break;
++            }
++            if (vt_cond_wait_until_ns(&vt_async_cond, &vt_async_mtx, deadline_ns) == ETIMEDOUT) {
++                if (runner->worker_pending >= VT_DEC_MAX_QUEUED)
++                    runner->broken = true;
++                pthread_mutex_unlock(&vt_async_mtx);
++                break;
++            }
++            pthread_mutex_unlock(&vt_async_mtx);
++        }
+ 
++        if (!queue_available) {
++            CFRelease(sample_buf);
++            goto out;
++        }
++
++        job = calloc(1, sizeof(*job));
++        if (!job) {
++            CFRelease(sample_buf);
++            goto out;
++        }
++        job->codec = codec;
++        job->target = target;
++        job->runner = runner;
++        job->sample_buf = sample_buf;
++        job->target_format = target->format;
++        job->want_16bit = want_16bit;
++        job->async_mode = true;
++        job->submit_ns = vt_now_ns();
++        job->refs = 2;
++
++        if (fmt_current)
++            vt_save_last_param_sets(codec, vps_ptr, vps_len, sps_ptr, sps_len, pps_ptr, pps_len);
++
++        vt_callbacks->decode_pending(codec, target, true);
++        job->pending_notified = true;
++
++        pthread_mutex_lock(&vt_async_mtx);
++        runner->refs++;
++        runner->worker_pending++;
++        vt_total_worker_pending++;
++        job->seq = ++vt_decode_seq_gen;
++        if (vt_jobs_tail)
++            vt_jobs_tail->next = job;
++        else
++            vt_jobs_head = job;
++        vt_jobs_tail = job;
++        pthread_mutex_unlock(&vt_async_mtx);
++
++        dispatch_async_f(runner->queue, job, vt_decode_worker_fn);
++
++        ret = 0;
++        goto out;
++    }
++
++    {
++        struct vt_decode_job sync_job;
++
++        memset(&sync_job, 0, sizeof(sync_job));
++        sync_job.codec = codec;
++        sync_job.target = target;
++        sync_job.async_mode = false;
++
++        status = VTDecompressionSessionDecodeFrame(codec->dec_runner->session,
++                                                   sample_buf,
++                                                   0,
++                                                   &sync_job,
++                                                   &info_flags);
++        VTDecompressionSessionWaitForAsynchronousFrames(codec->dec_runner->session);
++        decoded_pb = sync_job.pixel_buffer;
++        cb_status = sync_job.status;
++    }
++
+     CFRelease(sample_buf);
+ 
+     if (status == kVTVideoDecoderReferenceMissingErr ||
+@@ -901,16 +1542,18 @@
+     {
+         IOSurfaceRef ios = CVPixelBufferGetIOSurface(decoded_pb);
+         if (ios && vt_callbacks && vt_callbacks->decode_completed) {
+-            target->dmabuf.buf = target;
+-            target->dmabuf.iosurface = (void *)ios;
+-            target->dmabuf.format = target->format;
+-            target->dmabuf.is_16bit = want_16bit;
+-            target->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(decoded_pb);
+-            target->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(decoded_pb);
+-            target->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
+-            target->dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
+-            vt_callbacks->decode_completed(codec, &target->dmabuf);
+-            target->dmabuf.iosurface = NULL;
++            struct virgl_video_dma_buf local_dmabuf;
++
++            memset(&local_dmabuf, 0, sizeof(local_dmabuf));
++            local_dmabuf.buf = target;
++            local_dmabuf.iosurface = (void *)ios;
++            local_dmabuf.format = target->format;
++            local_dmabuf.is_16bit = want_16bit;
++            local_dmabuf.width = (uint32_t)CVPixelBufferGetWidth(decoded_pb);
++            local_dmabuf.height = (uint32_t)CVPixelBufferGetHeight(decoded_pb);
++            local_dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
++            local_dmabuf.flags = VIRGL_VIDEO_DMABUF_READ_ONLY;
++            vt_callbacks->decode_completed(codec, &local_dmabuf);
+         }
+     }
+ 
+@@ -1459,21 +2102,23 @@
+         return -1;
+     }
+ 
+-    source->dmabuf.buf = source;
+-    source->dmabuf.iosurface = (void *)ios;
+-    source->dmabuf.format = source->format;
+-    source->dmabuf.is_16bit = codec->enc_is_16bit;
+-    source->dmabuf.width = (uint32_t)CVPixelBufferGetWidth(pb);
+-    source->dmabuf.height = (uint32_t)CVPixelBufferGetHeight(pb);
+-    source->dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
+-    source->dmabuf.flags = VIRGL_VIDEO_DMABUF_WRITE_ONLY;
+-    source->dmabuf.upload_status = &upload_status;
++    {
++        struct virgl_video_dma_buf local_dmabuf;
+ 
+-    if (vt_callbacks && vt_callbacks->encode_upload_picture)
+-        vt_callbacks->encode_upload_picture(codec, &source->dmabuf);
++        memset(&local_dmabuf, 0, sizeof(local_dmabuf));
++        local_dmabuf.buf = source;
++        local_dmabuf.iosurface = (void *)ios;
++        local_dmabuf.format = source->format;
++        local_dmabuf.is_16bit = codec->enc_is_16bit;
++        local_dmabuf.width = (uint32_t)CVPixelBufferGetWidth(pb);
++        local_dmabuf.height = (uint32_t)CVPixelBufferGetHeight(pb);
++        local_dmabuf.num_planes = (uint32_t)IOSurfaceGetPlaneCount(ios);
++        local_dmabuf.flags = VIRGL_VIDEO_DMABUF_WRITE_ONLY;
++        local_dmabuf.upload_status = &upload_status;
+ 
+-    source->dmabuf.upload_status = NULL;
+-    source->dmabuf.iosurface = NULL;
++        if (vt_callbacks && vt_callbacks->encode_upload_picture)
++            vt_callbacks->encode_upload_picture(codec, &local_dmabuf);
++    }
+     if (upload_status != 0) {
+         CVPixelBufferRelease(pb);
+         return -1;
+--- a/src/vrend/vrend_video.h
++++ b/src/vrend/vrend_video.h
+@@ -92,4 +92,19 @@
+                           uint32_t cdc_handle,
+                           uint32_t tgt_handle);
+ 
++struct vrend_resource;
++extern unsigned vrend_video_pending_total;
++extern unsigned vrend_video_upload_sync_count;
++static inline bool vrend_video_has_pending_work(void)
++{
++    return vrend_video_pending_total > 0 || vrend_video_upload_sync_count > 0;
++}
++void vrend_video_decode_poll(void);
++uint64_t vrend_video_decode_seq(void);
++bool vrend_video_decode_done(uint64_t seq);
++bool vrend_video_uploads_done(uint64_t seq);
++bool vrend_video_uploads_wait(uint64_t seq);
++bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms);
++void vrend_video_finish_pending(struct vrend_resource *res);
++
+ #endif /* VREND_VIDEO_H */
+--- a/src/vrend/vrend_video.c
++++ b/src/vrend/vrend_video.c
+@@ -120,7 +120,152 @@
+ 
+     uint32_t num_planes;
+     struct vrend_video_plane planes[3];
++#ifdef __APPLE__
++    unsigned pending_jobs;
++    struct vrend_resource *pending_res[3];
++#endif
+ };
++
++unsigned vrend_video_pending_total = 0;
++unsigned vrend_video_upload_sync_count = 0;
++
++#ifdef __APPLE__
++struct vrend_video_upload_sync {
++    struct list_head head;
++    uint64_t seq;
++    GLsync sync;
++    CGLContextObj cgl_ctx;
++};
++
++static struct list_head vrend_video_upload_syncs = {
++    &vrend_video_upload_syncs,
++    &vrend_video_upload_syncs,
++};
++
++static struct vrend_resource *vrend_video_decode_plane_res(
++        struct vrend_video_buffer *buf, unsigned idx);
++
++static inline bool vrend_video_sync_signaled(GLenum status)
++{
++    return status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
++}
++
++static void vrend_video_clear_buffer_upload_seq(struct vrend_video_buffer *buf)
++{
++    if (!buf)
++        return;
++    for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++) {
++        struct vrend_resource *res = vrend_video_decode_plane_res(buf, i);
++        if (res)
++            res->video_upload_seq = 0;
++    }
++}
++
++static void vrend_video_prune_signaled_syncs(void)
++{
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        if (!entry->sync ||
++            vrend_video_sync_signaled(glClientWaitSync(entry->sync, 0, 0))) {
++            if (entry->sync) {
++                glDeleteSync(entry->sync);
++                entry->sync = NULL;
++            }
++            list_del(&entry->head);
++            if (vrend_video_upload_sync_count > 0)
++                vrend_video_upload_sync_count--;
++            free(entry);
++        }
++    }
++}
++
++static void vrend_video_record_upload_sync(struct vrend_video_buffer *buf,
++                                           CGLContextObj cgl_ctx)
++{
++    uint64_t seq = virgl_video_decode_retiring_seq();
++    GLsync sync;
++    struct vrend_video_upload_sync *entry;
++
++    if (!seq)
++        return;
++
++    vrend_video_prune_signaled_syncs();
++
++    sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    if (!sync) {
++        glFinish();
++        vrend_video_clear_buffer_upload_seq(buf);
++        return;
++    }
++    entry = calloc(1, sizeof(*entry));
++    if (!entry) {
++        glDeleteSync(sync);
++        glFinish();
++        vrend_video_clear_buffer_upload_seq(buf);
++        return;
++    }
++    entry->seq = seq;
++    entry->sync = sync;
++    entry->cgl_ctx = cgl_ctx;
++    list_addtail(&entry->head, &vrend_video_upload_syncs);
++    vrend_video_upload_sync_count++;
++
++    if (buf) {
++        for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++) {
++            struct vrend_resource *res = vrend_video_decode_plane_res(buf, i);
++            if (res)
++                res->video_upload_seq = seq;
++        }
++    }
++}
++
++static void vrend_video_wait_upload_sync(struct vrend_resource *res,
++                                         CGLContextObj cur_ctx)
++{
++    bool found = false;
++
++    if (!res || !res->video_upload_seq || !cur_ctx)
++        return;
++
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        if (entry->seq != res->video_upload_seq)
++            continue;
++        found = true;
++        if (entry->sync) {
++            GLenum status = glClientWaitSync(entry->sync, 0, 0);
++            if (vrend_video_sync_signaled(status)) {
++                glDeleteSync(entry->sync);
++                entry->sync = NULL;
++                list_del(&entry->head);
++                if (vrend_video_upload_sync_count > 0)
++                    vrend_video_upload_sync_count--;
++                free(entry);
++                res->video_upload_seq = 0;
++            } else if (entry->cgl_ctx && entry->cgl_ctx != cur_ctx) {
++                glWaitSync(entry->sync, 0, GL_TIMEOUT_IGNORED);
++            } else if (status != GL_TIMEOUT_EXPIRED) {
++                glFinish();
++            }
++        }
++        break;
++    }
++    if (!found)
++        res->video_upload_seq = 0;
++}
++
++static void vrend_video_clear_upload_syncs(void)
++{
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        list_del(&entry->head);
++        if (entry->sync && CGLGetCurrentContext())
++            glDeleteSync(entry->sync);
++        free(entry);
++    }
++    vrend_video_upload_sync_count = 0;
++}
++#endif
+ 
+ static struct vrend_video_codec *vrend_video_codec(
+         struct virgl_video_codec *codec)
+@@ -343,18 +488,18 @@
+     glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &st->tex_rect);
+     st->scissor = glIsEnabled(GL_SCISSOR_TEST);
+     st->srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+-    glGetBooleanv(GL_COLOR_WRITEMASK, st->color_mask);
++    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, st->color_mask);
+     if (st->scissor)
+         glDisable(GL_SCISSOR_TEST);
+     if (st->srgb)
+         glDisable(GL_FRAMEBUFFER_SRGB);
+-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+ }
+ 
+ static void restore_apple_gl_state(const struct vrend_apple_gl_state *st)
+ {
+-    glColorMask(st->color_mask[0], st->color_mask[1],
+-                st->color_mask[2], st->color_mask[3]);
++    glColorMaski(0, st->color_mask[0], st->color_mask[1],
++                 st->color_mask[2], st->color_mask[3]);
+     if (st->srgb)
+         glEnable(GL_FRAMEBUFFER_SRGB);
+     if (st->scissor)
+@@ -382,6 +527,19 @@
+         *gl_type = is_16bit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+         *bytes_per_texel = is_16bit ? 4u : 2u;
+     }
++}
++
++static struct vrend_resource *vrend_video_decode_plane_res(
++        struct vrend_video_buffer *buf, unsigned idx)
++{
++    if (!buf || idx >= buf->num_planes || idx >= ARRAY_SIZE(buf->pending_res))
++        return NULL;
++    if (buf->pending_jobs > 0)
++        return buf->pending_res[idx];
++    if (!buf->ctx || !buf->ctx->ctx)
++        return NULL;
++    return vrend_renderer_ctx_res_lookup(buf->ctx->ctx,
++                                         buf->planes[idx].res_handle);
+ }
+ 
+ static void upload_iosurface_uv_to_planar(struct vrend_video_buffer *buf,
+@@ -398,10 +556,8 @@
+         io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
+         return;
+ 
+-    res_pair[0] = vrend_renderer_ctx_res_lookup(buf->ctx->ctx,
+-                                                buf->planes[u_plane_idx].res_handle);
+-    res_pair[1] = vrend_renderer_ctx_res_lookup(buf->ctx->ctx,
+-                                                buf->planes[v_plane_idx].res_handle);
++    res_pair[0] = vrend_video_decode_plane_res(buf, u_plane_idx);
++    res_pair[1] = vrend_video_decode_plane_res(buf, v_plane_idx);
+ 
+     save_apple_unpack_state(&ps);
+ 
+@@ -623,13 +779,14 @@
+                       dmabuf->format == PIPE_FORMAT_YV12));
+     direct_planes = is_3plane_420 ? 1u : 2u;
+     save_apple_gl_state(&st);
++    vrend_video_pause_render_condition(true);
++    for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++)
++        vrend_video_wait_upload_sync(vrend_video_decode_plane_res(buf, i), cgl_ctx);
+     glGenFramebuffers(2, fbos);
+ 
+     for (unsigned i = 0; i < direct_planes && i < io_planes &&
+          i < dmabuf->num_planes && i < buf->num_planes; i++) {
+-        struct vrend_video_plane *plane = &buf->planes[i];
+-        struct vrend_resource *res =
+-            vrend_renderer_ctx_res_lookup(buf->ctx->ctx, plane->res_handle);
++        struct vrend_resource *res = vrend_video_decode_plane_res(buf, i);
+         GLenum internal_fmt, gl_fmt, gl_type;
+         size_t bytes_per_texel, io_w, io_h;
+         GLint copy_w, copy_h;
+@@ -707,7 +864,9 @@
+ 
+     if (fbos[0] || fbos[1])
+         glDeleteFramebuffers(2, fbos);
++    vrend_video_pause_render_condition(false);
+     restore_apple_gl_state(&st);
++    vrend_video_record_upload_sync(buf, cgl_ctx);
+     glFlush();
+     return 0;
+ }
+@@ -821,6 +980,7 @@
+         return -1;
+ 
+     save_apple_gl_state(&st);
++    vrend_video_pause_render_condition(true);
+     glGenFramebuffers(2, fbos);
+ 
+     for (unsigned i = 0; i < direct_planes; i++) {
+@@ -919,6 +1079,7 @@
+ 
+     if (fbos[0] || fbos[1])
+         glDeleteFramebuffers(2, fbos);
++    vrend_video_pause_render_condition(false);
+     restore_apple_gl_state(&st);
+     if (!ok)
+         return -1;
+@@ -1060,10 +1221,173 @@
+ 
+     (void)codec;
+ 
++#ifdef __APPLE__
++    if (!CGLGetCurrentContext())
++        vrend_renderer_force_ctx_0();
++#endif
+     sync_dmabuf_to_video_buffer(buf, dmabuf);
++}
++
++#ifdef __APPLE__
++static bool target_has_plane(struct virgl_video_buffer *target, void *arg)
++{
++    struct vrend_video_buffer *buf = vrend_video_buffer(target);
++
++    for (unsigned i = 0; buf && i < ARRAY_SIZE(buf->pending_res); i++) {
++        if (buf->pending_res[i] && buf->pending_res[i] == arg)
++            return true;
++    }
++    return false;
++}
++
++static bool target_is_buffer(struct virgl_video_buffer *target, void *arg)
++{
++    return vrend_video_buffer(target) == arg;
++}
++
++static void vrend_video_finish_buffer_and_planes(struct vrend_video_context *ctx,
++                                                 struct vrend_video_buffer *buf)
++{
++    if (!buf || !vrend_video_has_pending_work())
++        return;
++    if (buf->pending_jobs > 0)
++        virgl_video_decode_finish(target_is_buffer, buf);
++    if (ctx && ctx->ctx) {
++        for (unsigned i = 0; i < buf->num_planes; i++) {
++            struct vrend_resource *res =
++                vrend_renderer_ctx_res_lookup(ctx->ctx, buf->planes[i].res_handle);
++            if (res && (res->video_pending > 0 || res->video_upload_seq > 0))
++                vrend_video_finish_pending(res);
++        }
++    }
+ }
+ 
++static void vrend_video_decode_pending(struct virgl_video_codec *codec,
++                                       struct virgl_video_buffer *target,
++                                       bool pending)
++{
++    struct vrend_video_buffer *buf = vrend_video_buffer(target);
+ 
++    (void)codec;
++    if (!buf)
++        return;
++
++    if (pending) {
++        if (buf->pending_jobs++ == 0 && buf->ctx && buf->ctx->ctx) {
++            for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++) {
++                struct vrend_resource *res =
++                    vrend_renderer_ctx_res_lookup(buf->ctx->ctx, buf->planes[i].res_handle);
++                if (apple_tex_2d_valid(res)) {
++                    vrend_resource_reference(&buf->pending_res[i], res);
++                    res->video_pending++;
++                    vrend_video_pending_total++;
++                }
++            }
++        }
++    } else if (buf->pending_jobs > 0 && --buf->pending_jobs == 0) {
++        for (unsigned i = 0; i < ARRAY_SIZE(buf->pending_res); i++) {
++            struct vrend_resource *res = buf->pending_res[i];
++            if (res) {
++                if (res->video_pending > 0)
++                    res->video_pending--;
++                if (vrend_video_pending_total > 0)
++                    vrend_video_pending_total--;
++                vrend_resource_reference(&buf->pending_res[i], NULL);
++            }
++        }
++    }
++}
++
++void vrend_video_decode_poll(void)
++{
++    virgl_video_decode_poll();
++    if (vrend_video_upload_sync_count > 0 && CGLGetCurrentContext())
++        vrend_video_prune_signaled_syncs();
++}
++
++uint64_t vrend_video_decode_seq(void)
++{
++    return virgl_video_decode_seq();
++}
++
++bool vrend_video_decode_done(uint64_t seq)
++{
++    return virgl_video_decode_done(seq);
++}
++
++bool vrend_video_uploads_done(uint64_t seq)
++{
++    if (!seq)
++        return true;
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        if (entry->seq > seq)
++            continue;
++        if (entry->sync) {
++            GLenum res = glClientWaitSync(entry->sync, 0, 0);
++            if (!vrend_video_sync_signaled(res))
++                return false;
++            glDeleteSync(entry->sync);
++            entry->sync = NULL;
++        }
++        list_del(&entry->head);
++        if (vrend_video_upload_sync_count > 0)
++            vrend_video_upload_sync_count--;
++        free(entry);
++    }
++    return true;
++}
++
++bool vrend_video_uploads_wait(uint64_t seq)
++{
++    if (!seq)
++        return true;
++    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
++                             &vrend_video_upload_syncs, head) {
++        if (entry->seq > seq)
++            continue;
++        if (entry->sync) {
++            GLenum res = glClientWaitSync(entry->sync,
++                                          GL_SYNC_FLUSH_COMMANDS_BIT,
++                                          1000000000ULL);
++            if (!vrend_video_sync_signaled(res))
++                return false;
++            glDeleteSync(entry->sync);
++            entry->sync = NULL;
++        }
++        list_del(&entry->head);
++        if (vrend_video_upload_sync_count > 0)
++            vrend_video_upload_sync_count--;
++        free(entry);
++    }
++    return true;
++}
++
++bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms)
++{
++    return virgl_video_decode_wait(seq, timeout_ms);
++}
++
++void vrend_video_finish_pending(struct vrend_resource *res)
++{
++    if (!res)
++        return;
++    if (res->video_pending)
++        virgl_video_decode_finish(target_has_plane, res);
++    if (res->video_upload_seq)
++        vrend_video_wait_upload_sync(res, CGLGetCurrentContext());
++}
++#else
++void vrend_video_decode_poll(void) {}
++uint64_t vrend_video_decode_seq(void) { return 0; }
++bool vrend_video_decode_done(uint64_t seq) { (void)seq; return true; }
++bool vrend_video_uploads_done(uint64_t seq) { (void)seq; return true; }
++bool vrend_video_uploads_wait(uint64_t seq) { (void)seq; return true; }
++bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms) { (void)seq; (void)timeout_ms; return true; }
++void vrend_video_finish_pending(struct vrend_resource *res) { (void)res; }
++#endif
++
++
+ static void vrend_video_enocde_upload_picture(
+                                 struct virgl_video_codec *codec,
+                                 const struct virgl_video_dma_buf *dmabuf)
+@@ -1343,6 +1667,9 @@
+ 
+ static struct virgl_video_callbacks video_callbacks = {
+     .decode_completed           = vrend_video_decode_completed,
++#ifdef __APPLE__
++    .decode_pending             = vrend_video_decode_pending,
++#endif
+     .encode_upload_picture      = vrend_video_enocde_upload_picture,
+     .encode_completed           = vrend_video_encode_completed,
+ };
+@@ -1360,6 +1687,9 @@
+ void vrend_video_fini(void)
+ {
+     virgl_video_destroy();
++#ifdef __APPLE__
++    vrend_video_clear_upload_syncs();
++#endif
+ }
+ 
+ int vrend_video_fill_caps(union virgl_caps *caps)
+@@ -1899,6 +2229,10 @@
+     cdc->dest_handle = dest_handle;
+     cdc->has_encode_handles = true;
+ 
++#ifdef __APPLE__
++    vrend_video_finish_buffer_and_planes(ctx, src);
++#endif
++
+     int ret = virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
+     if (ret != 0) {
+         cdc->feed_handle = 0;
+@@ -1920,6 +2254,10 @@
+     if (!cdc || !tgt)
+         return -1;
+ 
++#ifdef __APPLE__
++    vrend_video_finish_buffer_and_planes(ctx, tgt);
++#endif
++
+     return virgl_video_end_frame(cdc->codec, tgt->buffer);
+ }
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -122,6 +122,8 @@
+    struct list_head head;
+    bool is_imported;
+    bool bgra_swizzled;
++   uint32_t video_pending;
++   uint64_t video_upload_seq;
+ };
+ 
+ #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
+@@ -650,6 +652,7 @@
+ void vrend_context_emit_string_marker(struct vrend_context *ctx, GLsizei length, const char * message);
+ 
+ struct vrend_video_context *vrend_context_get_video_ctx(struct vrend_context *ctx);
++void vrend_video_pause_render_condition(bool pause);
+ 
+ void *
+ vrend_renderer_resource_d3d11_texture2d(struct pipe_resource *res);
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -103,6 +103,7 @@
+    struct vrend_context *ctx;
+    uint32_t flags;
+    uint64_t fence_id;
++   uint64_t video_dec_seq;
+ 
+    union {
+       GLsync glsyncobj;
+@@ -4894,6 +4895,17 @@
+ 
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
++         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture &&
++             (sub_ctx->surf[i]->texture->video_pending ||
++              sub_ctx->surf[i]->texture->video_upload_seq))
++            vrend_video_finish_pending(sub_ctx->surf[i]->texture);
++      }
++   }
++#endif
+ 
+    vrend_update_frontface_state(sub_ctx);
+    if (sub_ctx->stencil_state_dirty)
+@@ -4962,6 +4974,12 @@
+    if (!has_feature(feat_clear_texture)) {
+       return EINVAL;
+    }
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
++      vrend_video_finish_pending(res);
++#endif
+ 
+    /* 32-bit BGRA resources are always reordered to RGBA ordering before
+     * submission to the host driver. Reorder red/blue color bytes in
+@@ -5015,6 +5033,12 @@
+                                  surf->format);
+       return;
+    }
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work() && surf->texture &&
++                (surf->texture->video_pending || surf->texture->video_upload_seq)))
++      vrend_video_finish_pending(surf->texture);
++#endif
+ 
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+@@ -6034,6 +6058,17 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
++         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture &&
++             (sub_ctx->surf[i]->texture->video_pending ||
++              sub_ctx->surf[i]->texture->video_upload_seq))
++            vrend_video_finish_pending(sub_ctx->surf[i]->texture);
++      }
++   }
++#endif
++
+    vrend_update_frontface_state(sub_ctx);
+    if (ctx->sub->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -6090,6 +6125,34 @@
+       }
+    }
+ 
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      for (int s = PIPE_SHADER_VERTEX; s < PIPE_SHADER_COMPUTE; s++) {
++         struct vrend_shader_view *sv = &sub_ctx->views[s];
++         for (int i = 0; i < sv->max_num_views; i++) {
++            if (sv->views[i] && sv->views[i]->texture &&
++                (sv->views[i]->texture->video_pending ||
++                 sv->views[i]->texture->video_upload_seq))
++               vrend_video_finish_pending(sv->views[i]->texture);
++         }
++         uint32_t mask = sub_ctx->images_used_mask[s];
++         while (mask) {
++            int i = u_bit_scan(&mask);
++            if (sub_ctx->image_views[s][i].texture &&
++                (sub_ctx->image_views[s][i].texture->video_pending ||
++                 sub_ctx->image_views[s][i].texture->video_upload_seq))
++               vrend_video_finish_pending(sub_ctx->image_views[s][i].texture);
++         }
++      }
++      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
++         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture &&
++             (sub_ctx->surf[i]->texture->video_pending ||
++              sub_ctx->surf[i]->texture->video_upload_seq))
++            vrend_video_finish_pending(sub_ctx->surf[i]->texture);
++      }
++   }
++#endif
++
+    vrend_draw_bind_objects(sub_ctx, program_select_result == PROGRAMM_NEW);
+    vrend_fill_sysval_uniform_block(sub_ctx);
+ 
+@@ -6368,6 +6431,26 @@
+    else
+       glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
+ 
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      struct vrend_shader_view *sv = &sub_ctx->views[PIPE_SHADER_COMPUTE];
++      for (int i = 0; i < sv->max_num_views; i++) {
++         if (sv->views[i] && sv->views[i]->texture &&
++             (sv->views[i]->texture->video_pending ||
++              sv->views[i]->texture->video_upload_seq))
++            vrend_video_finish_pending(sv->views[i]->texture);
++      }
++      uint32_t mask = sub_ctx->images_used_mask[PIPE_SHADER_COMPUTE];
++      while (mask) {
++         int i = u_bit_scan(&mask);
++         if (sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture &&
++             (sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture->video_pending ||
++              sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture->video_upload_seq))
++            vrend_video_finish_pending(sub_ctx->image_views[PIPE_SHADER_COMPUTE][i].texture);
++      }
++   }
++#endif
++
+    if (indirect_res) {
+       glDispatchComputeIndirect(indirect_offset);
+    } else {
+@@ -7402,6 +7485,13 @@
+       flush_eventfd(vrend_state.eventfd);
+       mtx_lock(&vrend_state.poll_mutex);
+ 
++#ifdef ENABLE_VIDEO
++      if (vrend_video_has_pending_work()) {
++         vrend_renderer_force_ctx_0();
++         vrend_video_decode_poll();
++         (void)vrend_video_uploads_wait(vrend_video_decode_seq());
++      }
++#endif
+       /* queries must be checked before fences are retired. */
+       vrend_renderer_check_queries();
+ 
+@@ -7420,6 +7510,12 @@
+ 
+    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
+    do_wait(fence, /* can_block */ true);
++#ifdef ENABLE_VIDEO
++   if (fence->video_dec_seq && !vrend_video_decode_done(fence->video_dec_seq)) {
++      (void)vrend_video_decode_wait(fence->video_dec_seq, 2000u);
++      signal_poll = true;
++   }
++#endif
+ 
+    mtx_lock(&vrend_state.fence_mutex);
+    if (vrend_state.use_async_fence_cb) {
+@@ -10228,6 +10324,12 @@
+    if (!vrend_hw_switch_context(ctx, true))
+       return EINVAL;
+ 
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
++      vrend_video_finish_pending(res);
++#endif
++
+    assert(check_transfer_iovec(res, info));
+    if (info->iovec && info->iovec_cnt) {
+       iov = info->iovec;
+@@ -10337,6 +10439,12 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
+       return EINVAL;
+    }
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
++      vrend_video_finish_pending(res);
++#endif
+ 
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+    if (res->gbm_bo) {
+@@ -10496,6 +10604,15 @@
+       return EINVAL;
+    }
+ 
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
++         vrend_video_finish_pending(src_res);
++      if (dst_res->video_pending || dst_res->video_upload_seq)
++         vrend_video_finish_pending(dst_res);
++   }
++#endif
++
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+    if (dst_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
+       bool use_gbm = true;
+@@ -10559,7 +10676,16 @@
+    if (!check_iov_bounds(src_res, info, dst_res->iov, dst_res->num_iovs)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
+       return EINVAL;
++   }
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
++         vrend_video_finish_pending(src_res);
++      if (dst_res->video_pending || dst_res->video_upload_seq)
++         vrend_video_finish_pending(dst_res);
+    }
++#endif
+ 
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+    if (src_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
+@@ -11072,7 +11198,16 @@
+                                    dstx, dsty, dstz, src_box)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, dst_handle);
+       return;
++   }
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
++         vrend_video_finish_pending(src_res);
++      if (dst_res->video_pending || dst_res->video_upload_seq)
++         vrend_video_finish_pending(dst_res);
+    }
++#endif
+ 
+    VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: From %s ms:%d [%d, %d, %d]+[%d, %d, %d] lvl:%d "
+                                    "To %s ms:%d [%d, %d, %d]\n",
+@@ -11654,6 +11789,15 @@
+       return;
+    }
+ 
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work())) {
++      if (src_res->video_pending || src_res->video_upload_seq)
++         vrend_video_finish_pending(src_res);
++      if (dst_res->video_pending || dst_res->video_upload_seq)
++         vrend_video_finish_pending(dst_res);
++   }
++#endif
++
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -11771,6 +11915,11 @@
+    fence->ctx = ctx;
+    fence->flags = flags;
+    fence->fence_id = fence_id;
++#ifdef ENABLE_VIDEO
++   fence->video_dec_seq = vrend_video_has_pending_work() ? vrend_video_decode_seq() : 0;
++#else
++   fence->video_dec_seq = 0;
++#endif
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+    if (vrend_state.use_egl_fence) {
+@@ -11840,7 +11989,14 @@
+    list_inithead(&retired_fences);
+ 
+    if (vrend_state.sync_thread) {
++      uint64_t wait_video_seq = 0;
+       flush_eventfd(vrend_state.eventfd);
++#ifdef ENABLE_VIDEO
++      if (vrend_video_has_pending_work()) {
++         vrend_renderer_force_ctx_0();
++         vrend_video_decode_poll();
++      }
++#endif
+       mtx_lock(&vrend_state.fence_mutex);
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+          /* vrend_free_fences_for_context might have marked the fence invalid
+@@ -11851,6 +12007,18 @@
+             continue;
+          }
+ 
++#ifdef ENABLE_VIDEO
++         if (fence->video_dec_seq) {
++            if (!vrend_video_decode_done(fence->video_dec_seq))
++               break;
++            if (!vrend_video_uploads_done(fence->video_dec_seq)) {
++               wait_video_seq = fence->video_dec_seq;
++               break;
++            }
++            fence->video_dec_seq = 0;
++         }
++#endif
++
+          if (need_fence_retire_signal_locked(fence, &vrend_state.fence_list)) {
+             list_del(&fence->fences);
+             list_addtail(&fence->fences, &retired_fences);
+@@ -11859,10 +12027,47 @@
+          }
+       }
+       mtx_unlock(&vrend_state.fence_mutex);
++#ifdef ENABLE_VIDEO
++      if (wait_video_seq) {
++         vrend_renderer_force_ctx_0();
++         if (vrend_video_uploads_wait(wait_video_seq)) {
++            mtx_lock(&vrend_state.fence_mutex);
++            list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
++               if (!fence->ctx) {
++                  list_del(&fence->fences);
++                  free(fence);
++                  continue;
++               }
++               if (fence->video_dec_seq) {
++                  if (!vrend_video_decode_done(fence->video_dec_seq) ||
++                      !vrend_video_uploads_done(fence->video_dec_seq))
++                     break;
++                  fence->video_dec_seq = 0;
++               }
++               if (need_fence_retire_signal_locked(fence, &vrend_state.fence_list)) {
++                  list_del(&fence->fences);
++                  list_addtail(&fence->fences, &retired_fences);
++               } else {
++                  break;
++               }
++            }
++            mtx_unlock(&vrend_state.fence_mutex);
++         }
++      }
++#endif
+    } else {
+       vrend_renderer_force_ctx_0();
++#ifdef ENABLE_VIDEO
++      vrend_video_decode_poll();
++#endif
+ 
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
++#ifdef ENABLE_VIDEO
++         if (fence->video_dec_seq &&
++             (!vrend_video_decode_done(fence->video_dec_seq) ||
++              !vrend_video_uploads_done(fence->video_dec_seq)))
++            break;
++#endif
+          if (do_wait(fence, /* can_block */ false)) {
+             list_del(&fence->fences);
+             list_addtail(&fence->fences, &retired_fences);
+@@ -12406,6 +12611,12 @@
+                                        ctx->sub->cond_render_gl_mode);
+       }
+    }
++}
++
++void vrend_video_pause_render_condition(bool pause)
++{
++   if (vrend_state.current_ctx && vrend_state.current_ctx->sub)
++      vrend_pause_render_condition(vrend_state.current_ctx, pause);
+ }
+ 
+ void vrend_render_condition(struct vrend_context *ctx,
+@@ -13574,6 +13785,12 @@
+       free(data2);
+       return NULL;
+    }
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work() &&
++                (res->video_pending || res->video_upload_seq)))
++      vrend_video_finish_pending(res);
++#endif
+ 
+    if (has_feature(feat_arb_robustness)) {
+       glBindTexture(res->target, res->gl_id);
+@@ -13985,5 +14202,11 @@
+ 
+    assert(tex->base.target == GL_TEXTURE_2D);
+    assert(!util_format_is_depth_or_stencil(tex->base.base.format));
++
++#ifdef ENABLE_VIDEO
++   if (unlikely(vrend_video_has_pending_work() &&
++                (tex->base.video_pending || tex->base.video_upload_seq)))
++      vrend_video_finish_pending(&tex->base);
++#endif
+ 
+    glBindTexture(GL_TEXTURE_2D, tex->base.gl_id);

@@ -32,10 +32,10 @@ runtime and measured each on an M4 Max:
   `TRYOMARCHY_MAIN_LOOP_QOS=default` keeps the default.
 - `qemu-hda-no-catch-up.patch`: after a stalled main loop (shader compiles
   take 50–80 ms), the HDA output timer no longer takes the whole stall from
-  the guest at once; the debt beyond a small burst is forgiven and QEMU's ring
-  covers it. Codec property `pace` (default on). OmacVM measured median tone
-  breaks per 10 minutes of load from 120 to 50 and full-ring recoveries from
-  62–67 per run to none.
+  the guest at once; the burst is bounded to half the codec ring (`B_SIZE / 2`,
+  ~21 ms at 48 kHz stereo) so normal frame jitter and `hda_timer_sync_adjust`
+  refills pass unharmed while debt beyond a long stall is forgiven and QEMU's
+  ring covers it. Codec property `pace` (default on).
 - `qemu-sdl-audio-capture-thread.patch` and
   `qemu-sdl-audio-playback-thread.patch`: SDL opens, switches and closes the
   Mac's recording and playback devices on threads of their own. Before, a
@@ -45,6 +45,8 @@ runtime and measured each on an M4 Max:
   The guest now gets silence until the device opens, or plays to nobody if it
   never does; QEMU's log says "Try Omarchy: sound: the Mac's audio device
   does not answer" and "... works again".
+
+Try Omarchy also applies `virgl-videotoolbox-async-decode.patch` to `virglrenderer`: when beta hardware video acceleration is enabled, VideoToolbox frame decoding runs on a per-session serial GCD queue instead of blocking QEMU's main loop and BQL during `END_FRAME`. Decoding still waits synchronously (bounded to 1 s per frame) if the guest draws from, copies, encodes, or reuses a target texture before its decode finishes, when a stream rebuilds its decompression session on a parameter-set change, or if a session reaches its queued-frame bound. Set `TRYOMARCHY_VIDEO_DECODE_SYNC=1` to restore synchronous decoding for diagnostics.
 
 In the guest, the `try-omarchy` package starts RTKit with `--no-canary`.
 RTKit's watchdog takes any 10 s in which the VM did not run while its clock

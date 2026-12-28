@@ -1201,6 +1201,47 @@ static void GLAPIENTRY stub_delete_fbos(GLsizei count, UNUSED const GLuint *name
     stub_fbo_del_count += (unsigned)count;
 }
 
+static GLuint stub_bound_tex_2d = 0;
+static unsigned stub_tex_upload_count = 0;
+static GLuint stub_tex_upload_ids[16];
+static unsigned stub_color_mask_global_calls = 0;
+static unsigned stub_color_maski_other_idx = 0;
+static unsigned stub_color_maski_zero_calls = 0;
+static GLenum stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
+static bool stub_fence_sync_fail = false;
+static unsigned stub_fence_sync_created = 0;
+static unsigned stub_fence_sync_deleted = 0;
+static unsigned stub_wait_sync_calls = 0;
+static unsigned stub_finish_calls = 0;
+
+static GLsync GLAPIENTRY stub_fence_sync(UNUSED GLenum condition, UNUSED GLbitfield flags)
+{
+    if (stub_fence_sync_fail)
+        return NULL;
+    stub_fence_sync_created++;
+    return (GLsync)(uintptr_t)(0x1000u + stub_fence_sync_created);
+}
+static GLenum GLAPIENTRY stub_client_wait_sync(UNUSED GLsync sync, UNUSED GLbitfield flags,
+                                               UNUSED GLuint64 timeout)
+{
+    return stub_client_wait_sync_result;
+}
+static void GLAPIENTRY stub_wait_sync(UNUSED GLsync sync, UNUSED GLbitfield flags,
+                                      UNUSED GLuint64 timeout)
+{
+    stub_wait_sync_calls++;
+}
+static void GLAPIENTRY stub_delete_sync(GLsync sync)
+{
+    if (sync)
+        stub_fence_sync_deleted++;
+}
+
+static void GLAPIENTRY stub_bind_texture(GLenum target, GLuint name)
+{
+    if (target == GL_TEXTURE_2D)
+        stub_bound_tex_2d = name;
+}
 static void GLAPIENTRY stub_bind_name(UNUSED GLenum target, UNUSED GLuint name) {}
 static void GLAPIENTRY stub_delete_names(UNUSED GLsizei count, UNUSED const GLuint *names) {}
 static void GLAPIENTRY stub_bind_buffer(UNUSED GLenum target, UNUSED GLuint buffer) {}
@@ -1221,11 +1262,43 @@ static void GLAPIENTRY stub_get_booleanv(UNUSED GLenum pname, GLboolean *params)
     params[2] = GL_TRUE;
     params[3] = GL_TRUE;
 }
+static void GLAPIENTRY stub_get_booleani_v(UNUSED GLenum pname, UNUSED GLuint index, GLboolean *params)
+{
+    params[0] = GL_TRUE;
+    params[1] = GL_FALSE;
+    params[2] = GL_TRUE;
+    params[3] = GL_FALSE;
+}
 static void GLAPIENTRY stub_enable_disable(UNUSED GLenum cap) {}
 static void GLAPIENTRY stub_color_mask(UNUSED GLboolean r, UNUSED GLboolean g,
-                                       UNUSED GLboolean b, UNUSED GLboolean a) {}
+                                       UNUSED GLboolean b, UNUSED GLboolean a)
+{
+    stub_color_mask_global_calls++;
+}
+static void GLAPIENTRY stub_color_maski(GLuint index, UNUSED GLboolean r, UNUSED GLboolean g,
+                                        UNUSED GLboolean b, UNUSED GLboolean a)
+{
+    if (index == 0)
+        stub_color_maski_zero_calls++;
+    else
+        stub_color_maski_other_idx++;
+}
 static void GLAPIENTRY stub_pixel_storei(UNUSED GLenum pname, UNUSED GLint param) {}
-static void GLAPIENTRY stub_finish(void) {}
+static void GLAPIENTRY stub_tex_parameteri(UNUSED GLenum target, UNUSED GLenum pname, UNUSED GLint param) {}
+static void GLAPIENTRY stub_flush(void) {}
+static void GLAPIENTRY stub_finish(void)
+{
+    stub_finish_calls++;
+}
+static void GLAPIENTRY stub_tex_sub_image_2d(GLenum target, UNUSED GLint level,
+                                             UNUSED GLint xoffset, UNUSED GLint yoffset,
+                                             UNUSED GLsizei width, UNUSED GLsizei height,
+                                             UNUSED GLenum format, UNUSED GLenum type,
+                                             UNUSED const void *pixels)
+{
+    if (target == GL_TEXTURE_2D && stub_tex_upload_count < 16u)
+        stub_tex_upload_ids[stub_tex_upload_count++] = stub_bound_tex_2d;
+}
 static bool stub_get_tex_active = false;
 static void GLAPIENTRY stub_get_tex_image(UNUSED GLenum target, UNUSED GLint level,
                                           GLenum format, UNUSED GLenum type,
@@ -1265,7 +1338,7 @@ static void install_gl_stubs(void)
     epoxy_glGenTextures = stub_gen_names;
     epoxy_glGenFramebuffers = stub_gen_fbos;
     epoxy_glGenRenderbuffers = stub_gen_names;
-    epoxy_glBindTexture = stub_bind_name;
+    epoxy_glBindTexture = stub_bind_texture;
     epoxy_glBindFramebuffer = stub_bind_name;
     epoxy_glBindRenderbuffer = stub_bind_name;
     epoxy_glBindBufferARB = stub_bind_buffer;
@@ -1275,12 +1348,21 @@ static void install_gl_stubs(void)
     epoxy_glActiveTexture = stub_active_texture;
     epoxy_glIsEnabled = stub_is_enabled;
     epoxy_glGetBooleanv = stub_get_booleanv;
+    epoxy_glGetBooleani_v = stub_get_booleani_v;
     epoxy_glEnable = stub_enable_disable;
     epoxy_glDisable = stub_enable_disable;
     epoxy_glColorMask = stub_color_mask;
+    epoxy_glColorMaski = stub_color_maski;
     epoxy_glPixelStorei = stub_pixel_storei;
+    epoxy_glTexParameteri = stub_tex_parameteri;
     epoxy_glGetTexImage = stub_get_tex_image;
+    epoxy_glTexSubImage2D = stub_tex_sub_image_2d;
+    epoxy_glFlush = stub_flush;
     epoxy_glFinish = stub_finish;
+    epoxy_glFenceSync = stub_fence_sync;
+    epoxy_glClientWaitSync = stub_client_wait_sync;
+    epoxy_glWaitSync = stub_wait_sync;
+    epoxy_glDeleteSync = stub_delete_sync;
     epoxy_glDeleteTextures = stub_delete_names;
     epoxy_glDeleteFramebuffers = stub_delete_fbos;
     epoxy_glDeleteRenderbuffers = stub_delete_names;
@@ -2373,7 +2455,7 @@ static bool test_apple_vrend_encode_completed_hardening(void)
     CGLPixelFormatObj pix = NULL;
     GLint npix = 0;
     CGLContextObj cgl_ctx = NULL;
-    struct vrend_context ctx;
+    struct vrend_context ctx = { 0 };
     struct vrend_video_context *vctx = NULL;
     struct vrend_resource y_tex, uv_tex, fake_tex, desc_res, dest_res, feed_res;
     union virgl_picture_desc enc_desc;
@@ -2537,6 +2619,623 @@ out:
     return ok;
 }
 
+static struct {
+    unsigned pending_on;
+    unsigned pending_off;
+    unsigned completed_count;
+    struct virgl_video_buffer *completed_order[8];
+    uint32_t last_w;
+    uint32_t last_h;
+    uint8_t last_left_luma;
+    uint8_t last_right_luma;
+} async_dec_state;
+
+static void async_decode_pending_cb(struct virgl_video_codec *codec,
+                                    struct virgl_video_buffer *target,
+                                    bool pending)
+{
+    (void)codec;
+    (void)target;
+    if (pending)
+        async_dec_state.pending_on++;
+    else
+        async_dec_state.pending_off++;
+}
+
+static void async_decode_completed_cb(struct virgl_video_codec *codec,
+                                      const struct virgl_video_dma_buf *dmabuf)
+{
+    IOSurfaceRef ios;
+
+    (void)codec;
+    if (!dmabuf || !dmabuf->iosurface)
+        return;
+
+    if (async_dec_state.completed_count < 8u)
+        async_dec_state.completed_order[async_dec_state.completed_count] = dmabuf->buf;
+    async_dec_state.completed_count++;
+    async_dec_state.last_w = dmabuf->width;
+    async_dec_state.last_h = dmabuf->height;
+
+    ios = (IOSurfaceRef)dmabuf->iosurface;
+    if (IOSurfaceLock(ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        const uint8_t *y_base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 0);
+        size_t y_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 0);
+        size_t y_h = IOSurfaceGetHeightOfPlane(ios, 0);
+        size_t y_w = IOSurfaceGetWidthOfPlane(ios, 0);
+        if (y_base && y_w >= 128u && y_h >= 128u && y_bpr >= y_w) {
+            async_dec_state.last_left_luma = y_base[64u * y_bpr + 32u];
+            async_dec_state.last_right_luma = y_base[64u * y_bpr + 96u];
+        }
+        IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
+    }
+}
+
+static bool async_match_buffer(struct virgl_video_buffer *target, void *arg)
+{
+    return target == arg;
+}
+
+static bool test_apple_videotoolbox_async_decode(void)
+{
+    bool ok = false;
+    bool vt_inited = false;
+    struct virgl_video_callbacks cbs = {
+        .decode_completed = async_decode_completed_cb,
+        .decode_pending = async_decode_pending_cb,
+        .encode_upload_picture = rt_encode_upload_cb,
+        .encode_completed = rt_encode_completed_cb,
+    };
+    struct virgl_video_create_codec_args enc_args = {
+        .profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+        .entrypoint = PIPE_VIDEO_ENTRYPOINT_ENCODE,
+        .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
+        .level = 41u,
+        .width = 128u,
+        .height = 128u,
+        .max_references = 2u,
+    };
+    struct virgl_video_create_codec_args dec_args = enc_args;
+    struct virgl_video_create_buffer_args buf_args = {
+        .format = PIPE_FORMAT_NV12,
+        .width = 128u,
+        .height = 128u,
+        .interlaced = false,
+    };
+    struct virgl_video_codec *enc_codec = NULL, *dec_codec = NULL;
+    struct virgl_video_buffer *src_buf = NULL;
+    struct virgl_video_buffer *dst_bufs[4] = { NULL, NULL, NULL, NULL };
+    union virgl_picture_desc enc_desc, dec_desc;
+    uint8_t *vcl_avcc = NULL;
+    size_t vcl_avcc_len = 0;
+    uint32_t dec_coded_w = 128u;
+    uint32_t dec_coded_h = 128u;
+    const void *slice_ptrs[16];
+    unsigned slice_sizes[16];
+    unsigned num_slices = 0;
+    size_t off = 0;
+
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) {
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but VTIsHardwareDecodeSupported(H.264) returned false", out);
+        puts("SKIP: async VideoToolbox decode test skipped on headless VM runner");
+        return true;
+    }
+
+    memset(&rt_state, 0, sizeof(rt_state));
+    memset(&async_dec_state, 0, sizeof(async_dec_state));
+    CHECK_GOTO(virgl_video_init(-1, &cbs, 0u) == 0, "init virgl_video_vt for async decode", out);
+    vt_inited = true;
+
+    enc_codec = virgl_video_create_codec(&enc_args);
+    src_buf = virgl_video_create_buffer(&buf_args);
+    CHECK_GOTO(enc_codec && src_buf, "create encoder for async decode test", out);
+
+    memset(&enc_desc, 0, sizeof(enc_desc));
+    enc_desc.h264_enc.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+    enc_desc.h264_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
+    enc_desc.h264_enc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+    enc_desc.h264_enc.rate_ctrl[0].target_bitrate = 2000000u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_num = 30u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_den = 1u;
+    enc_desc.h264_enc.pic_ctrl.enc_cabac_enable = 1u;
+    enc_desc.h264_enc.intra_idr_period = 30u;
+    enc_desc.h264_enc.quant_i_frames = 20u;
+    enc_desc.h264_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+
+    CHECK_GOTO(virgl_video_begin_frame(enc_codec, src_buf) == 0, "async test encode begin", out);
+    CHECK_GOTO(virgl_video_encode_bitstream(enc_codec, src_buf, &enc_desc) == 0, "async test encode bitstream", out);
+    CHECK_GOTO(virgl_video_end_frame(enc_codec, src_buf) == 0, "async test encode end", out);
+    CHECK_GOTO(rt_state.encoded_annexb && rt_state.encoded_len > 16u, "async test got IDR bitstream", out);
+
+    memset(&dec_desc, 0, sizeof(dec_desc));
+    populate_h264_desc_from_encoded_annexb(rt_state.encoded_annexb, rt_state.encoded_len,
+                                           &dec_desc.h264, &dec_coded_w, &dec_coded_h,
+                                           &vcl_avcc, &vcl_avcc_len);
+    dec_desc.h264.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+
+    while (off + 4u <= vcl_avcc_len && num_slices < 16u) {
+        uint32_t nlen = ((uint32_t)vcl_avcc[off] << 24) |
+                        ((uint32_t)vcl_avcc[off + 1u] << 16) |
+                        ((uint32_t)vcl_avcc[off + 2u] << 8) |
+                        (uint32_t)vcl_avcc[off + 3u];
+        const uint8_t *nalu = vcl_avcc + off + 4u;
+        off += 4u;
+        if (nlen == 0 || nlen > vcl_avcc_len - off)
+            break;
+        off += nlen;
+        if ((nalu[0] & 0x1fu) >= 1u && (nalu[0] & 0x1fu) <= 5u) {
+            slice_ptrs[num_slices] = nalu;
+            slice_sizes[num_slices] = nlen;
+            num_slices++;
+        }
+    }
+    CHECK_GOTO(num_slices > 0, "async test extracted VCL IDR slice", out);
+
+    dec_args.entrypoint = PIPE_VIDEO_ENTRYPOINT_BITSTREAM;
+    dec_args.width = dec_coded_w;
+    dec_args.height = dec_coded_h;
+    dec_codec = virgl_video_create_codec(&dec_args);
+    buf_args.width = dec_coded_w;
+    buf_args.height = dec_coded_h;
+    for (unsigned i = 0; i < 4u; i++) {
+        dst_bufs[i] = virgl_video_create_buffer(&buf_args);
+        CHECK_GOTO(dst_bufs[i] != NULL, "create async decode target buffer", out);
+    }
+    CHECK_GOTO(dec_codec != NULL, "create async decoder", out);
+
+    /* Submit 3 frames back-to-back asynchronously and verify order + sync barrier. */
+    uint64_t seqs[3];
+    for (unsigned i = 0; i < 3u; i++) {
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst_bufs[i]) == 0, "async begin_frame", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst_bufs[i], &dec_desc,
+                                                num_slices, slice_ptrs, slice_sizes) == 0,
+                   "async decode_bitstream", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_bufs[i]) == 0, "async end_frame", out);
+        seqs[i] = virgl_video_decode_seq();
+    }
+    CHECK_GOTO(async_dec_state.pending_on == 3u, "async decode notified decode_pending(true) for all 3 frames", out);
+    CHECK_GOTO(seqs[0] < seqs[1] && seqs[1] < seqs[2], "async decode sequence numbers advance strictly", out);
+
+    /* Finish only up to buffer 1 via target-scoped barrier, then finish buffer 2. */
+    virgl_video_decode_finish(async_match_buffer, dst_bufs[1]);
+    CHECK_GOTO(virgl_video_decode_done(seqs[1]), "target barrier retired frames through seq[1]", out);
+    virgl_video_decode_finish(async_match_buffer, dst_bufs[2]);
+    CHECK_GOTO(virgl_video_decode_done(seqs[2]), "target barrier retired all 3 frames", out);
+    if (!(async_dec_state.completed_count == 3u &&
+          async_dec_state.pending_off == 3u &&
+          async_dec_state.completed_order[0] == dst_bufs[0] &&
+          async_dec_state.completed_order[1] == dst_bufs[1] &&
+          async_dec_state.completed_order[2] == dst_bufs[2] &&
+          async_dec_state.last_w == dec_coded_w &&
+          async_dec_state.last_h == dec_coded_h &&
+          async_dec_state.last_left_luma > 170u &&
+          async_dec_state.last_right_luma < 85u)) {
+        fprintf(stderr,
+                "async_dec_state: completed=%u pending_on=%u pending_off=%u order_ok=%d "
+                "last=%ux%u (want %ux%u) luma=(%u,%u)\n",
+                async_dec_state.completed_count,
+                async_dec_state.pending_on,
+                async_dec_state.pending_off,
+                (async_dec_state.completed_order[0] == dst_bufs[0] &&
+                 async_dec_state.completed_order[1] == dst_bufs[1] &&
+                 async_dec_state.completed_order[2] == dst_bufs[2]) ? 1 : 0,
+                async_dec_state.last_w, async_dec_state.last_h,
+                dec_coded_w, dec_coded_h,
+                async_dec_state.last_left_luma, async_dec_state.last_right_luma);
+    }
+    CHECK_GOTO(async_dec_state.completed_count == 3u &&
+               async_dec_state.pending_off == 3u &&
+               async_dec_state.completed_order[0] == dst_bufs[0] &&
+               async_dec_state.completed_order[1] == dst_bufs[1] &&
+               async_dec_state.completed_order[2] == dst_bufs[2] &&
+               async_dec_state.last_w == dec_coded_w &&
+               async_dec_state.last_h == dec_coded_h &&
+               async_dec_state.last_left_luma > 170u &&
+               async_dec_state.last_right_luma < 85u,
+               "async decode delivered all 3 frames in FIFO order with accurate pixels and balanced pending hooks", out);
+
+    /* Destroy buffer and codec while a 4th frame is in flight: must cancel cleanly without leaks/UAF. */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst_bufs[3]) == 0, "inflight cancel begin_frame", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst_bufs[3], &dec_desc,
+                                            num_slices, slice_ptrs, slice_sizes) == 0,
+               "inflight cancel decode_bitstream", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_bufs[3]) == 0, "inflight cancel end_frame", out);
+    virgl_video_destroy_buffer(dst_bufs[3]);
+    dst_bufs[3] = NULL;
+    CHECK_GOTO(async_dec_state.pending_off == 4u, "destroying in-flight target clears pending state before free", out);
+    virgl_video_destroy_codec(dec_codec);
+    dec_codec = NULL;
+
+    puts("PASS: asynchronous VideoToolbox decode retires frames in order and cancels in-flight buffer/codec destruction safely");
+    ok = true;
+out:
+    free(vcl_avcc);
+    free(rt_state.encoded_annexb);
+    rt_state.encoded_annexb = NULL;
+    if (dec_codec)
+        virgl_video_destroy_codec(dec_codec);
+    for (unsigned i = 0; i < 4u; i++) {
+        if (dst_bufs[i])
+            virgl_video_destroy_buffer(dst_bufs[i]);
+    }
+    if (enc_codec)
+        virgl_video_destroy_codec(enc_codec);
+    if (src_buf)
+        virgl_video_destroy_buffer(src_buf);
+    if (vt_inited)
+        virgl_video_destroy();
+    return ok;
+}
+
+static bool test_vrend_video_async_integration(void)
+{
+    bool ok = false;
+    CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
+        (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatObj pix = NULL;
+    GLint npix = 0;
+    CGLContextObj cgl_ctx = NULL;
+    CGLContextObj cgl_ctx2 = NULL;
+    struct vrend_context ctx = { 0 };
+    struct vrend_video_context *vctx = NULL;
+    struct vrend_resource y_tex, uv_tex, swap_y_tex;
+    struct vrend_resource enc_desc_res, dec_desc_res, bs_res, dest_res, feed_res;
+    union virgl_picture_desc enc_desc, dec_desc;
+    uint8_t dest_bytes[65536];
+    uint8_t feed_bytes[16];
+    uint8_t *vcl_avcc = NULL;
+    size_t vcl_avcc_len = 0;
+    uint32_t dec_coded_w = 128u, dec_coded_h = 128u;
+    uint32_t plane_handles[2] = { 60u, 61u };
+    struct iovec enc_desc_iov = { .iov_base = &enc_desc, .iov_len = sizeof(enc_desc) };
+    struct iovec dec_desc_iov = { .iov_base = &dec_desc, .iov_len = sizeof(dec_desc) };
+    struct iovec dest_iov = { .iov_base = dest_bytes, .iov_len = sizeof(dest_bytes) };
+    struct iovec feed_iov = { .iov_base = feed_bytes, .iov_len = sizeof(feed_bytes) };
+    struct iovec bs_iov;
+    uint32_t slice_handle = 64u;
+    uint32_t slice_size = 0;
+
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) {
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but VideoToolbox hardware decode unavailable", out);
+        puts("SKIP: VideoToolbox unavailable; skipping vrend_video async integration test");
+        return true;
+    }
+
+    if (CGLChoosePixelFormat(attrs, &pix, &npix) != kCGLNoError || !pix ||
+        CGLCreateContext(pix, NULL, &cgl_ctx) != kCGLNoError || !cgl_ctx ||
+        CGLCreateContext(pix, cgl_ctx, &cgl_ctx2) != kCGLNoError || !cgl_ctx2) {
+        if (cgl_ctx) {
+            CGLReleaseContext(cgl_ctx);
+            cgl_ctx = NULL;
+        }
+        if (pix)
+            CGLReleasePixelFormat(pix);
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but CGL context creation failed", out);
+        puts("SKIP: headless CGL context unavailable; skipping vrend_video async integration test");
+        return true;
+    }
+    CGLReleasePixelFormat(pix);
+    CGLSetCurrentContext(cgl_ctx);
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&y_tex, 0, sizeof(y_tex));
+    memset(&uv_tex, 0, sizeof(uv_tex));
+    memset(&swap_y_tex, 0, sizeof(swap_y_tex));
+    memset(&enc_desc_res, 0, sizeof(enc_desc_res));
+    memset(&dec_desc_res, 0, sizeof(dec_desc_res));
+    memset(&bs_res, 0, sizeof(bs_res));
+    memset(&dest_res, 0, sizeof(dest_res));
+    memset(&feed_res, 0, sizeof(feed_res));
+    memset(&enc_desc, 0, sizeof(enc_desc));
+    memset(&dec_desc, 0, sizeof(dec_desc));
+    memset(dest_bytes, 0, sizeof(dest_bytes));
+    memset(feed_bytes, 0, sizeof(feed_bytes));
+
+    install_gl_stubs();
+    stub_get_tex_active = true;
+    stub_tex_upload_count = 0;
+    stub_color_mask_global_calls = 0;
+    stub_color_maski_other_idx = 0;
+    stub_color_maski_zero_calls = 0;
+
+    CHECK_GOTO(vrend_video_init(-1) == 0, "vrend_video_init(-1) for async integration", out);
+    ctx.res_hash = vrend_ctx_resource_init_table();
+    CHECK_GOTO(ctx.res_hash != NULL, "init ctx res_hash for async integration", out);
+    vctx = vrend_video_create_context(&ctx);
+    CHECK_GOTO(vctx != NULL, "create vrend_video_context for async integration", out);
+
+    pipe_reference_init(&y_tex.base.reference, 1);
+    y_tex.base.target = PIPE_TEXTURE_2D;
+    y_tex.base.width0 = 128u;
+    y_tex.base.height0 = 128u;
+    y_tex.base.format = PIPE_FORMAT_R8_UNORM;
+    y_tex.target = GL_TEXTURE_2D;
+    y_tex.gl_id = 501u;
+    y_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    pipe_reference_init(&uv_tex.base.reference, 1);
+    uv_tex.base.target = PIPE_TEXTURE_2D;
+    uv_tex.base.width0 = 64u;
+    uv_tex.base.height0 = 64u;
+    uv_tex.base.format = PIPE_FORMAT_R8G8_UNORM;
+    uv_tex.target = GL_TEXTURE_2D;
+    uv_tex.gl_id = 502u;
+    uv_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    pipe_reference_init(&swap_y_tex.base.reference, 1);
+    swap_y_tex.base.target = PIPE_TEXTURE_2D;
+    swap_y_tex.base.width0 = 128u;
+    swap_y_tex.base.height0 = 128u;
+    swap_y_tex.base.format = PIPE_FORMAT_R8_UNORM;
+    swap_y_tex.target = GL_TEXTURE_2D;
+    swap_y_tex.gl_id = 999u;
+    swap_y_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    enc_desc.h264_enc.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+    enc_desc.h264_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
+    enc_desc.h264_enc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+    enc_desc.h264_enc.rate_ctrl[0].target_bitrate = 1000000u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_num = 30u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_den = 1u;
+    enc_desc.h264_enc.pic_ctrl.enc_cabac_enable = 1u;
+    enc_desc.h264_enc.intra_idr_period = 30u;
+    enc_desc.h264_enc.quant_i_frames = 24u;
+    enc_desc.h264_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+
+    enc_desc_res.base.target = PIPE_BUFFER;
+    enc_desc_res.base.width0 = sizeof(enc_desc);
+    enc_desc_res.iov = &enc_desc_iov;
+    enc_desc_res.num_iovs = 1u;
+
+    dest_res.base.target = PIPE_BUFFER;
+    dest_res.base.width0 = sizeof(dest_bytes);
+    dest_res.iov = &dest_iov;
+    dest_res.num_iovs = 1u;
+
+    feed_res.base.target = PIPE_BUFFER;
+    feed_res.base.width0 = sizeof(feed_bytes);
+    feed_res.iov = &feed_iov;
+    feed_res.num_iovs = 1u;
+
+    vrend_ctx_resource_insert(ctx.res_hash, 60u, &y_tex);
+    vrend_ctx_resource_insert(ctx.res_hash, 61u, &uv_tex);
+    vrend_ctx_resource_insert(ctx.res_hash, 62u, &enc_desc_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 63u, &dest_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 65u, &feed_res);
+
+    /* Produce a real H.264 IDR bitstream via production vrend_video encode. */
+    CHECK_GOTO(vrend_video_create_codec(vctx, 10u,
+                                        PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+                                        PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                        PIPE_VIDEO_CHROMA_FORMAT_420,
+                                        41u, 128u, 128u, 2u, 0u) == 0,
+               "create production encode codec", out);
+    CHECK_GOTO(vrend_video_create_buffer(vctx, 200u, PIPE_FORMAT_NV12,
+                                         128u, 128u, plane_handles, 2u) == 0,
+               "create buffer 200 sharing Y/UV planes", out);
+    CHECK_GOTO(vrend_video_create_buffer(vctx, 201u, PIPE_FORMAT_NV12,
+                                         128u, 128u, plane_handles, 2u) == 0,
+               "create second buffer 201 sharing same Y/UV planes", out);
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 10u, 200u) == 0, "seed encode begin", out);
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 10u, 200u, 63u, 62u, 65u) == 0, "seed encode bitstream", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 10u, 200u) == 0, "seed encode end", out);
+    {
+        uint32_t coded_sz = 0;
+        memcpy(&coded_sz, feed_bytes + 4, sizeof(coded_sz));
+        CHECK_GOTO(feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_SUCCESS && coded_sz > 16u,
+                   "seed encode produced valid IDR", out);
+        populate_h264_desc_from_encoded_annexb(dest_bytes, coded_sz,
+                                               &dec_desc.h264, &dec_coded_w, &dec_coded_h,
+                                               &vcl_avcc, &vcl_avcc_len);
+    }
+    dec_desc.h264.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+    CHECK_GOTO(vcl_avcc && vcl_avcc_len > 4u, "extracted VCL IDR for production async test", out);
+    {
+        size_t off = 0;
+        const uint8_t *first_vcl = NULL;
+        while (off + 4u <= vcl_avcc_len) {
+            uint32_t nlen = ((uint32_t)vcl_avcc[off] << 24) |
+                            ((uint32_t)vcl_avcc[off + 1u] << 16) |
+                            ((uint32_t)vcl_avcc[off + 2u] << 8) |
+                            (uint32_t)vcl_avcc[off + 3u];
+            const uint8_t *nalu = vcl_avcc + off + 4u;
+            off += 4u;
+            if (nlen == 0 || nlen > vcl_avcc_len - off)
+                break;
+            off += nlen;
+            if ((nalu[0] & 0x1fu) >= 1u && (nalu[0] & 0x1fu) <= 5u) {
+                first_vcl = nalu;
+                slice_size = nlen;
+                break;
+            }
+        }
+        CHECK_GOTO(first_vcl && slice_size > 0, "found first VCL slice for production async test", out);
+        bs_iov.iov_base = (void *)first_vcl;
+        bs_iov.iov_len = slice_size;
+    }
+    bs_res.base.target = PIPE_BUFFER;
+    bs_res.base.width0 = slice_size;
+    bs_res.iov = &bs_iov;
+    bs_res.num_iovs = 1u;
+
+    dec_desc_res.base.target = PIPE_BUFFER;
+    dec_desc_res.base.width0 = sizeof(dec_desc);
+    dec_desc_res.iov = &dec_desc_iov;
+    dec_desc_res.num_iovs = 1u;
+
+    vrend_ctx_resource_insert(ctx.res_hash, 64u, &bs_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 66u, &dec_desc_res);
+
+    CHECK_GOTO(vrend_video_create_codec(vctx, 11u,
+                                        PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+                                        PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                        PIPE_VIDEO_CHROMA_FORMAT_420,
+                                        41u, dec_coded_w, dec_coded_h, 2u, 0u) == 0,
+               "create production decode codec", out);
+
+    /* Case 1: async decode + swap handle 60 while in flight -> upload MUST hit snapshotted gl_id 501, not 999. */
+    stub_tex_upload_count = 0;
+    stub_color_mask_global_calls = 0;
+    stub_color_maski_other_idx = 0;
+    stub_color_maski_zero_calls = 0;
+    stub_fence_sync_fail = false;
+    stub_fence_sync_created = 0;
+    stub_fence_sync_deleted = 0;
+    stub_wait_sync_calls = 0;
+    stub_finish_calls = 0;
+    stub_client_wait_sync_result = GL_TIMEOUT_EXPIRED;
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "prod async begin 1", out);
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+               "prod async decode 1", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "prod async end 1", out);
+    uint64_t async_seq1 = vrend_video_decode_seq();
+    CHECK_GOTO(y_tex.video_pending == 1u && uv_tex.video_pending == 1u && vrend_video_pending_total == 2u,
+               "plane resources marked pending while async decode is in flight", out);
+    vrend_ctx_resource_remove(ctx.res_hash, 60u);
+    vrend_ctx_resource_insert(ctx.res_hash, 60u, &swap_y_tex);
+    vrend_video_finish_pending(&y_tex);
+    CHECK_GOTO(y_tex.video_pending == 0u && uv_tex.video_pending == 0u && vrend_video_pending_total == 0u,
+               "finish_pending cleared plane markers", out);
+    CHECK_GOTO(stub_fence_sync_created == 1u && !vrend_video_uploads_done(async_seq1),
+               "pending upload GLsync holds dependent guest fence until GPU signals", out);
+    /* Cross-context texture use before upload GLsync signals must emit GPU glWaitSync. */
+    CGLSetCurrentContext(cgl_ctx2);
+    vrend_video_finish_pending(&y_tex);
+    CHECK_GOTO(stub_wait_sync_calls == 1u,
+               "cross-context texture use issues glWaitSync on un-signaled upload", out);
+    CGLSetCurrentContext(cgl_ctx);
+    /* Blocking wait timeout must not retire or delete the fence. */
+    CHECK_GOTO(!vrend_video_uploads_wait(async_seq1) &&
+               stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u,
+               "blocking upload wait timeout preserves fence", out);
+    /* GL_WAIT_FAILED must not retire or delete the fence in any helper. */
+    stub_client_wait_sync_result = GL_WAIT_FAILED;
+    vrend_video_decode_poll();
+    CHECK_GOTO(stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u,
+               "GL_WAIT_FAILED during poll pruning preserves fence", out);
+    CHECK_GOTO(!vrend_video_uploads_done(async_seq1) &&
+               !vrend_video_uploads_wait(async_seq1) &&
+               stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u,
+               "GL_WAIT_FAILED in uploads_done/wait preserves fence", out);
+    CGLSetCurrentContext(cgl_ctx2);
+    vrend_video_finish_pending(&y_tex);
+    CHECK_GOTO(stub_wait_sync_calls == 2u &&
+               stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u &&
+               y_tex.video_upload_seq == async_seq1,
+               "GL_WAIT_FAILED on cross-context read preserves fence and emits glWaitSync", out);
+    CGLSetCurrentContext(cgl_ctx);
+    /* GL_CONDITION_SATISFIED on blocking wait retires and deletes the fence cleanly. */
+    stub_client_wait_sync_result = GL_CONDITION_SATISFIED;
+    CHECK_GOTO(vrend_video_uploads_wait(async_seq1) && stub_fence_sync_deleted == 1u &&
+               vrend_video_upload_sync_count == 0u,
+               "GL_CONDITION_SATISFIED on blocking wait retires and deletes sync object", out);
+    stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
+    CHECK_GOTO(stub_tex_upload_count == 2u &&
+               stub_tex_upload_ids[0] == 501u && stub_tex_upload_ids[1] == 502u,
+               "async completion wrote snapshotted original textures despite handle swap", out);
+    CHECK_GOTO(stub_color_mask_global_calls == 0u &&
+               stub_color_maski_other_idx == 0u &&
+               stub_color_maski_zero_calls >= 2u,
+               "async completion preserved independent MRT color masks via glColorMaski(0)", out);
+
+    /* Restore handle 60 to y_tex. */
+    vrend_ctx_resource_remove(ctx.res_hash, 60u);
+    vrend_ctx_resource_insert(ctx.res_hash, 60u, &y_tex);
+
+    /* Case 2: same-target back-to-back reuse flushes cleanly without reentrancy corruption. */
+    stub_tex_upload_count = 0;
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "prod reuse begin 1", out);
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+               "prod reuse decode 1", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "prod reuse end 1", out);
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "prod reuse begin 2", out);
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+               "prod reuse decode 2", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "prod reuse end 2", out);
+    /* Case 3: immediate encode from a DIFFERENT buffer (201) sharing the same planes flushes decode 2 first. */
+    memset(feed_bytes, 0, sizeof(feed_bytes));
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 10u, 201u) == 0, "shared-plane encode begin", out);
+    CHECK_GOTO(vrend_video_encode_bitstream(vctx, 10u, 201u, 63u, 62u, 65u) == 0,
+               "shared-plane encode flushes pending decode on buffer 200 first", out);
+    CHECK_GOTO(y_tex.video_pending == 0u && vrend_video_pending_total == 0u,
+               "shared-plane encode cleared pending decode before uploading", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 10u, 201u) == 0, "shared-plane encode end", out);
+    CHECK_GOTO(feed_bytes[0] == VIRGL_VIDEO_ENCODE_STAT_SUCCESS && stub_tex_upload_count == 4u,
+               "same-target reuse + shared-plane encode completed all uploads and succeeded", out);
+
+    /* Case 4: TRYOMARCHY_VIDEO_DECODE_SYNC=1 must not allocate or leak upload GLsyncs. */
+    {
+        CHECK_GOTO(vrend_video_uploads_done(vrend_video_decode_seq()) &&
+                   vrend_video_upload_sync_count == 0u,
+                   "prior async upload syncs drained before sync-mode check", out);
+        unsigned created_before = stub_fence_sync_created;
+        setenv("TRYOMARCHY_VIDEO_DECODE_SYNC", "1", 1);
+        CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "sync mode begin", out);
+        CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+                   "sync mode decode", out);
+        CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "sync mode end", out);
+        unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
+        CHECK_GOTO(stub_fence_sync_created == created_before && vrend_video_upload_sync_count == 0u,
+                   "synchronous diagnostic decode allocates no upload GLsyncs", out);
+    }
+
+    /* Case 4b: failed glFenceSync finishes synchronously in the issuing context. */
+    {
+        unsigned finish_before = stub_finish_calls;
+        unsigned created_before = stub_fence_sync_created;
+        stub_fence_sync_fail = true;
+        CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "fence fail begin", out);
+        CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+                   "fence fail decode", out);
+        CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "fence fail end", out);
+        vrend_video_finish_pending(&y_tex);
+        stub_fence_sync_fail = false;
+        CHECK_GOTO(stub_fence_sync_created == created_before &&
+                   stub_finish_calls == finish_before + 1u &&
+                   vrend_video_upload_sync_count == 0u &&
+                   y_tex.video_upload_seq == 0u,
+                   "failed glFenceSync calls glFinish synchronously instead of leaving upload untracked", out);
+    }
+
+    /* Case 5: destroy context while a decode is in flight -> releases all refs and clears pending counters. */
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "inflight ctx destroy begin", out);
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+               "inflight ctx destroy decode", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "inflight ctx destroy end", out);
+    vrend_video_destroy_context(vctx);
+    vctx = NULL;
+    CHECK_GOTO(y_tex.video_pending == 0u && uv_tex.video_pending == 0u &&
+               vrend_video_pending_total == 0u &&
+               y_tex.base.reference.count == 1 && uv_tex.base.reference.count == 1,
+               "in-flight context teardown cleared pending markers without leaking resource refs", out);
+
+    puts("PASS: vrend_video async integration snapshots planes, preserves MRT masks, serializes reuse/encode, and cleans up refs");
+    ok = true;
+out:
+    stub_fence_sync_fail = false;
+    stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
+    unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
+    stub_get_tex_active = false;
+    free(vcl_avcc);
+    if (vctx)
+        vrend_video_destroy_context(vctx);
+    if (ctx.res_hash)
+        vrend_ctx_resource_fini_table(ctx.res_hash);
+    vrend_video_fini();
+    if (cgl_ctx2)
+        CGLReleaseContext(cgl_ctx2);
+    if (cgl_ctx) {
+        CGLSetCurrentContext(NULL);
+        CGLReleaseContext(cgl_ctx);
+    }
+    return ok;
+}
+
 static bool test_apple_videotoolbox_roundtrip(void)
 {
     return run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
@@ -2544,7 +3243,9 @@ static bool test_apple_videotoolbox_roundtrip(void)
            run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN,
                                     PIPE_FORMAT_NV12, "HEVC Main NV12") &&
            run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
-                                    PIPE_FORMAT_P010, "HEVC Main10 P010");
+                                    PIPE_FORMAT_P010, "HEVC Main10 P010") &&
+           test_apple_videotoolbox_async_decode() &&
+           test_vrend_video_async_integration();
 }
 #endif
 #endif
