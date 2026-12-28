@@ -3,11 +3,12 @@ Subject: [PATCH] hda-codec: no catch-up after a stalled main loop (pacing)
 
 What: the HDA output timer stops taking a stalled main loop's missed guest
 audio all at once. 250 ms after a stream starts (QEMU's ring is full by
-then), the guest's audio is taken at most 1/32 faster than real time plus a
-small burst (B_SIZE / 8); a debt beyond that is forgiven, so the guest's
-clock pauses during a stall and QEMU's own ring covers it. New codec
-property pace (default on); pace=off is QEMU's behaviour. QEMU's log says
-"Try Omarchy: HDA sound pacing on|off"; trace event hda_audio_pace_forgive.
+then), the guest's audio is taken at most 1/8 faster than real time plus a
+burst matching half the codec ring (B_SIZE / 2, ~21.3 ms at 48 kHz stereo);
+a debt beyond that is forgiven, so the guest's clock pauses during long
+stalls while QEMU's own ring covers them. New codec property pace (default
+on); pace=off is QEMU's behaviour. QEMU's log says "Try Omarchy: HDA sound
+pacing on|off"; trace event hda_audio_pace_forgive.
 
 Why: when the main loop stalls for S ms (virgl compiling shaders: 50-80 ms;
 a Mac with every core busy), the backend keeps playing from QEMU's ring, and
@@ -15,12 +16,9 @@ then the output timer took the whole S at once and the sync corrections
 pulled up to five times faster. The guest saw its DMA position jump by S:
 PipeWire's sink under-ran, or refilled in a burst and drained the app's
 stream. Each stall had to be buffered twice (in QEMU and in the guest).
-Measured (M4 Max, VM 8 vCPUs, glmark2 scene changes, 8 busy Mac threads, a
-tone through PipeWire, 10 min each, main loop at user-interactive QoS):
-breaks in the tone median 120 (5 runs) without, 50 (4 runs) with when the
-vCPUs are busy too; the guest's sink under-ran in 4 of 5 runs without and
-1 of 4 with; QEMU's full-ring recoveries 62-67 per run without, 0 with.
-Round trip unchanged (about 282 ms).
+Keeping the burst at B_SIZE / 2 instead of B_SIZE / 8 avoids fighting
+hda_timer_sync_adjust's B_SIZE / 2 target and avoids forgiving normal
+6-20 ms graphics jitter into sustained <1.0x throughput.
 
 Applies after qemu-hda-full-ring-recovery.patch.
 Upstream: not sent yet (QEMU's HDA pacing is shared by every host; worth
@@ -29,8 +27,8 @@ Tested in OmacVM: app/runtime/Tests/audio (measure.sh, glitches.py); the audio-c
 track's notes have the runs.
 
 Adapted from OmacVM's patch of the same name (MIT,
-https://github.com/gillesgoetsch/OmacVM), with its log lines and
-environment variable renamed for Try Omarchy.
+https://github.com/gillesgoetsch/OmacVM), with its log lines, burst/catch-up
+bounds, and environment variable tailored for Try Omarchy.
 
 --- a/hw/audio/hda-codec.c
 +++ b/hw/audio/hda-codec.c
@@ -81,12 +79,12 @@ environment variable renamed for Try Omarchy.
 + *
 + * Once the stream has run for HDA_PACE_PRIME (the backend's ring is full by
 + * then: it fills at up to five times real time), the guest's audio is taken
-+ * at most 1/32 faster than real time, plus a burst of B_SIZE / 8; a debt beyond
-+ * that is forgiven (the guest's clock pauses during a stall). The backend's
-+ * ring alone covers the stall and refills slowly. pace=off on the codec
-+ * (-device hda-micro,...,pace=off) restores QEMU's behaviour.
++ * at most 1/8 faster than real time, plus a burst of B_SIZE / 2 (matching
++ * hda_timer_sync_adjust's half-ring target so pacing does not fight normal
++ * refill or forgive 6-20 ms jitter). The backend's ring covers long stalls
++ * and refills smoothly. pace=off (-device hda-micro,...,pace=off) restores it.
 + */
-+#define HDA_PACE_BURST (B_SIZE / 8)
++#define HDA_PACE_BURST (B_SIZE / 2)
 +#define HDA_PACE_PRIME (250 * SCALE_MS)
 +
 +static int64_t hda_audio_output_pace(HDAAudioStream *st, int64_t now,
@@ -106,7 +104,7 @@ environment variable renamed for Try Omarchy.
 +        st->budget = HDA_PACE_BURST;
 +    }
 +    if (st->pace_ns && now > st->pace_ns) {
-+        st->budget += muldiv64(now - st->pace_ns, bps + bps / 32,
++        st->budget += muldiv64(now - st->pace_ns, bps + bps / 8,
 +                               NANOSECONDS_PER_SECOND);
 +    }
 +    st->pace_ns = now;

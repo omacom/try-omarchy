@@ -32,10 +32,14 @@ runtime and measured each on an M4 Max:
   `TRYOMARCHY_MAIN_LOOP_QOS=default` keeps the default.
 - `qemu-hda-no-catch-up.patch`: after a stalled main loop (shader compiles
   take 50–80 ms), the HDA output timer no longer takes the whole stall from
-  the guest at once; the debt beyond a small burst is forgiven and QEMU's ring
-  covers it. Codec property `pace` (default on). OmacVM measured median tone
-  breaks per 10 minutes of load from 120 to 50 and full-ring recoveries from
-  62–67 per run to none.
+  the guest at once; the burst is bounded to half the codec ring (`B_SIZE / 2`,
+  ~21 ms at 48 kHz stereo) so normal frame jitter and `hda_timer_sync_adjust`
+  refills pass unharmed while debt beyond a long stall is forgiven and QEMU's
+  ring covers it. Codec property `pace` (default on).
+- `virgl-videotoolbox-async-decode.patch`: when beta hardware video
+  acceleration is enabled, VideoToolbox frame decoding runs on a per-codec
+  serial queue instead of blocking QEMU's main loop and BQL, so 1 ms audio
+  timers keep running while one or more hardware video streams play.
 - `qemu-sdl-audio-capture-thread.patch` and
   `qemu-sdl-audio-playback-thread.patch`: SDL opens, switches and closes the
   Mac's recording and playback devices on threads of their own. Before, a

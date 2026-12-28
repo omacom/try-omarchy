@@ -2537,6 +2537,233 @@ out:
     return ok;
 }
 
+static struct {
+    unsigned pending_on;
+    unsigned pending_off;
+    unsigned completed_count;
+    struct virgl_video_buffer *completed_order[8];
+    uint32_t last_w;
+    uint32_t last_h;
+    uint8_t last_left_luma;
+    uint8_t last_right_luma;
+} async_dec_state;
+
+static void async_decode_pending_cb(struct virgl_video_codec *codec,
+                                    struct virgl_video_buffer *target,
+                                    bool pending)
+{
+    (void)codec;
+    (void)target;
+    if (pending)
+        async_dec_state.pending_on++;
+    else
+        async_dec_state.pending_off++;
+}
+
+static void async_decode_completed_cb(struct virgl_video_codec *codec,
+                                      const struct virgl_video_dma_buf *dmabuf)
+{
+    IOSurfaceRef ios;
+
+    (void)codec;
+    if (!dmabuf || !dmabuf->iosurface)
+        return;
+
+    if (async_dec_state.completed_count < 8u)
+        async_dec_state.completed_order[async_dec_state.completed_count] = dmabuf->buf;
+    async_dec_state.completed_count++;
+    async_dec_state.last_w = dmabuf->width;
+    async_dec_state.last_h = dmabuf->height;
+
+    ios = (IOSurfaceRef)dmabuf->iosurface;
+    if (IOSurfaceLock(ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        const uint8_t *y_base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 0);
+        size_t y_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 0);
+        size_t y_h = IOSurfaceGetHeightOfPlane(ios, 0);
+        size_t y_w = IOSurfaceGetWidthOfPlane(ios, 0);
+        if (y_base && y_w >= 16u && y_h >= 16u && y_bpr >= y_w) {
+            async_dec_state.last_left_luma = y_base[(y_h / 2u) * y_bpr + (y_w / 4u)];
+            async_dec_state.last_right_luma = y_base[(y_h / 2u) * y_bpr + (3u * y_w / 4u)];
+        }
+        IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
+    }
+}
+
+static bool async_match_buffer(struct virgl_video_buffer *target, void *arg)
+{
+    return target == arg;
+}
+
+static bool test_apple_videotoolbox_async_decode(void)
+{
+    bool ok = false;
+    bool vt_inited = false;
+    struct virgl_video_callbacks cbs = {
+        .decode_completed = async_decode_completed_cb,
+        .decode_pending = async_decode_pending_cb,
+        .encode_upload_picture = rt_encode_upload_cb,
+        .encode_completed = rt_encode_completed_cb,
+    };
+    struct virgl_video_create_codec_args enc_args = {
+        .profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
+        .entrypoint = PIPE_VIDEO_ENTRYPOINT_ENCODE,
+        .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
+        .level = 41u,
+        .width = 128u,
+        .height = 128u,
+        .max_references = 2u,
+    };
+    struct virgl_video_create_codec_args dec_args = enc_args;
+    struct virgl_video_create_buffer_args buf_args = {
+        .format = PIPE_FORMAT_NV12,
+        .width = 128u,
+        .height = 128u,
+        .interlaced = false,
+    };
+    struct virgl_video_codec *enc_codec = NULL, *dec_codec = NULL;
+    struct virgl_video_buffer *src_buf = NULL;
+    struct virgl_video_buffer *dst_bufs[4] = { NULL, NULL, NULL, NULL };
+    union virgl_picture_desc enc_desc, dec_desc;
+    uint8_t *vcl_avcc = NULL;
+    size_t vcl_avcc_len = 0;
+    uint32_t dec_coded_w = 128u;
+    uint32_t dec_coded_h = 128u;
+    const void *slice_ptrs[16];
+    unsigned slice_sizes[16];
+    unsigned num_slices = 0;
+    size_t off = 0;
+
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) {
+        CHECK_GOTO(!require_vt_hw(),
+                   "OMARCHY_REQUIRE_VT=1 set but VTIsHardwareDecodeSupported(H.264) returned false", out);
+        puts("SKIP: async VideoToolbox decode test skipped on headless VM runner");
+        return true;
+    }
+
+    memset(&rt_state, 0, sizeof(rt_state));
+    memset(&async_dec_state, 0, sizeof(async_dec_state));
+    CHECK_GOTO(virgl_video_init(-1, &cbs, 0u) == 0, "init virgl_video_vt for async decode", out);
+    vt_inited = true;
+
+    enc_codec = virgl_video_create_codec(&enc_args);
+    src_buf = virgl_video_create_buffer(&buf_args);
+    CHECK_GOTO(enc_codec && src_buf, "create encoder for async decode test", out);
+
+    memset(&enc_desc, 0, sizeof(enc_desc));
+    enc_desc.h264_enc.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+    enc_desc.h264_enc.base.entry_point = PIPE_VIDEO_ENTRYPOINT_ENCODE;
+    enc_desc.h264_enc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+    enc_desc.h264_enc.rate_ctrl[0].target_bitrate = 2000000u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_num = 30u;
+    enc_desc.h264_enc.rate_ctrl[0].frame_rate_den = 1u;
+    enc_desc.h264_enc.pic_ctrl.enc_cabac_enable = 1u;
+    enc_desc.h264_enc.intra_idr_period = 30u;
+    enc_desc.h264_enc.quant_i_frames = 20u;
+    enc_desc.h264_enc.picture_type = PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+
+    CHECK_GOTO(virgl_video_begin_frame(enc_codec, src_buf) == 0, "async test encode begin", out);
+    CHECK_GOTO(virgl_video_encode_bitstream(enc_codec, src_buf, &enc_desc) == 0, "async test encode bitstream", out);
+    CHECK_GOTO(virgl_video_end_frame(enc_codec, src_buf) == 0, "async test encode end", out);
+    CHECK_GOTO(rt_state.encoded_annexb && rt_state.encoded_len > 16u, "async test got IDR bitstream", out);
+
+    memset(&dec_desc, 0, sizeof(dec_desc));
+    populate_h264_desc_from_encoded_annexb(rt_state.encoded_annexb, rt_state.encoded_len,
+                                           &dec_desc.h264, &dec_coded_w, &dec_coded_h,
+                                           &vcl_avcc, &vcl_avcc_len);
+    dec_desc.h264.base.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+
+    while (off + 4u <= vcl_avcc_len && num_slices < 16u) {
+        uint32_t nlen = ((uint32_t)vcl_avcc[off] << 24) |
+                        ((uint32_t)vcl_avcc[off + 1u] << 16) |
+                        ((uint32_t)vcl_avcc[off + 2u] << 8) |
+                        (uint32_t)vcl_avcc[off + 3u];
+        const uint8_t *nalu = vcl_avcc + off + 4u;
+        off += 4u;
+        if (nlen == 0 || nlen > vcl_avcc_len - off)
+            break;
+        off += nlen;
+        if ((nalu[0] & 0x1fu) >= 1u && (nalu[0] & 0x1fu) <= 5u) {
+            slice_ptrs[num_slices] = nalu;
+            slice_sizes[num_slices] = nlen;
+            num_slices++;
+        }
+    }
+    CHECK_GOTO(num_slices > 0, "async test extracted VCL IDR slice", out);
+
+    dec_args.entrypoint = PIPE_VIDEO_ENTRYPOINT_BITSTREAM;
+    dec_args.width = dec_coded_w;
+    dec_args.height = dec_coded_h;
+    dec_codec = virgl_video_create_codec(&dec_args);
+    buf_args.width = dec_coded_w;
+    buf_args.height = dec_coded_h;
+    for (unsigned i = 0; i < 4u; i++) {
+        dst_bufs[i] = virgl_video_create_buffer(&buf_args);
+        CHECK_GOTO(dst_bufs[i] != NULL, "create async decode target buffer", out);
+    }
+    CHECK_GOTO(dec_codec != NULL, "create async decoder", out);
+
+    /* Submit 3 frames back-to-back asynchronously and verify order + sync barrier. */
+    uint64_t seqs[3];
+    for (unsigned i = 0; i < 3u; i++) {
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst_bufs[i]) == 0, "async begin_frame", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst_bufs[i], &dec_desc,
+                                                num_slices, slice_ptrs, slice_sizes) == 0,
+                   "async decode_bitstream", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_bufs[i]) == 0, "async end_frame", out);
+        seqs[i] = virgl_video_decode_seq();
+    }
+    CHECK_GOTO(async_dec_state.pending_on == 3u, "async decode notified decode_pending(true) for all 3 frames", out);
+    CHECK_GOTO(seqs[0] < seqs[1] && seqs[1] < seqs[2], "async decode sequence numbers advance strictly", out);
+
+    /* Finish only up to buffer 1 via target-scoped barrier, then finish buffer 2. */
+    virgl_video_decode_finish(async_match_buffer, dst_bufs[1]);
+    CHECK_GOTO(virgl_video_decode_done(seqs[1]), "target barrier retired frames through seq[1]", out);
+    virgl_video_decode_finish(async_match_buffer, dst_bufs[2]);
+    CHECK_GOTO(virgl_video_decode_done(seqs[2]), "target barrier retired all 3 frames", out);
+    CHECK_GOTO(async_dec_state.completed_count == 3u &&
+               async_dec_state.pending_off == 3u &&
+               async_dec_state.completed_order[0] == dst_bufs[0] &&
+               async_dec_state.completed_order[1] == dst_bufs[1] &&
+               async_dec_state.completed_order[2] == dst_bufs[2] &&
+               async_dec_state.last_w == dec_coded_w &&
+               async_dec_state.last_h == dec_coded_h &&
+               async_dec_state.last_left_luma > 170u &&
+               async_dec_state.last_right_luma < 85u,
+               "async decode delivered all 3 frames in FIFO order with accurate pixels and balanced pending hooks", out);
+
+    /* Destroy buffer and codec while a 4th frame is in flight: must cancel cleanly without leaks/UAF. */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst_bufs[3]) == 0, "inflight cancel begin_frame", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst_bufs[3], &dec_desc,
+                                            num_slices, slice_ptrs, slice_sizes) == 0,
+               "inflight cancel decode_bitstream", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst_bufs[3]) == 0, "inflight cancel end_frame", out);
+    virgl_video_destroy_buffer(dst_bufs[3]);
+    dst_bufs[3] = NULL;
+    CHECK_GOTO(async_dec_state.pending_off == 4u, "destroying in-flight target clears pending state before free", out);
+    virgl_video_destroy_codec(dec_codec);
+    dec_codec = NULL;
+
+    puts("PASS: asynchronous VideoToolbox decode retires frames in order and cancels in-flight buffer/codec destruction safely");
+    ok = true;
+out:
+    free(vcl_avcc);
+    free(rt_state.encoded_annexb);
+    rt_state.encoded_annexb = NULL;
+    if (dec_codec)
+        virgl_video_destroy_codec(dec_codec);
+    for (unsigned i = 0; i < 4u; i++) {
+        if (dst_bufs[i])
+            virgl_video_destroy_buffer(dst_bufs[i]);
+    }
+    if (enc_codec)
+        virgl_video_destroy_codec(enc_codec);
+    if (src_buf)
+        virgl_video_destroy_buffer(src_buf);
+    if (vt_inited)
+        virgl_video_destroy();
+    return ok;
+}
+
 static bool test_apple_videotoolbox_roundtrip(void)
 {
     return run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN,
@@ -2544,7 +2771,8 @@ static bool test_apple_videotoolbox_roundtrip(void)
            run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN,
                                     PIPE_FORMAT_NV12, "HEVC Main NV12") &&
            run_apple_roundtrip_case(PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
-                                    PIPE_FORMAT_P010, "HEVC Main10 P010");
+                                    PIPE_FORMAT_P010, "HEVC Main10 P010") &&
+           test_apple_videotoolbox_async_decode();
 }
 #endif
 #endif

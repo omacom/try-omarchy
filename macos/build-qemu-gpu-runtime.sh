@@ -101,6 +101,7 @@ virgl_native_patch="$native_dir/patches/virgl-native-opengl.patch"
 virgl_upload_flush_patch="$native_dir/patches/virgl-ctx0-upload-flush.patch"
 virgl_core_profile_bit_patch="$native_dir/patches/virgl-core-profile-bit.patch"
 virgl_videotoolbox_patch="$native_dir/patches/virgl-videotoolbox.patch"
+virgl_videotoolbox_async_decode_patch="$native_dir/patches/virgl-videotoolbox-async-decode.patch"
 virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writemask.patch"
 virgl_2d_view_array_sampler_patch="$native_dir/patches/virgl-2d-view-array-sampler.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
@@ -143,6 +144,7 @@ virgl_native_patch_sha256=692ed73cf88780b4c0e04c56e3cfb21cec761768dea909d755624e
 virgl_upload_flush_patch_sha256=e5de1617bfeeb2e0ea0fa5cc5c4192f34c896c86efc51e0f68cfa14057afcac0
 virgl_core_profile_bit_patch_sha256=4a701285eaa7c1139167369bd9574d8cbb9ed477c165ec420d5f431f03dc672d
 virgl_videotoolbox_patch_sha256=1bd8c112f066c090c6a99f36ed3db55024969afb1e63028954fc8cf583ab3933
+virgl_videotoolbox_async_decode_patch_sha256=fd5fbfb6832b8077f228e862ca6ecd2a4ec695d315a0123c7accc7da689725b8
 virgl_tex_swizzle_writemask_patch_sha256=61cf6727b69e9ccd59ecbea41542980052e9ac82bb8acfdc4c096d839f232852
 virgl_2d_view_array_sampler_patch_sha256=2422b4e93420163df8e8e11047b950bbfae58bdd81a73946aff80fb592ae3984
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
@@ -150,7 +152,7 @@ usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa4737
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
 no_app_nap_patch_sha256=af5f7c5c04da1293dcfcd752c60bfd258357bd72427492ea81c834ededa39967
 notch_patch_sha256=6b66cd1110dd497db93163ac888d8fbf0cf34d517ea0f1022c99d0629bc3c52f
-hda_no_catch_up_patch_sha256=01c72ca75e8ce8f3eb21541468e87ee29b96488bd4579c14a93836f6cf056a43
+hda_no_catch_up_patch_sha256=fe6b5e270081feffbc42e7faa9fad206ce170f14f2df69dce7ea8494dee69dba
 audio_capture_thread_patch_sha256=1e8c71480829985091a583cba2da7eb4cb5137e21632a5f20811d40c0080d3ce
 audio_playback_thread_patch_sha256=66792195f69c517854970688172b7cc87bc6cfb0f4ad13334ec274db12eac473
 multi_display_patch_sha256=9cf821bbc00ee9ae94c67e68bd5b6bd50b8448c83e67ca3d1840987e09bb06e5
@@ -336,6 +338,8 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing VirGL video acceleration patch: $virgl_video_patch"
 [[ -f $virgl_videotoolbox_patch && ! -L $virgl_videotoolbox_patch ]] || \
   die "missing VideoToolbox video acceleration patch: $virgl_videotoolbox_patch"
+[[ -f $virgl_videotoolbox_async_decode_patch && ! -L $virgl_videotoolbox_async_decode_patch ]] || \
+  die "missing VideoToolbox async decode patch: $virgl_videotoolbox_async_decode_patch"
 [[ -f $virgl_tex_swizzle_writemask_patch && ! -L $virgl_tex_swizzle_writemask_patch ]] || \
   die "missing TEX swizzle writemask patch: $virgl_tex_swizzle_writemask_patch"
 [[ -f $virgl_2d_view_array_sampler_patch && ! -L $virgl_2d_view_array_sampler_patch ]] || \
@@ -820,6 +824,8 @@ verify_file_sha "Core profile capability bit patch" "$virgl_core_profile_bit_pat
 patch -d "$virgl_source" -p1 -f -i "$virgl_core_profile_bit_patch"
 verify_file_sha "VideoToolbox video acceleration patch" "$virgl_videotoolbox_patch" "$virgl_videotoolbox_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_videotoolbox_patch"
+verify_file_sha "VideoToolbox async decode patch" "$virgl_videotoolbox_async_decode_patch" "$virgl_videotoolbox_async_decode_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_videotoolbox_async_decode_patch"
 verify_file_sha "TEX swizzle writemask patch" "$virgl_tex_swizzle_writemask_patch" "$virgl_tex_swizzle_writemask_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_tex_swizzle_writemask_patch"
 verify_file_sha "2D view array sampler patch" "$virgl_2d_view_array_sampler_patch" "$virgl_2d_view_array_sampler_patch_sha256"
