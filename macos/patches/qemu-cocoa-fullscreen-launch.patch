@@ -180,7 +180,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 -    if ((styleMask & NSWindowStyleMaskResizable) &&
 -        !(styleMask & NSWindowStyleMaskFullScreen)) {
 +    if ((styleMask & NSWindowStyleMaskFullScreen) ||
-+        head->full_screen_entering || head->full_screen_wanted) {
++        head->full_screen_entering || (head->full_screen_wanted && head->full_screen_retry_pending)) {
 +        /*
 +         * Full screen is AppKit's to lay out, on every display, including
 +         * while entering full screen at launch before NSWindowStyleMaskFullScreen
@@ -261,7 +261,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +        NSWindow *window = heads[i].window;
 +
 +        if (([window styleMask] & NSWindowStyleMaskFullScreen) ||
-+            heads[i].full_screen_entering || heads[i].full_screen_wanted) {
++            heads[i].full_screen_entering || (heads[i].full_screen_wanted && heads[i].full_screen_retry_pending)) {
 +            continue;
 +        }
 +        cocoa_apply_zoom_to_fit(window);

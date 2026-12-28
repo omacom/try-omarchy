@@ -66,7 +66,7 @@ class CocoaFullscreenLaunchTests(unittest.TestCase):
         self.assertIn("- (void) resizeWindow;", text)
         resize = text[text.index("NSWindowStyleMask styleMask = [[self window] styleMask];"):]
         guard = resize.index("if ((styleMask & NSWindowStyleMaskFullScreen) ||\n"
-                             "        head->full_screen_entering || head->full_screen_wanted) {")
+                             "        head->full_screen_entering || (head->full_screen_wanted && head->full_screen_retry_pending)) {")
         resizable = resize.index("if (styleMask & NSWindowStyleMaskResizable) {")
         self.assertLess(guard, resizable)
 
@@ -99,7 +99,7 @@ class CocoaFullscreenLaunchTests(unittest.TestCase):
         toggle = block(text, "- (void)zoomToFit:(id) sender")
         self.assertIn("zoom_to_fit_enabled = !zoom_to_fit_enabled;", toggle)
         self.assertIn("if (([window styleMask] & NSWindowStyleMaskFullScreen) ||\n"
-                      "            heads[i].full_screen_entering || heads[i].full_screen_wanted) {\n"
+                      "            heads[i].full_screen_entering || (heads[i].full_screen_wanted && heads[i].full_screen_retry_pending)) {\n"
                       "            continue;\n        }", toggle)
         self.assertIn("cocoa_apply_zoom_to_fit(window);", toggle)
         self.assertIn("[view setNotchLeaving:false];\n"
