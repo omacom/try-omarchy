@@ -1207,6 +1207,25 @@ static GLuint stub_tex_upload_ids[16];
 static unsigned stub_color_mask_global_calls = 0;
 static unsigned stub_color_maski_other_idx = 0;
 static unsigned stub_color_maski_zero_calls = 0;
+static GLenum stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
+static unsigned stub_fence_sync_created = 0;
+static unsigned stub_fence_sync_deleted = 0;
+
+static GLsync GLAPIENTRY stub_fence_sync(UNUSED GLenum condition, UNUSED GLbitfield flags)
+{
+    stub_fence_sync_created++;
+    return (GLsync)(uintptr_t)(0x1000u + stub_fence_sync_created);
+}
+static GLenum GLAPIENTRY stub_client_wait_sync(UNUSED GLsync sync, UNUSED GLbitfield flags,
+                                               UNUSED GLuint64 timeout)
+{
+    return stub_client_wait_sync_result;
+}
+static void GLAPIENTRY stub_delete_sync(GLsync sync)
+{
+    if (sync)
+        stub_fence_sync_deleted++;
+}
 
 static void GLAPIENTRY stub_bind_texture(GLenum target, GLuint name)
 {
@@ -1327,6 +1346,9 @@ static void install_gl_stubs(void)
     epoxy_glTexSubImage2D = stub_tex_sub_image_2d;
     epoxy_glFlush = stub_flush;
     epoxy_glFinish = stub_finish;
+    epoxy_glFenceSync = stub_fence_sync;
+    epoxy_glClientWaitSync = stub_client_wait_sync;
+    epoxy_glDeleteSync = stub_delete_sync;
     epoxy_glDeleteTextures = stub_delete_names;
     epoxy_glDeleteFramebuffers = stub_delete_fbos;
     epoxy_glDeleteRenderbuffers = stub_delete_names;
@@ -2419,7 +2441,7 @@ static bool test_apple_vrend_encode_completed_hardening(void)
     CGLPixelFormatObj pix = NULL;
     GLint npix = 0;
     CGLContextObj cgl_ctx = NULL;
-    struct vrend_context ctx;
+    struct vrend_context ctx = { 0 };
     struct vrend_video_context *vctx = NULL;
     struct vrend_resource y_tex, uv_tex, fake_tex, desc_res, dest_res, feed_res;
     union virgl_picture_desc enc_desc;
@@ -2842,7 +2864,7 @@ static bool test_vrend_video_async_integration(void)
     CGLPixelFormatObj pix = NULL;
     GLint npix = 0;
     CGLContextObj cgl_ctx = NULL;
-    struct vrend_context ctx;
+    struct vrend_context ctx = { 0 };
     struct vrend_video_context *vctx = NULL;
     struct vrend_resource y_tex, uv_tex, swap_y_tex;
     struct vrend_resource enc_desc_res, dec_desc_res, bs_res, dest_res, feed_res;
@@ -3041,10 +3063,14 @@ static bool test_vrend_video_async_integration(void)
     stub_color_mask_global_calls = 0;
     stub_color_maski_other_idx = 0;
     stub_color_maski_zero_calls = 0;
+    stub_fence_sync_created = 0;
+    stub_fence_sync_deleted = 0;
+    stub_client_wait_sync_result = GL_TIMEOUT_EXPIRED;
     CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "prod async begin 1", out);
     CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
                "prod async decode 1", out);
     CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "prod async end 1", out);
+    uint64_t async_seq1 = vrend_video_decode_seq();
     CHECK_GOTO(y_tex.video_pending == 1u && uv_tex.video_pending == 1u && vrend_video_pending_total == 2u,
                "plane resources marked pending while async decode is in flight", out);
     vrend_ctx_resource_remove(ctx.res_hash, 60u);
@@ -3052,6 +3078,11 @@ static bool test_vrend_video_async_integration(void)
     vrend_video_finish_pending(&y_tex);
     CHECK_GOTO(y_tex.video_pending == 0u && uv_tex.video_pending == 0u && vrend_video_pending_total == 0u,
                "finish_pending cleared plane markers", out);
+    CHECK_GOTO(stub_fence_sync_created == 1u && !vrend_video_uploads_done(async_seq1),
+               "pending upload GLsync holds dependent guest fence until GPU signals", out);
+    stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
+    CHECK_GOTO(vrend_video_uploads_done(async_seq1) && stub_fence_sync_deleted == 1u,
+               "signaled upload GLsync releases guest fence and deletes sync object", out);
     CHECK_GOTO(stub_tex_upload_count == 2u &&
                stub_tex_upload_ids[0] == 501u && stub_tex_upload_ids[1] == 502u,
                "async completion wrote snapshotted original textures despite handle swap", out);

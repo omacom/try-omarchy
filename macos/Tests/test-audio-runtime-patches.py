@@ -179,7 +179,7 @@ static void run_rate_checks(int64_t bps)
     }
     assert(forgiven_events == 0);
 
-    /* Combined 15 ms jitter + 4 ms hda_timer_sync_adjust pull fits within half-ring burst. */
+    /* A 4 ms hda_timer_sync_adjust pull plus 15 ms jitter fits within the half-ring burst. */
     st.buft_start -= 4 * SCALE_MS;
     t += 15 * SCALE_MS;
     int64_t wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
@@ -198,12 +198,36 @@ static void run_rate_checks(int64_t bps)
     st.wpos += got;
     st.budget -= got;
 
+    /* Repeated 1 ms hda_timer_sync_adjust pulls stay within the +1/8 catch-up refill rate. */
+    for (int i = 0; i < 6; i++) {
+        st.buft_start -= 1 * SCALE_MS;
+        t += 15 * SCALE_MS;
+        wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
+        to_transfer = wanted - st.wpos;
+        got = hda_audio_output_pace(&st, t, wanted, to_transfer);
+        assert(got == to_transfer);
+        assert(forgiven_events == 0);
+        st.wpos += got;
+        st.budget -= got;
+    }
+
+    /* Exceeding the half-ring burst (e.g. 24 ms combined delay + adjustment at 48 kHz) caps at B_SIZE / 2. */
+    st.buft_start -= 4 * SCALE_MS;
+    t += 20 * SCALE_MS;
+    wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
+    to_transfer = wanted - st.wpos;
+    got = hda_audio_output_pace(&st, t, wanted, MIN(B_SIZE, to_transfer));
+    assert(got <= B_SIZE / 2);
+    st.wpos += got;
+    st.budget -= got;
+    int64_t base_forgives = forgiven_events;
+
     /* A long 80 ms stall caps the burst at B_SIZE / 2 and forgives the excess. */
     t += 80 * SCALE_MS;
     wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
     got = hda_audio_output_pace(&st, t, wanted, MIN(B_SIZE, wanted - st.wpos));
     assert(got == B_SIZE / 2);
-    assert(forgiven_events == 1);
+    assert(forgiven_events == base_forgives + 1);
     assert(forgiven_bytes > 0);
     st.wpos += got;
     st.budget -= got;
@@ -213,7 +237,7 @@ static void run_rate_checks(int64_t bps)
     wanted = muldiv64(t - st.buft_start, bps, NANOSECONDS_PER_SECOND) & -4;
     got = hda_audio_output_pace(&st, t, wanted, MIN(B_SIZE, wanted - st.wpos));
     assert(got == B_SIZE / 2);
-    assert(forgiven_events == 2);
+    assert(forgiven_events == base_forgives + 2);
     st.wpos += got;
     st.budget -= got;
     for (int i = 0; i < 10; i++) {
@@ -225,7 +249,7 @@ static void run_rate_checks(int64_t bps)
         st.wpos += got;
         st.budget -= got;
     }
-    assert(forgiven_events == 2);
+    assert(forgiven_events == base_forgives + 2);
 }
 
 int main(void)

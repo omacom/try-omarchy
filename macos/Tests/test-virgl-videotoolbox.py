@@ -372,6 +372,8 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         )
         self.assertIn("struct vt_dec_runner", async_added)
         self.assertIn("vt_teardown_runner_fn", async_added)
+        self.assertIn("VT_DEC_MAX_TOTAL_QUEUED", async_added)
+        self.assertIn("vt_retiring_seq", async_added)
         self.assertIn("kVTDecompressionPropertyKey_RealTime", async_added)
         self.assertIn("dispatch_async_f(runner->queue, job, vt_decode_worker_fn);", async_added)
         self.assertIn("pthread_cond_timedwait_relative_np", async_added)
@@ -381,12 +383,14 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn("vrend_video_decode_plane_res(", async_added)
         self.assertIn("vrend_video_decode_poll();", async_added)
         self.assertIn("vrend_video_decode_done(fence->video_dec_seq)", async_added)
-        self.assertIn("fence->glsyncobj = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);", async_added)
+        self.assertIn("vrend_video_uploads_done(fence->video_dec_seq)", async_added)
+        self.assertIn("vrend_video_record_upload_sync();", async_added)
         self.assertIn("vrend_video_finish_pending(", async_added)
         self.assertIn("TRYOMARCHY_VIDEO_DECODE_SYNC", async_added)
-        # Ensure render condition is always resumed and no reentrant finish_pending exists in decode upload.
+        # Ensure original guest fences are preserved, render condition is balanced, and no async-flag guessing exists.
         self.assertEqual(async_added.count("vrend_video_pause_render_condition(true);"), 2)
         self.assertEqual(async_added.count("vrend_video_pause_render_condition(false);"), 2)
+        self.assertNotIn("glDeleteSync(fence->glsyncobj)", async_added)
         self.assertNotIn("kVTDecodeInfo_Asynchronous", async_added)
 
     def test_builder_pins_applies_and_tests_2d_view_array_sampler_patch(self) -> None:
