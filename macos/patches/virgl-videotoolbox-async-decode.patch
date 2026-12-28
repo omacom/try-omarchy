@@ -995,14 +995,14 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +uint64_t vrend_video_decode_seq(void);
 +bool vrend_video_decode_done(uint64_t seq);
 +bool vrend_video_uploads_done(uint64_t seq);
-+void vrend_video_uploads_wait(uint64_t seq);
++bool vrend_video_uploads_wait(uint64_t seq);
 +bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms);
 +void vrend_video_finish_pending(struct vrend_resource *res);
 +
  #endif /* VREND_VIDEO_H */
 --- a/src/vrend/vrend_video.c
 +++ b/src/vrend/vrend_video.c
-@@ -120,7 +120,127 @@
+@@ -120,7 +120,152 @@
  
      uint32_t num_planes;
      struct vrend_video_plane planes[3];
@@ -1031,11 +1031,28 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +static struct vrend_resource *vrend_video_decode_plane_res(
 +        struct vrend_video_buffer *buf, unsigned idx);
 +
++static inline bool vrend_video_sync_signaled(GLenum status)
++{
++    return status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
++}
++
++static void vrend_video_clear_buffer_upload_seq(struct vrend_video_buffer *buf)
++{
++    if (!buf)
++        return;
++    for (unsigned i = 0; i < buf->num_planes && i < ARRAY_SIZE(buf->pending_res); i++) {
++        struct vrend_resource *res = vrend_video_decode_plane_res(buf, i);
++        if (res)
++            res->video_upload_seq = 0;
++    }
++}
++
 +static void vrend_video_prune_signaled_syncs(void)
 +{
 +    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
 +                             &vrend_video_upload_syncs, head) {
-+        if (!entry->sync || glClientWaitSync(entry->sync, 0, 0) != GL_TIMEOUT_EXPIRED) {
++        if (!entry->sync ||
++            vrend_video_sync_signaled(glClientWaitSync(entry->sync, 0, 0))) {
 +            if (entry->sync) {
 +                glDeleteSync(entry->sync);
 +                entry->sync = NULL;
@@ -1061,11 +1078,16 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    vrend_video_prune_signaled_syncs();
 +
 +    sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-+    if (!sync)
++    if (!sync) {
++        glFinish();
++        vrend_video_clear_buffer_upload_seq(buf);
 +        return;
++    }
 +    entry = calloc(1, sizeof(*entry));
 +    if (!entry) {
 +        glDeleteSync(sync);
++        glFinish();
++        vrend_video_clear_buffer_upload_seq(buf);
 +        return;
 +    }
 +    entry->seq = seq;
@@ -1097,7 +1119,8 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +            continue;
 +        found = true;
 +        if (entry->sync) {
-+            if (glClientWaitSync(entry->sync, 0, 0) != GL_TIMEOUT_EXPIRED) {
++            GLenum status = glClientWaitSync(entry->sync, 0, 0);
++            if (vrend_video_sync_signaled(status)) {
 +                glDeleteSync(entry->sync);
 +                entry->sync = NULL;
 +                list_del(&entry->head);
@@ -1107,6 +1130,8 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +                res->video_upload_seq = 0;
 +            } else if (entry->cgl_ctx && entry->cgl_ctx != cur_ctx) {
 +                glWaitSync(entry->sync, 0, GL_TIMEOUT_IGNORED);
++            } else if (status != GL_TIMEOUT_EXPIRED) {
++                glFinish();
 +            }
 +        }
 +        break;
@@ -1130,7 +1155,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
  static struct vrend_video_codec *vrend_video_codec(
          struct virgl_video_codec *codec)
-@@ -343,18 +463,18 @@
+@@ -343,18 +488,18 @@
      glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &st->tex_rect);
      st->scissor = glIsEnabled(GL_SCISSOR_TEST);
      st->srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
@@ -1153,7 +1178,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      if (st->srgb)
          glEnable(GL_FRAMEBUFFER_SRGB);
      if (st->scissor)
-@@ -382,6 +502,19 @@
+@@ -382,6 +527,19 @@
          *gl_type = is_16bit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
          *bytes_per_texel = is_16bit ? 4u : 2u;
      }
@@ -1173,7 +1198,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  }
  
  static void upload_iosurface_uv_to_planar(struct vrend_video_buffer *buf,
-@@ -398,10 +531,8 @@
+@@ -398,10 +556,8 @@
          io_w > VREND_APPLE_VIDEO_MAX_DIM || io_h > VREND_APPLE_VIDEO_MAX_DIM)
          return;
  
@@ -1186,7 +1211,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
      save_apple_unpack_state(&ps);
  
-@@ -623,13 +754,14 @@
+@@ -623,13 +779,14 @@
                        dmabuf->format == PIPE_FORMAT_YV12));
      direct_planes = is_3plane_420 ? 1u : 2u;
      save_apple_gl_state(&st);
@@ -1204,7 +1229,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
          GLenum internal_fmt, gl_fmt, gl_type;
          size_t bytes_per_texel, io_w, io_h;
          GLint copy_w, copy_h;
-@@ -707,7 +839,9 @@
+@@ -707,7 +864,9 @@
  
      if (fbos[0] || fbos[1])
          glDeleteFramebuffers(2, fbos);
@@ -1214,7 +1239,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      glFlush();
      return 0;
  }
-@@ -821,6 +955,7 @@
+@@ -821,6 +980,7 @@
          return -1;
  
      save_apple_gl_state(&st);
@@ -1222,7 +1247,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      glGenFramebuffers(2, fbos);
  
      for (unsigned i = 0; i < direct_planes; i++) {
-@@ -919,6 +1054,7 @@
+@@ -919,6 +1079,7 @@
  
      if (fbos[0] || fbos[1])
          glDeleteFramebuffers(2, fbos);
@@ -1230,7 +1255,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      restore_apple_gl_state(&st);
      if (!ok)
          return -1;
-@@ -1060,10 +1196,169 @@
+@@ -1060,10 +1221,173 @@
  
      (void)codec;
  
@@ -1338,7 +1363,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +            continue;
 +        if (entry->sync) {
 +            GLenum res = glClientWaitSync(entry->sync, 0, 0);
-+            if (res == GL_TIMEOUT_EXPIRED)
++            if (!vrend_video_sync_signaled(res))
 +                return false;
 +            glDeleteSync(entry->sync);
 +            entry->sync = NULL;
@@ -1351,17 +1376,20 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +    return true;
 +}
 +
-+void vrend_video_uploads_wait(uint64_t seq)
++bool vrend_video_uploads_wait(uint64_t seq)
 +{
 +    if (!seq)
-+        return;
++        return true;
 +    list_for_each_entry_safe(struct vrend_video_upload_sync, entry,
 +                             &vrend_video_upload_syncs, head) {
 +        if (entry->seq > seq)
 +            continue;
 +        if (entry->sync) {
-+            (void)glClientWaitSync(entry->sync, GL_SYNC_FLUSH_COMMANDS_BIT,
-+                                   1000000000ULL);
++            GLenum res = glClientWaitSync(entry->sync,
++                                          GL_SYNC_FLUSH_COMMANDS_BIT,
++                                          1000000000ULL);
++            if (!vrend_video_sync_signaled(res))
++                return false;
 +            glDeleteSync(entry->sync);
 +            entry->sync = NULL;
 +        }
@@ -1370,6 +1398,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +            vrend_video_upload_sync_count--;
 +        free(entry);
 +    }
++    return true;
 +}
 +
 +bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms)
@@ -1391,7 +1420,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +uint64_t vrend_video_decode_seq(void) { return 0; }
 +bool vrend_video_decode_done(uint64_t seq) { (void)seq; return true; }
 +bool vrend_video_uploads_done(uint64_t seq) { (void)seq; return true; }
-+void vrend_video_uploads_wait(uint64_t seq) { (void)seq; }
++bool vrend_video_uploads_wait(uint64_t seq) { (void)seq; return true; }
 +bool vrend_video_decode_wait(uint64_t seq, uint32_t timeout_ms) { (void)seq; (void)timeout_ms; return true; }
 +void vrend_video_finish_pending(struct vrend_resource *res) { (void)res; }
 +#endif
@@ -1400,7 +1429,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  static void vrend_video_enocde_upload_picture(
                                  struct virgl_video_codec *codec,
                                  const struct virgl_video_dma_buf *dmabuf)
-@@ -1343,6 +1638,9 @@
+@@ -1343,6 +1667,9 @@
  
  static struct virgl_video_callbacks video_callbacks = {
      .decode_completed           = vrend_video_decode_completed,
@@ -1410,7 +1439,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      .encode_upload_picture      = vrend_video_enocde_upload_picture,
      .encode_completed           = vrend_video_encode_completed,
  };
-@@ -1360,6 +1658,9 @@
+@@ -1360,6 +1687,9 @@
  void vrend_video_fini(void)
  {
      virgl_video_destroy();
@@ -1420,7 +1449,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  }
  
  int vrend_video_fill_caps(union virgl_caps *caps)
-@@ -1899,6 +2200,10 @@
+@@ -1899,6 +2229,10 @@
      cdc->dest_handle = dest_handle;
      cdc->has_encode_handles = true;
  
@@ -1431,7 +1460,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
      int ret = virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
      if (ret != 0) {
          cdc->feed_handle = 0;
-@@ -1920,6 +2225,10 @@
+@@ -1920,6 +2254,10 @@
      if (!cdc || !tgt)
          return -1;
  
@@ -1603,7 +1632,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +      if (vrend_video_has_pending_work()) {
 +         vrend_renderer_force_ctx_0();
 +         vrend_video_decode_poll();
-+         vrend_video_uploads_wait(vrend_video_decode_seq());
++         (void)vrend_video_uploads_wait(vrend_video_decode_seq());
 +      }
 +#endif
        /* queries must be checked before fences are retired. */
@@ -1730,7 +1759,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
     list_inithead(&retired_fences);
  
     if (vrend_state.sync_thread) {
-+      uint64_t max_video_seq = 0;
++      uint64_t wait_video_seq = 0;
        flush_eventfd(vrend_state.eventfd);
 +#ifdef ENABLE_VIDEO
 +      if (vrend_video_has_pending_work()) {
@@ -1741,7 +1770,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
        mtx_lock(&vrend_state.fence_mutex);
        list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
           /* vrend_free_fences_for_context might have marked the fence invalid
-@@ -11851,6 +12007,16 @@
+@@ -11851,6 +12007,18 @@
              continue;
           }
  
@@ -1749,8 +1778,10 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
 +         if (fence->video_dec_seq) {
 +            if (!vrend_video_decode_done(fence->video_dec_seq))
 +               break;
-+            if (fence->video_dec_seq > max_video_seq)
-+               max_video_seq = fence->video_dec_seq;
++            if (!vrend_video_uploads_done(fence->video_dec_seq)) {
++               wait_video_seq = fence->video_dec_seq;
++               break;
++            }
 +            fence->video_dec_seq = 0;
 +         }
 +#endif
@@ -1758,14 +1789,36 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
           if (need_fence_retire_signal_locked(fence, &vrend_state.fence_list)) {
              list_del(&fence->fences);
              list_addtail(&fence->fences, &retired_fences);
-@@ -11859,10 +12025,25 @@
+@@ -11859,10 +12027,47 @@
           }
        }
        mtx_unlock(&vrend_state.fence_mutex);
 +#ifdef ENABLE_VIDEO
-+      if (max_video_seq) {
++      if (wait_video_seq) {
 +         vrend_renderer_force_ctx_0();
-+         vrend_video_uploads_wait(max_video_seq);
++         if (vrend_video_uploads_wait(wait_video_seq)) {
++            mtx_lock(&vrend_state.fence_mutex);
++            list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
++               if (!fence->ctx) {
++                  list_del(&fence->fences);
++                  free(fence);
++                  continue;
++               }
++               if (fence->video_dec_seq) {
++                  if (!vrend_video_decode_done(fence->video_dec_seq) ||
++                      !vrend_video_uploads_done(fence->video_dec_seq))
++                     break;
++                  fence->video_dec_seq = 0;
++               }
++               if (need_fence_retire_signal_locked(fence, &vrend_state.fence_list)) {
++                  list_del(&fence->fences);
++                  list_addtail(&fence->fences, &retired_fences);
++               } else {
++                  break;
++               }
++            }
++            mtx_unlock(&vrend_state.fence_mutex);
++         }
 +      }
 +#endif
     } else {
@@ -1784,7 +1837,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
           if (do_wait(fence, /* can_block */ false)) {
              list_del(&fence->fences);
              list_addtail(&fence->fences, &retired_fences);
-@@ -12406,6 +12587,12 @@
+@@ -12406,6 +12611,12 @@
                                         ctx->sub->cond_render_gl_mode);
        }
     }
@@ -1797,7 +1850,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  }
  
  void vrend_render_condition(struct vrend_context *ctx,
-@@ -13574,6 +13761,12 @@
+@@ -13574,6 +13785,12 @@
        free(data2);
        return NULL;
     }
@@ -1810,7 +1863,7 @@ and keep TRYOMARCHY_VIDEO_DECODE_SYNC=1 for diagnostics.
  
     if (has_feature(feat_arb_robustness)) {
        glBindTexture(res->target, res->gl_id);
-@@ -13985,5 +14178,11 @@
+@@ -13985,5 +14202,11 @@
  
     assert(tex->base.target == GL_TEXTURE_2D);
     assert(!util_format_is_depth_or_stencil(tex->base.base.format));

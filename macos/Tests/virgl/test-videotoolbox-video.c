@@ -1208,12 +1208,16 @@ static unsigned stub_color_mask_global_calls = 0;
 static unsigned stub_color_maski_other_idx = 0;
 static unsigned stub_color_maski_zero_calls = 0;
 static GLenum stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
+static bool stub_fence_sync_fail = false;
 static unsigned stub_fence_sync_created = 0;
 static unsigned stub_fence_sync_deleted = 0;
 static unsigned stub_wait_sync_calls = 0;
+static unsigned stub_finish_calls = 0;
 
 static GLsync GLAPIENTRY stub_fence_sync(UNUSED GLenum condition, UNUSED GLbitfield flags)
 {
+    if (stub_fence_sync_fail)
+        return NULL;
     stub_fence_sync_created++;
     return (GLsync)(uintptr_t)(0x1000u + stub_fence_sync_created);
 }
@@ -1282,7 +1286,10 @@ static void GLAPIENTRY stub_color_maski(GLuint index, UNUSED GLboolean r, UNUSED
 static void GLAPIENTRY stub_pixel_storei(UNUSED GLenum pname, UNUSED GLint param) {}
 static void GLAPIENTRY stub_tex_parameteri(UNUSED GLenum target, UNUSED GLenum pname, UNUSED GLint param) {}
 static void GLAPIENTRY stub_flush(void) {}
-static void GLAPIENTRY stub_finish(void) {}
+static void GLAPIENTRY stub_finish(void)
+{
+    stub_finish_calls++;
+}
 static void GLAPIENTRY stub_tex_sub_image_2d(GLenum target, UNUSED GLint level,
                                              UNUSED GLint xoffset, UNUSED GLint yoffset,
                                              UNUSED GLsizei width, UNUSED GLsizei height,
@@ -3076,9 +3083,11 @@ static bool test_vrend_video_async_integration(void)
     stub_color_mask_global_calls = 0;
     stub_color_maski_other_idx = 0;
     stub_color_maski_zero_calls = 0;
+    stub_fence_sync_fail = false;
     stub_fence_sync_created = 0;
     stub_fence_sync_deleted = 0;
     stub_wait_sync_calls = 0;
+    stub_finish_calls = 0;
     stub_client_wait_sync_result = GL_TIMEOUT_EXPIRED;
     CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "prod async begin 1", out);
     CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
@@ -3100,10 +3109,32 @@ static bool test_vrend_video_async_integration(void)
     CHECK_GOTO(stub_wait_sync_calls == 1u,
                "cross-context texture use issues glWaitSync on un-signaled upload", out);
     CGLSetCurrentContext(cgl_ctx);
-    stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
-    CHECK_GOTO(vrend_video_uploads_done(async_seq1) && stub_fence_sync_deleted == 1u &&
+    /* Blocking wait timeout must not retire or delete the fence. */
+    CHECK_GOTO(!vrend_video_uploads_wait(async_seq1) &&
+               stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u,
+               "blocking upload wait timeout preserves fence", out);
+    /* GL_WAIT_FAILED must not retire or delete the fence in any helper. */
+    stub_client_wait_sync_result = GL_WAIT_FAILED;
+    vrend_video_decode_poll();
+    CHECK_GOTO(stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u,
+               "GL_WAIT_FAILED during poll pruning preserves fence", out);
+    CHECK_GOTO(!vrend_video_uploads_done(async_seq1) &&
+               !vrend_video_uploads_wait(async_seq1) &&
+               stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u,
+               "GL_WAIT_FAILED in uploads_done/wait preserves fence", out);
+    CGLSetCurrentContext(cgl_ctx2);
+    vrend_video_finish_pending(&y_tex);
+    CHECK_GOTO(stub_wait_sync_calls == 2u &&
+               stub_fence_sync_deleted == 0u && vrend_video_upload_sync_count == 1u &&
+               y_tex.video_upload_seq == async_seq1,
+               "GL_WAIT_FAILED on cross-context read preserves fence and emits glWaitSync", out);
+    CGLSetCurrentContext(cgl_ctx);
+    /* GL_CONDITION_SATISFIED on blocking wait retires and deletes the fence cleanly. */
+    stub_client_wait_sync_result = GL_CONDITION_SATISFIED;
+    CHECK_GOTO(vrend_video_uploads_wait(async_seq1) && stub_fence_sync_deleted == 1u &&
                vrend_video_upload_sync_count == 0u,
-               "signaled upload GLsync releases guest fence and deletes sync object", out);
+               "GL_CONDITION_SATISFIED on blocking wait retires and deletes sync object", out);
+    stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
     CHECK_GOTO(stub_tex_upload_count == 2u &&
                stub_tex_upload_ids[0] == 501u && stub_tex_upload_ids[1] == 502u,
                "async completion wrote snapshotted original textures despite handle swap", out);
@@ -3153,6 +3184,24 @@ static bool test_vrend_video_async_integration(void)
                    "synchronous diagnostic decode allocates no upload GLsyncs", out);
     }
 
+    /* Case 4b: failed glFenceSync finishes synchronously in the issuing context. */
+    {
+        unsigned finish_before = stub_finish_calls;
+        unsigned created_before = stub_fence_sync_created;
+        stub_fence_sync_fail = true;
+        CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "fence fail begin", out);
+        CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
+                   "fence fail decode", out);
+        CHECK_GOTO(vrend_video_end_frame(vctx, 11u, 200u) == 0, "fence fail end", out);
+        vrend_video_finish_pending(&y_tex);
+        stub_fence_sync_fail = false;
+        CHECK_GOTO(stub_fence_sync_created == created_before &&
+                   stub_finish_calls == finish_before + 1u &&
+                   vrend_video_upload_sync_count == 0u &&
+                   y_tex.video_upload_seq == 0u,
+                   "failed glFenceSync calls glFinish synchronously instead of leaving upload untracked", out);
+    }
+
     /* Case 5: destroy context while a decode is in flight -> releases all refs and clears pending counters. */
     CHECK_GOTO(vrend_video_begin_frame(vctx, 11u, 200u) == 0, "inflight ctx destroy begin", out);
     CHECK_GOTO(vrend_video_decode_bitstream(vctx, 11u, 200u, 66u, 1u, &slice_handle, &slice_size) == 0,
@@ -3168,6 +3217,8 @@ static bool test_vrend_video_async_integration(void)
     puts("PASS: vrend_video async integration snapshots planes, preserves MRT masks, serializes reuse/encode, and cleans up refs");
     ok = true;
 out:
+    stub_fence_sync_fail = false;
+    stub_client_wait_sync_result = GL_ALREADY_SIGNALED;
     unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
     stub_get_tex_active = false;
     free(vcl_avcc);

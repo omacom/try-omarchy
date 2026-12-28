@@ -385,6 +385,7 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn("vrend_video_decode_done(fence->video_dec_seq)", async_added)
         self.assertIn("vrend_video_uploads_done(fence->video_dec_seq)", async_added)
         self.assertIn("vrend_video_record_upload_sync(", async_added)
+        self.assertIn("vrend_video_sync_signaled(", async_added)
         self.assertIn("glWaitSync(entry->sync, 0, GL_TIMEOUT_IGNORED);", async_added)
         self.assertIn("video_upload_seq", async_added)
         self.assertIn("vrend_video_finish_pending(", async_added)
