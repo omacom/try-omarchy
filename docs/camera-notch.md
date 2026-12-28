@@ -46,16 +46,7 @@ changes that:
   where that menu bar lives.
 - The guest is offered the whole display's backing size, so the Hyprland
   output follows the window (see [guest display synchronization](architecture.md#guest-display-synchronization)).
-- QEMU never sizes or moves a full-screen window, on any display; AppKit
-  lays it out. When the app moves such a window off the strip, the window
-  server keeps it off, even after AppKit gives it the whole display again.
-  AppKit's frame, which the pointer is mapped through, then sits a strip
-  away from the picture. A window sized on an external display and moved to
-  the panel carries that over, so the rule covers every display. A guest
-  mode that lags the window is scaled onto it instead. After the window
-  moves, for example when its Space comes back, the guest's size, the scale
-  and the window's level follow it again. With several displays, each
-  full-screen window follows its own.
+- QEMU marks the window resizable and clears its initial aspect ratio before entering full screen, and never sizes, constrains or moves a full-screen window — including while entering full screen at launch — on any display; AppKit lays it out. When the app mutates the window's style mask mid-transition or moves it off the strip, the window server keeps the surface below the housing even after AppKit gives the window the whole display again. AppKit's frame, which the pointer is mapped through, then sits a strip away from the picture. A window sized on an external display and moved to the panel carries that over, so the rule covers every display. A guest mode that lags the window is scaled onto it instead. After the window moves, for example when its Space comes back, the guest's size, the scale and the window's level follow it again. With several displays, each full-screen window follows its own. If WindowServer's bounds still disagree with the display while covering the strip, QEMU logs a warning once per mismatch.
 
 Screens without a housing report no safe-area inset, so there is no strip
 to cover: external displays, Macs without a notch, and the built-in panel's

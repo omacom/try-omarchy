@@ -36,10 +36,11 @@ class CocoaPointerMappingTests(unittest.TestCase):
         self.assertIn(f"pointer_mapping_patch_sha256={digest}", builder)
         self.assertIn('verify_file_sha "Try Omarchy Cocoa pointer-mapping patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.MULTILINE)
-        # Only the pointer modifier, multi-display, guest-layout, host-shortcuts, release-key and side-buttons patches, made against this one, come later.
+        # Only the pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons and full-screen launch patches, made against this one, come later.
         self.assertEqual(applied[applied.index("pointer_mapping_patch") + 1:],
                          ["pointer_modifiers_patch", "multi_display_patch", "guest_layout_patch",
-                          "host_shortcuts_patch", "release_key_patch", "side_buttons_patch"])
+                          "host_shortcuts_patch", "release_key_patch", "side_buttons_patch",
+                          "fullscreen_launch_patch"])
 
     def test_absolute_pointer_maps_each_axis_in_view_coordinates(self) -> None:
         added, removed = lines("+"), lines("-")
@@ -66,8 +67,8 @@ class CocoaPointerMappingTests(unittest.TestCase):
         self.assertNotIn("setContentSize", branch)
 
     def test_full_screen_keeps_appkits_layout(self) -> None:
-        # This patch rewrites resizeWindow last, so the final method must keep
-        # the notch patch's guard ahead of anything that sizes the window (#428).
+        # This patch rewrites resizeWindow after the notch patch, so it must
+        # keep the full-screen guard ahead of anything that sizes the window (#428).
         source = patched()
         start = source.index("- (void) resizeWindow")
         method = source[start:]
