@@ -6,7 +6,7 @@ import SwiftUI
 /// try it from there. See docs/releasing.md.
 enum WhatsNew {
     enum Setting {
-        case allDisplays
+        case videoAcceleration
     }
 
     struct Item: Identifiable {
@@ -14,41 +14,44 @@ enum WhatsNew {
         let symbol: String
         let color: Color
         let title: String
+        var badge: String?
         let detail: String
         var setting: Setting?
     }
 
-    static let version = AppReleaseVersion("1.5.0")!
-    static let releaseNotesURL = AppRelease.releasesURL.appendingPathComponent("tag/v1.5.0")
+    static let version = AppReleaseVersion("1.6.0")!
+    static let releaseNotesURL = AppRelease.releasesURL.appendingPathComponent("tag/v1.6.0")
 
     static let items: [Item] = [
         Item(
-            id: "mac-keys",
-            symbol: "keyboard",
-            color: .blue,
-            title: "Mac Keys and Shortcuts",
-            detail: "Brightness, Mission Control and Spotlight stay with macOS. Choose which keys and shortcuts go to Omarchy in Startup → Keyboard."
-        ),
-        Item(
-            id: "release-keyboard",
-            symbol: "command",
+            id: "video-acceleration",
+            symbol: "film",
             color: .indigo,
-            title: "Back to the Mac",
-            detail: "Press Control–Option–G to give the keyboard back to macOS, so Command–Tab works again, even in full screen."
+            title: "Video Acceleration",
+            badge: "Beta",
+            detail: "Decode and encode H.264 and HEVC video with macOS VideoToolbox. Turn it on here or in Virtual Machine settings.",
+            setting: .videoAcceleration
         ),
         Item(
-            id: "stay-awake",
-            symbol: "cup.and.saucer.fill",
+            id: "macos-27-3-permissions",
+            symbol: "hand.raised.fill",
+            color: .blue,
+            title: "macOS 27.3 Permissions",
+            detail: "Supports macOS 27.3’s System & App Protection Override pane, with all-apps trust checks and clearer setup guidance."
+        ),
+        Item(
+            id: "mouse-and-shortcuts",
+            symbol: "computermouse.fill",
             color: .orange,
-            title: "Stay Awake",
-            detail: "Turning on Omarchy’s Stay Awake keeps the Mac’s display awake too."
+            title: "Mouse Side Buttons & Command–Tab",
+            detail: "Mouse side buttons act as Back and Forward in Omarchy, and keeping Command–Tab in Startup → Keyboard opens the Mac app switcher."
         ),
         Item(
             id: "fixes",
             symbol: "wrench.and.screwdriver.fill",
             color: .gray,
             title: "Fixes",
-            detail: "The desktop keeps drawing after Omarchy updates Mesa, and many other relevant fixes. For more information, check the release notes."
+            detail: "Omareel screen recordings stay visible, audio stays steady across Mac device changes, large clipboard pastes keep flowing, and more. For more information, check the release notes."
         ),
     ]
 
