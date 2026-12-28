@@ -73,27 +73,38 @@ class CocoaFullscreenLaunchTests(unittest.TestCase):
     def test_late_full_screen_failure_recovers_and_avoids_stuck_flag(self) -> None:
         text = patched()
         self.assertIn("bool full_screen_retry_pending;", text)
-        self.assertIn("head->full_screen_wanted = false;\n        [head->view resizeWindow];", text)
+        self.assertIn("head->full_screen_wanted = false;\n"
+                      "        cocoa_apply_zoom_to_fit(head->window);\n"
+                      "        [head->view resizeWindow];", text)
         self.assertIn("if (!head->full_screen_retry_pending) {", text)
         self.assertIn("head->full_screen_retry_pending = false;\n"
                       "            cocoa_enter_full_screen(index);", text)
         self.assertIn("head->full_screen_entering = false;\n"
                       "    warn_report(\"Try Omarchy: display %u failed to enter full screen (active %d, level %ld)\",\n"
                       "                head->index + 1, [NSApp isActive], (long)[window level]);\n"
-                      "    if (head->full_screen_wanted && !head->full_screen_retry_pending) {\n"
-                      "        cocoa_enter_full_screen(head->index);\n    }", text)
+                      "    if (head->full_screen_wanted) {\n"
+                      "        if (!head->full_screen_retry_pending) {\n"
+                      "            cocoa_enter_full_screen(head->index);\n"
+                      "        }\n"
+                      "    } else {\n"
+                      "        cocoa_apply_zoom_to_fit(window);\n"
+                      "        [head->view resizeWindow];\n"
+                      "    }", text)
 
     def test_zoom_to_fit_leaves_full_screen_windows_alone_until_exit(self) -> None:
         text = patched()
+        helper = block(text, "static void cocoa_apply_zoom_to_fit(NSWindow *window)")
+        self.assertIn("styleMask |= NSWindowStyleMaskResizable;", helper)
+        self.assertIn("styleMask &= ~NSWindowStyleMaskResizable;", helper)
         toggle = block(text, "- (void)zoomToFit:(id) sender")
         self.assertIn("zoom_to_fit_enabled = !zoom_to_fit_enabled;", toggle)
-        self.assertIn("if ((styleMask & NSWindowStyleMaskFullScreen) ||\n"
+        self.assertIn("if (([window styleMask] & NSWindowStyleMaskFullScreen) ||\n"
                       "            heads[i].full_screen_entering || heads[i].full_screen_wanted) {\n"
                       "            continue;\n        }", toggle)
-        self.assertNotIn("[heads[i].window setStyleMask:styleMask];\n    }", toggle)
-        exit_fs = block(text, "- (void)windowDidExitFullScreen:(NSNotification *)notification")
-        self.assertIn("if (zoom_to_fit_enabled) {", exit_fs)
-        self.assertLess(exit_fs.index("setStyleMask:styleMask"), exit_fs.index("[view resizeWindow];"))
+        self.assertIn("cocoa_apply_zoom_to_fit(window);", toggle)
+        self.assertIn("[view setNotchLeaving:false];\n"
+                      "    cocoa_apply_zoom_to_fit([view window]);\n"
+                      "    [view resizeWindow];", text)
 
     def test_window_server_bounds_check_and_aspect_clear_compile_and_run(self) -> None:
         text = patched()

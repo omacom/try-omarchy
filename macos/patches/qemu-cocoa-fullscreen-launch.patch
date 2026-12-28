@@ -13,9 +13,10 @@ AppKit maps the pointer against the full display frame.
 Mark the first window resizable and clear its content aspect ratio before
 cocoa_add_heads and cocoa_enter_full_screen, skip resizeWindow while full
 screen is requested or entering, retry or restore resizeWindow cleanly if
-full screen fails late, avoid mutating full-screen windows in zoomToFit:,
-and log once per mismatch if WindowServer's bounds disagree with the display
-while covering the notch.
+full screen fails late, avoid mutating full-screen windows in zoomToFit:
+(applying any deferred toggle on exit or terminal failure), and log once per
+mismatch if WindowServer's bounds disagree with the display while covering
+the notch.
 
 diff --git a/ui/cocoa.m b/ui/cocoa.m
 --- a/ui/cocoa.m
@@ -52,17 +53,43 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  - (void) grabMouse;
  - (void) ungrabMouse;
  - (void) setFullGrab:(id)sender;
-@@ -1185,17 +1189,22 @@
+@@ -1167,6 +1171,24 @@
+  * request AppKit drops while starting) is repeated a few times, once the
+  * app is active.
+  */
++static void cocoa_apply_zoom_to_fit(NSWindow *window)
++{
++    NSWindowStyleMask styleMask;
++
++    if (!window) {
++        return;
++    }
++    styleMask = [window styleMask];
++    if (zoom_to_fit_enabled) {
++        styleMask |= NSWindowStyleMaskResizable;
++    } else {
++        styleMask &= ~NSWindowStyleMaskResizable;
++    }
++    if ([window styleMask] != styleMask) {
++        [window setStyleMask:styleMask];
++    }
++}
++
+ #define COCOA_FULL_SCREEN_TRIES 3
+ #define COCOA_FULL_SCREEN_RETRY_NS (2 * NSEC_PER_SEC)
+ static void cocoa_enter_full_screen(unsigned index)
+@@ -1185,17 +1207,23 @@
      if (head->full_screen_tries >= COCOA_FULL_SCREEN_TRIES) {
          warn_report("Try Omarchy: display %u did not enter full screen", index + 1);
          head->full_screen_wanted = false;
++        cocoa_apply_zoom_to_fit(head->window);
 +        [head->view resizeWindow];
          return;
      }
      if (head->full_screen_tries++) {
          info_report("Try Omarchy: display %u did not enter full screen; asking again",
                      index + 1);
-     }
++    }
 +    if (!head->full_screen_retry_pending) {
 +        head->full_screen_retry_pending = true;
 +        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, COCOA_FULL_SCREEN_RETRY_NS),
@@ -70,7 +97,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +            head->full_screen_retry_pending = false;
 +            cocoa_enter_full_screen(index);
 +        });
-+    }
+     }
      [head->window toggleFullScreen:nil];
 -    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, COCOA_FULL_SCREEN_RETRY_NS),
 -                   dispatch_get_main_queue(), ^{
@@ -79,12 +106,10 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  }
  
  /* VM state callbacks hold the BQL; this method only touches input state. */
-@@ -2067,6 +2076,31 @@
-     return ([window styleMask] & NSWindowStyleMaskFullScreen) &&
-            cocoa_notch_strip(display) > 0 &&
+@@ -2069,6 +2097,31 @@
             NSEqualRects([window frame], [display frame]);
-+}
-+
+ }
+ 
 +static bool cocoa_window_server_bounds(NSWindow *window, CGRect *bounds)
 +{
 +    CFArrayRef list;
@@ -108,13 +133,17 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +        CFRelease(list);
 +    }
 +    return ok;
- }
- 
++}
++
  /*
-@@ -2102,6 +2136,33 @@
+  * The menu bar's black strip (window level 24) covers the camera strip of a
+  * full-screen window. Raise the window just above it while it covers the
+@@ -2100,7 +2153,34 @@
+                         cocoa_notch_strip([window screen]));
+         } else {
              info_report("Try Omarchy: full screen no longer covers the camera strip");
-         }
-     }
++        }
++    }
 +    if (covered && !head->full_screen_entering && !notchLeaving) {
 +        NSDictionary *description = [[window screen] deviceDescription];
 +        NSNumber *screenNumber = [description objectForKey:@"NSScreenNumber"];
@@ -138,14 +167,13 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +            } else if (!differs) {
 +                notchBoundsWarned = false;
 +            }
-+        }
+         }
 +    } else if (!covered || notchLeaving) {
 +        notchBoundsWarned = false;
-+    }
+     }
  }
  
- /*
-@@ -2171,9 +2232,25 @@
+@@ -2171,8 +2251,24 @@
  {
      NSWindowStyleMask styleMask = [[self window] styleMask];
  
@@ -153,7 +181,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 -        !(styleMask & NSWindowStyleMaskFullScreen)) {
 +    if ((styleMask & NSWindowStyleMaskFullScreen) ||
 +        head->full_screen_entering || head->full_screen_wanted) {
-         /*
++        /*
 +         * Full screen is AppKit's to lay out, on every display, including
 +         * while entering full screen at launch before NSWindowStyleMaskFullScreen
 +         * is set. When the app sizes, constrains or moves a full-screen window
@@ -169,14 +197,16 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +    }
 +
 +    if (styleMask & NSWindowStyleMaskResizable) {
-+        /*
+         /*
           * The guest follows the window (updateUIInfo), so the window keeps
           * its size and aspect. Fitting the window to each guest mode instead
-          * shrank it at every boot stage, down to below the guest's minimum.
-@@ -2185,21 +2262,6 @@
-         return;
-     }
- 
+@@ -2182,21 +2278,6 @@
+         [[self window] setContentMinSize:cocoa_guest_frame_size(
+             NSZeroSize, [[self window] backingScaleFactor])];
+         [self updateUIInfo];
+-        return;
+-    }
+-
 -    if (styleMask & NSWindowStyleMaskFullScreen) {
 -        /*
 -         * Full screen is AppKit's to lay out, on every display. When the app
@@ -189,75 +219,56 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 -         * guest follows the window instead (updateUIInfo), and a guest mode
 -         * that lags it is scaled onto it.
 -         */
--        return;
--    }
--
-     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+         return;
+     }
  
-     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
-@@ -3651,6 +3713,9 @@
+@@ -3651,6 +3732,14 @@
      head->full_screen_entering = false;
      warn_report("Try Omarchy: display %u failed to enter full screen (active %d, level %ld)",
                  head->index + 1, [NSApp isActive], (long)[window level]);
-+    if (head->full_screen_wanted && !head->full_screen_retry_pending) {
-+        cocoa_enter_full_screen(head->index);
++    if (head->full_screen_wanted) {
++        if (!head->full_screen_retry_pending) {
++            cocoa_enter_full_screen(head->index);
++        }
++    } else {
++        cocoa_apply_zoom_to_fit(window);
++        [head->view resizeWindow];
 +    }
  }
  
  - (void)windowDidEnterFullScreen:(NSNotification *)notification
-@@ -3683,10 +3748,20 @@
- - (void)windowDidExitFullScreen:(NSNotification *)notification
- {
-     QemuCocoaView *view = cocoa_view_of_window([notification object]);
-+    NSWindow *window = [view window];
-+    NSWindowStyleMask styleMask = [window styleMask];
- 
+@@ -3687,6 +3776,7 @@
      [fullScreenMenuItem setTitle:@"Enter Full Screen"];
      [view head]->full_screen_wanted = false;
      [view setNotchLeaving:false];
-+    if (zoom_to_fit_enabled) {
-+        styleMask |= NSWindowStyleMaskResizable;
-+    } else {
-+        styleMask &= ~NSWindowStyleMaskResizable;
-+    }
-+    if ([window styleMask] != styleMask) {
-+        [window setStyleMask:styleMask];
-+    }
++    cocoa_apply_zoom_to_fit([view window]);
      [view resizeWindow];
      [view updateScale];
      [view updateUIInfo];
-@@ -3874,13 +3949,24 @@
+@@ -3874,13 +3964,16 @@
  /* Stretches video to fit host monitor size */
  - (void)zoomToFit:(id) sender
  {
 -    NSWindowStyleMask styleMask = [[cocoaView window] styleMask] ^ NSWindowStyleMaskResizable;
 -
-+    zoom_to_fit_enabled = !zoom_to_fit_enabled;
-+    [sender setState:zoom_to_fit_enabled ? NSControlStateValueOn : NSControlStateValueOff];
-     for (unsigned i = 0; i < head_count; i++) {
+-    for (unsigned i = 0; i < head_count; i++) {
 -        [heads[i].window setStyleMask:styleMask];
 -    }
 -    [sender setState:styleMask & NSWindowStyleMaskResizable ? NSControlStateValueOn : NSControlStateValueOff];
--    for (unsigned i = 0; i < head_count; i++) {
++    zoom_to_fit_enabled = !zoom_to_fit_enabled;
++    [sender setState:zoom_to_fit_enabled ? NSControlStateValueOn : NSControlStateValueOff];
+     for (unsigned i = 0; i < head_count; i++) {
 +        NSWindow *window = heads[i].window;
-+        NSWindowStyleMask styleMask = [window styleMask];
 +
-+        if ((styleMask & NSWindowStyleMaskFullScreen) ||
++        if (([window styleMask] & NSWindowStyleMaskFullScreen) ||
 +            heads[i].full_screen_entering || heads[i].full_screen_wanted) {
 +            continue;
 +        }
-+        if (zoom_to_fit_enabled) {
-+            styleMask |= NSWindowStyleMaskResizable;
-+        } else {
-+            styleMask &= ~NSWindowStyleMaskResizable;
-+        }
-+        if ([window styleMask] != styleMask) {
-+            [window setStyleMask:styleMask];
-+        }
++        cocoa_apply_zoom_to_fit(window);
          [heads[i].view resizeWindow];
      }
  }
-@@ -4180,7 +4266,7 @@
+@@ -4180,7 +4273,7 @@
      fullScreenMenuItem = [[[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(doToggleFullScreen:) keyEquivalent:@"f"] autorelease];
      [menu addItem:fullScreenMenuItem];
      menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom To Fit" action:@selector(zoomToFit:) keyEquivalent:@""] autorelease];
@@ -266,7 +277,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      [menu addItem: menuItem];
      menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom Interpolation" action:@selector(toggleZoomInterpolation:) keyEquivalent:@""] autorelease];
      [menuItem setState: zoom_interpolation ? NSControlStateValueOn : NSControlStateValueOff];
-@@ -5192,6 +5278,19 @@
+@@ -5192,6 +5285,19 @@
      if (!notch_panel_enabled) {
          info_report("Try Omarchy: full screen stays below the camera strip (TRYOMARCHY_NOTCH=0)");
      }
@@ -286,7 +297,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      cocoa_notch_hook_install();
      cocoa_add_heads(controller);
  
-@@ -5216,11 +5315,5 @@
+@@ -5216,11 +5322,5 @@
          left_command_key_enabled = 0;
      }
  
