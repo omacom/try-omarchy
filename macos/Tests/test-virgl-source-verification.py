@@ -73,13 +73,14 @@ class VirglSourceVerificationTests(unittest.TestCase):
             tmp = Path(directory)
             gz = tmp / "a.tar.gz"
             bz2 = tmp / "b.tar.bz2"
-            make_archive(gz, "w:gz", [
+            entries = [
                 ("virglrenderer-1.3.0/", "d", b"", 0o755),
                 ("virglrenderer-1.3.0/src/", "d", b"", 0o755),
                 ("virglrenderer-1.3.0/src/a.c", "f", b"int main(void) { return 0; }\n", 0o644),
                 ("virglrenderer-1.3.0/run.sh", "f", b"#!/bin/sh\n", 0o755),
                 ("virglrenderer-1.3.0/src/link.c", "l", "a.c", 0o777),
-            ])
+            ]
+            make_archive(gz, "w:gz", entries)
             make_archive(bz2, "w:bz2", [
                 ("virglrenderer-virglrenderer-1.3.0/", "d", b"", 0o755),
                 ("virglrenderer-virglrenderer-1.3.0/run.sh", "f", b"#!/bin/sh\n", 0o755),
@@ -96,36 +97,18 @@ class VirglSourceVerificationTests(unittest.TestCase):
             self.assertEqual(digest, h_bz2.stdout.strip())
             self.assertEqual(run_verifier(str(bz2), digest).returncode, 0)
 
-            # Tampered content, exec bit, or symlink target must mismatch.
-            tampered_bytes = tmp / "tampered_bytes.tar.gz"
-            make_archive(tampered_bytes, "w:gz", [
-                ("virglrenderer-1.3.0/", "d", b"", 0o755),
-                ("virglrenderer-1.3.0/src/", "d", b"", 0o755),
+            changes = [
                 ("virglrenderer-1.3.0/src/a.c", "f", b"int main(void) { return 1; }\n", 0o644),
-                ("virglrenderer-1.3.0/run.sh", "f", b"#!/bin/sh\n", 0o755),
-                ("virglrenderer-1.3.0/src/link.c", "l", "a.c", 0o777),
-            ])
-            self.assertNotEqual(run_verifier(str(tampered_bytes), digest).returncode, 0)
-
-            tampered_mode = tmp / "tampered_mode.tar.gz"
-            make_archive(tampered_mode, "w:gz", [
-                ("virglrenderer-1.3.0/", "d", b"", 0o755),
-                ("virglrenderer-1.3.0/src/", "d", b"", 0o755),
-                ("virglrenderer-1.3.0/src/a.c", "f", b"int main(void) { return 0; }\n", 0o644),
                 ("virglrenderer-1.3.0/run.sh", "f", b"#!/bin/sh\n", 0o644),
-                ("virglrenderer-1.3.0/src/link.c", "l", "a.c", 0o777),
-            ])
-            self.assertNotEqual(run_verifier(str(tampered_mode), digest).returncode, 0)
-
-            tampered_link = tmp / "tampered_link.tar.gz"
-            make_archive(tampered_link, "w:gz", [
-                ("virglrenderer-1.3.0/", "d", b"", 0o755),
-                ("virglrenderer-1.3.0/src/", "d", b"", 0o755),
-                ("virglrenderer-1.3.0/src/a.c", "f", b"int main(void) { return 0; }\n", 0o644),
-                ("virglrenderer-1.3.0/run.sh", "f", b"#!/bin/sh\n", 0o755),
                 ("virglrenderer-1.3.0/src/link.c", "l", "../run.sh", 0o777),
-            ])
-            self.assertNotEqual(run_verifier(str(tampered_link), digest).returncode, 0)
+            ]
+            for change in changes:
+                with self.subTest(member=change[0]):
+                    tampered = tmp / "tampered.tar.gz"
+                    make_archive(tampered, "w:gz", [
+                        change if entry[0] == change[0] else entry for entry in entries
+                    ])
+                    self.assertNotEqual(run_verifier(str(tampered), digest).returncode, 0)
 
     def test_rejects_unsafe_archives(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
