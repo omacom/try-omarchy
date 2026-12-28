@@ -67,8 +67,8 @@ class CocoaPointerMappingTests(unittest.TestCase):
         self.assertNotIn("setContentSize", branch)
 
     def test_full_screen_keeps_appkits_layout(self) -> None:
-        # This patch rewrites resizeWindow last, so the final method must keep
-        # the notch patch's guard ahead of anything that sizes the window (#428).
+        # This patch rewrites resizeWindow after the notch patch, so it must
+        # keep the full-screen guard ahead of anything that sizes the window (#428).
         source = patched()
         start = source.index("- (void) resizeWindow")
         method = source[start:]

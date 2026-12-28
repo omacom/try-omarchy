@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the Cocoa full-screen launch patch and compile its bounds helper."""
+"""Check the Cocoa full-screen launch patch and compile its helpers."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / "macos/patches/qemu-cocoa-fullscreen-launch.patch"
+MULTI_DISPLAY_PATCH = ROOT / "macos/patches/qemu-cocoa-multi-display.patch"
 BUILDER = ROOT / "macos/build-qemu-gpu-runtime.sh"
 
 
@@ -56,19 +57,49 @@ class CocoaFullscreenLaunchTests(unittest.TestCase):
         add_heads = text.index("cocoa_add_heads(controller);")
         self.assertLess(set_resizable, clear_aspect)
         self.assertLess(clear_aspect, add_heads)
+        multi = MULTI_DISPLAY_PATCH.read_text(encoding="utf-8")
+        self.assertLess(multi.index("cocoa_add_heads(controller);"),
+                        multi.index("cocoa_enter_full_screen(0);"))
 
-    def test_resize_window_stays_quiet_while_full_screen_is_wanted_or_entering(self) -> None:
+    def test_resize_window_declared_and_quiet_while_full_screen_is_wanted_or_entering(self) -> None:
         text = patched()
+        self.assertIn("- (void) resizeWindow;", text)
         resize = text[text.index("NSWindowStyleMask styleMask = [[self window] styleMask];"):]
         guard = resize.index("if ((styleMask & NSWindowStyleMaskFullScreen) ||\n"
                              "        head->full_screen_entering || head->full_screen_wanted) {")
         resizable = resize.index("if (styleMask & NSWindowStyleMaskResizable) {")
         self.assertLess(guard, resizable)
-        self.assertIn("head->full_screen_wanted = false;\n        [head->view resizeWindow];", text)
 
-    def test_window_server_bounds_check_warns_once_and_compiles(self) -> None:
+    def test_late_full_screen_failure_recovers_and_avoids_stuck_flag(self) -> None:
+        text = patched()
+        self.assertIn("bool full_screen_retry_pending;", text)
+        self.assertIn("head->full_screen_wanted = false;\n        [head->view resizeWindow];", text)
+        self.assertIn("if (!head->full_screen_retry_pending) {", text)
+        self.assertIn("head->full_screen_retry_pending = false;\n"
+                      "            cocoa_enter_full_screen(index);", text)
+        self.assertIn("head->full_screen_entering = false;\n"
+                      "    warn_report(\"Try Omarchy: display %u failed to enter full screen (active %d, level %ld)\",\n"
+                      "                head->index + 1, [NSApp isActive], (long)[window level]);\n"
+                      "    if (head->full_screen_wanted && !head->full_screen_retry_pending) {\n"
+                      "        cocoa_enter_full_screen(head->index);\n    }", text)
+
+    def test_zoom_to_fit_leaves_full_screen_windows_alone_until_exit(self) -> None:
+        text = patched()
+        toggle = block(text, "- (void)zoomToFit:(id) sender")
+        self.assertIn("zoom_to_fit_enabled = !zoom_to_fit_enabled;", toggle)
+        self.assertIn("if ((styleMask & NSWindowStyleMaskFullScreen) ||\n"
+                      "            heads[i].full_screen_entering || heads[i].full_screen_wanted) {\n"
+                      "            continue;\n        }", toggle)
+        self.assertNotIn("[heads[i].window setStyleMask:styleMask];\n    }", toggle)
+        exit_fs = block(text, "- (void)windowDidExitFullScreen:(NSNotification *)notification")
+        self.assertIn("if (zoom_to_fit_enabled) {", exit_fs)
+        self.assertLess(exit_fs.index("setStyleMask:styleMask"), exit_fs.index("[view resizeWindow];"))
+
+    def test_window_server_bounds_check_and_aspect_clear_compile_and_run(self) -> None:
         text = patched()
         self.assertIn("bool notchBoundsWarned;", text)
+        self.assertIn("if (covered && !head->full_screen_entering && !notchLeaving)", text)
+        self.assertIn("} else if (!covered || notchLeaving) {\n        notchBoundsWarned = false;", text)
         self.assertIn("if (differs && !notchBoundsWarned)", text)
         self.assertIn("warn_report(\"Try Omarchy: WindowServer bounds", text)
         helper = block(text, "static bool cocoa_window_server_bounds(NSWindow *window, CGRect *bounds)")
@@ -87,6 +118,20 @@ int main(void)
 {{
     CGRect bounds = CGRectZero;
     assert(!cocoa_window_server_bounds(nil, &bounds));
+    @autoreleasepool {{
+        NSWindow *window = [[NSWindow alloc]
+            initWithContentRect:NSMakeRect(0, 0, 640, 360)
+                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                        backing:NSBackingStoreBuffered
+                          defer:YES];
+        [window setContentAspectRatio:NSMakeSize(16, 9)];
+        assert(NSEqualSizes([window contentAspectRatio], NSMakeSize(16, 9)));
+        window.styleMask |= NSWindowStyleMaskResizable;
+        [window setContentResizeIncrements:NSMakeSize(1, 1)];
+        assert(NSEqualSizes([window contentAspectRatio], NSZeroSize));
+        assert(NSEqualSizes([window contentResizeIncrements], NSMakeSize(1, 1)));
+        [window release];
+    }}
     return 0;
 }}
 """,
