@@ -6,6 +6,7 @@ import IOKit.pwr_mgt
 enum GuestUSBEjectResult: Equatable {
     case ejected
     case busy(mount: String?)
+    case partial(String)
     case pending
     case unavailable(String)
 }
@@ -529,8 +530,14 @@ final class GuestUSBEjectClient: @unchecked Sendable {
                 case "busy":
                     let mount = (obj["mount"] as? String).flatMap(Self.sanitizeGuestText)
                     return .busy(mount: mount)
+                case "partial":
+                    let detail = (obj["detail"] as? String).flatMap(Self.sanitizeGuestText)
+                        ?? "Some disks on this USB drive were already removed inside Omarchy before eject completed; finish ejecting or reconnect the drive."
+                    return .partial(detail)
                 default:
-                    return .unavailable("Omarchy could not eject this drive cleanly. Eject it inside Omarchy before disconnecting.")
+                    let detail = (obj["detail"] as? String).flatMap(Self.sanitizeGuestText)
+                        ?? "Omarchy could not eject this drive cleanly. Eject it inside Omarchy before disconnecting."
+                    return .unavailable(detail)
                 }
             }
         }
@@ -1061,6 +1068,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         let isStorage: Bool
         var hasTerminalRuntimeStatus: Bool = false
         var pendingGuestEject: Bool = false
+        var partialGuestEjectObserved: Bool = false
 
         init(
             id: UInt64,
@@ -1498,11 +1506,24 @@ final class NativeUSBBridge: @unchecked Sendable {
             session.pendingGuestEject = false
             lock.unlock()
             return .ejected
-        case .busy:
-            // Guest refused to unmount, so the block device is still intact in Omarchy.
+        case .busy(let mount):
             lock.lock()
-            session.pendingGuestEject = false
+            let wasPartial = session.partialGuestEjectObserved
+            if !wasPartial {
+                session.pendingGuestEject = false
+            }
             lock.unlock()
+            if wasPartial {
+                let detail: String
+                if let mount {
+                    detail = "Some disks on \(session.displayName) were already removed, and files are still open on \(mount) in Omarchy. Close them or reconnect the drive."
+                } else {
+                    detail = "Some disks on \(session.displayName) were already removed, and Omarchy is still using another partition. Close open files or reconnect the drive."
+                }
+                writeStatus(USBLiveStatus(state: .guestBusy, detail: detail, deviceName: session.displayName))
+                return .unconfirmed
+            }
+            // Guest refused to unmount, so all block devices remain intact in Omarchy.
             return .restored
         case .pending:
             writeStatus(USBLiveStatus(
@@ -1511,6 +1532,19 @@ final class NativeUSBBridge: @unchecked Sendable {
                 deviceName: session.displayName
             ))
             return .stillPending
+        case .partial(let detail):
+            // At least one LUN was already removed in-guest; keep pendingGuestEject
+            // latched so wake never restores Attached until eject completes cleanly.
+            lock.lock()
+            session.pendingGuestEject = true
+            session.partialGuestEjectObserved = true
+            lock.unlock()
+            writeStatus(USBLiveStatus(
+                state: .guestBusy,
+                detail: detail,
+                deviceName: session.displayName
+            ))
+            return .unconfirmed
         case .unavailable(let detail):
             writeStatus(USBLiveStatus(
                 state: .guestBusy,
@@ -1559,10 +1593,19 @@ final class NativeUSBBridge: @unchecked Sendable {
                 lock.unlock()
             case .busy(let mount):
                 lock.lock()
-                session.pendingGuestEject = false
+                let wasPartial = session.partialGuestEjectObserved
+                if !wasPartial {
+                    session.pendingGuestEject = false
+                }
                 lock.unlock()
                 let detail: String
-                if let mount {
+                if wasPartial {
+                    if let mount {
+                        detail = "Some disks on \(session.displayName) were already removed, and files are still open on \(mount) in Omarchy. Close them or reconnect the drive."
+                    } else {
+                        detail = "Some disks on \(session.displayName) were already removed, and Omarchy is still using another partition. Close open files or reconnect the drive."
+                    }
+                } else if let mount {
                     detail = "Files are open on \(mount) in Omarchy. Close them or eject \(session.displayName) inside Omarchy before disconnecting."
                 } else {
                     detail = "Omarchy is still using \(session.displayName). Close open files or eject it inside Omarchy before disconnecting."
@@ -1578,6 +1621,13 @@ final class NativeUSBBridge: @unchecked Sendable {
                     detail: "Omarchy is still ejecting \(session.displayName). Waiting for it to finish before disconnecting.",
                     deviceName: session.displayName
                 ))
+                return .guestBusyOrPending
+            case .partial(let detail):
+                lock.lock()
+                session.pendingGuestEject = true
+                session.partialGuestEjectObserved = true
+                lock.unlock()
+                writeStatus(USBLiveStatus(state: .guestBusy, detail: detail, deviceName: session.displayName))
                 return .guestBusyOrPending
             case .unavailable(let detail):
                 // An eject request may already have reached the guest before the

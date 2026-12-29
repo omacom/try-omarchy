@@ -25,6 +25,7 @@ static pid_t session_pid = -1;
 static pid_t active_qemu_pid = -1;
 static xpc_connection_t active_peer = NULL;
 static char active_stage[PATH_MAX] = {0};
+static int64_t quiesce_until_ms = 0;
 static char resources[PATH_MAX];
 static char helper[PATH_MAX];
 static char qemu_path[PATH_MAX];
@@ -276,6 +277,11 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     }
 
     reap_finished_session();
+    if (quiesce_until_ms > 0 && usb_monotonic_ms() < quiesce_until_ms) {
+        close(qemu_fd);
+        close(status_fd);
+        return "USB helper is stopping for removal or repair.";
+    }
     if (session_pid > 0 && active_qemu_pid > 0 && active_qemu_pid != (pid_t)qemu) {
         close(qemu_fd);
         close(status_fd);
@@ -471,12 +477,19 @@ int main(int argc, char **argv) {
                 error = start_session(peer, event);
             } else if (operation && !strcmp(operation, "stop")) {
                 if (active_peer == peer) stop_active_session();
+            } else if (operation && !strcmp(operation, "quiesce")) {
+                reap_finished_session();
+                if (session_pid <= 0) {
+                    quiesce_until_ms = usb_monotonic_ms() + 10000;
+                }
             } else if (!operation || strcmp(operation, "ping")) {
                 error = "Unsupported USB operation.";
             }
             if (error) {
                 xpc_dictionary_set_string(reply, "error", error);
             } else {
+                reap_finished_session();
+                xpc_dictionary_set_bool(reply, "active", session_pid > 0);
                 xpc_dictionary_set_string(reply, "resources", resources);
                 xpc_dictionary_set_string(reply, "server_sha256", SERVER_SHA256);
             }

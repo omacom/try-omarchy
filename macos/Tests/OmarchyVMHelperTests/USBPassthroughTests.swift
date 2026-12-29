@@ -321,6 +321,10 @@ struct USBPassthroughTests {
                         let stale = "{\"id\":\(id - 1),\"status\":\"ok\"}\n"
                         try? handle.write(contentsOf: Data(stale.utf8))
                         reply = "{\"id\":\(id),\"status\":\"busy\",\"mount\":\"/mnt/USB\\u0007Drive\"}\n"
+                    } else if op == "eject", let vid = obj["vid"] as? Int, vid == 2 {
+                        reply = "{\"id\":\(id),\"status\":\"partial\",\"detail\":\"Removed some disks on USB\\u0007before timeout\"}\n"
+                    } else if op == "eject", let vid = obj["vid"] as? Int, vid == 4 {
+                        reply = "{\"id\":\(id),\"status\":\"error\",\"detail\":\"Could not restore read-write access on /dev/sda\"}\n"
                     } else {
                         reply = "{\"id\":\(id),\"status\":\"ok\"}\n"
                     }
@@ -334,6 +338,8 @@ struct USBPassthroughTests {
         let client = GuestUSBEjectClient(socketPath: sockPath, expectedPeerPID: getpid())
         #expect(client.ping(timeoutSeconds: 2.0))
         #expect(client.eject(vid: 1, pid: 2, serial: nil, timeoutSeconds: 2.0) == .busy(mount: "/mnt/USB Drive"))
+        #expect(client.eject(vid: 2, pid: 2, serial: nil, timeoutSeconds: 2.0) == .partial("Removed some disks on USB before timeout"))
+        #expect(client.eject(vid: 4, pid: 2, serial: nil, timeoutSeconds: 2.0) == .unavailable("Could not restore read-write access on /dev/sda"))
         #expect(client.eject(vid: 3, pid: 4, serial: "SER12345", timeoutSeconds: 2.0) == .ejected)
         client.disconnect()
         _ = serverDone.wait(timeout: .now() + .seconds(2))
@@ -531,6 +537,48 @@ struct USBPassthroughTests {
         active = false
         try await controls.remove?()
         #expect(removedCount == 1)
+
+        // Shared USBService.remove() (used by CLI --usb-service-remove/--usb-service-repair
+        // as well as UI) refuses to unregister on an active daemon or when status is
+        // unavailable while a VM/client is running, while still allowing repair when idle.
+        var unregistered = 0
+        await #expect(throws: Error.self) {
+            try await USBService.remove(
+                isServiceRegistered: true,
+                isServiceEnabled: true,
+                checkIdle: { .active("USB drive still attached") },
+                hasActiveVMOrUSBClient: { false },
+                unregister: { unregistered += 1 }
+            )
+        }
+        await #expect(throws: Error.self) {
+            try await USBService.remove(
+                isServiceRegistered: true,
+                isServiceEnabled: true,
+                checkIdle: { .unavailable },
+                hasActiveVMOrUSBClient: { true },
+                unregister: { unregistered += 1 }
+            )
+        }
+        #expect(unregistered == 0)
+
+        try await USBService.remove(
+            isServiceRegistered: true,
+            isServiceEnabled: true,
+            checkIdle: { .unavailable },
+            hasActiveVMOrUSBClient: { false },
+            unregister: { unregistered += 1 }
+        )
+        #expect(unregistered == 1)
+
+        // Live session blocker fails closed when usb-control.json exists without readable status.
+        let runDir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-blocker-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        try USBControlPayload.publish(preference: USBDevicePreference(device: drive, isEnabled: true), in: runDir)
+        #expect(USBServiceControls.liveSessionMutationBlocker(socketDirectory: runDir) != nil)
+        try USBPrivateJSONFile.write(USBLiveStatus.idle, to: runDir.appendingPathComponent("usb-status.json"))
+        #expect(USBServiceControls.liveSessionMutationBlocker(socketDirectory: runDir) == nil)
     }
 
     @Test("discovered storage tracking is scoped to the device identity and does not spill onto another device on the same port")

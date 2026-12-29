@@ -81,12 +81,16 @@ static void rollback_progress_cb(void *ctx) {
     emit_status(*(int *)ctx, "STATUS:ROLLING_BACK\n");
 }
 
+static struct usb_mount_guard g_mount_guard;
+
 static void rollback_mounted_volumes(
     const struct usb_mounted_volumes *snapshot,
     int status_fd,
     char *note,
     size_t note_len
 ) {
+    // Release the DiskArbitration mount guard BEFORE remounting rollback volumes.
+    usb_mount_guard_stop(&g_mount_guard);
     if (note && note_len > 0) note[0] = '\0';
     if (!usb_mounted_volumes_any_unmounted(snapshot)) return;
     char remount_err[256] = {0};
@@ -469,6 +473,12 @@ int main(int argc, char **argv) {
     memset(&mounted_snapshot, 0, sizeof(mounted_snapshot));
     char rollback_note[320] = {0};
     if (allow_detach) {
+        // Hold a DiskArbitration mount approval callback from before unmount
+        // through usbredirhost capture so macOS cannot automount a volume mid-attach.
+        if (!usb_mount_guard_start(&g_mount_guard, location)) {
+            emit_status(status_fd, "STATUS:ERROR:Could not guard macOS mounts while attaching this USB drive.\n");
+            return 1;
+        }
         char unmount_err[256] = {0};
         int um = usb_unmount_device_volumes(
             location,
@@ -694,6 +704,9 @@ int main(int argc, char **argv) {
         emit_status(status_fd, "STATUS:BUSY\n");
         return EXIT_BUSY;
     }
+
+    // Interfaces are now captured from macOS drivers; release the mount guard.
+    usb_mount_guard_stop(&g_mount_guard);
 
     pthread_t usb_thread;
     if (pthread_create(&usb_thread, NULL, libusb_event_thread, &state) != 0) {

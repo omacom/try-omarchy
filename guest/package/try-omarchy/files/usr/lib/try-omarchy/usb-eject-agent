@@ -498,12 +498,15 @@ def eject_usb_device(
             return {"status": "busy", "mount": sanitize_text(busy_block)}
         readonly_nodes = []
         deleted_nodes = set()
+        failed_rw = []
+        outcome = {"status": "ok"}
         try:
             dev_base = Path(dev_root) if dev_root is not None else DEV_ROOT
             block_root = Path(sys_block_root) if sys_block_root is not None else SYS_BLOCK_ROOT
             # Switch writable whole disks read-only before flushing so new
             # O_WRONLY/O_RDWR opens fail with EROFS while buffers flush and
             # before SCSI deletion. Preserve originally read-only disks on rollback.
+            aborted = False
             for disk_name in info["whole_disks"]:
                 disk_node = dev_base / disk_name
                 if not disk_node.exists():
@@ -512,76 +515,130 @@ def eject_usb_device(
                     continue
                 step_timeout = remaining_timeout(deadline)
                 if step_timeout <= 0:
-                    return {"status": "busy", "mount": sanitize_text(str(disk_node))}
+                    outcome = {"status": "busy", "mount": sanitize_text(str(disk_node))}
+                    aborted = True
+                    break
                 # Record before calling --setro so a timeout after the ioctl still restores --setrw.
                 readonly_nodes.append(disk_node)
                 try:
                     result = runner(["blockdev", "--setro", str(disk_node)], timeout=step_timeout)
                 except subprocess.TimeoutExpired:
-                    return {"status": "busy", "mount": sanitize_text(str(disk_node))}
+                    outcome = {"status": "busy", "mount": sanitize_text(str(disk_node))}
+                    aborted = True
+                    break
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise InspectionError(f"blockdev --setro failed on {disk_name}: {exc}") from exc
                 if result.returncode != 0:
                     raise InspectionError(f"blockdev --setro failed on {disk_name}")
 
-            # Re-verify no raw block writer or holder slipped in before --setro took effect.
-            late_holder = find_any_holders(block_names, sys_block_root=sys_block_root)
-            if late_holder is not None:
-                return {"status": "busy", "mount": sanitize_text(late_holder)}
-            late_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
-            if late_writer is not None:
-                return {"status": "busy", "mount": sanitize_text(late_writer)}
+            if not aborted:
+                # Re-verify no raw block writer or holder slipped in before --setro took effect.
+                late_holder = find_any_holders(block_names, sys_block_root=sys_block_root)
+                if late_holder is not None:
+                    outcome = {"status": "busy", "mount": sanitize_text(late_holder)}
+                    aborted = True
+                else:
+                    late_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
+                    if late_writer is not None:
+                        outcome = {"status": "busy", "mount": sanitize_text(late_writer)}
+                        aborted = True
 
-            flush_order = [name for name in block_names if name not in info["whole_disks"]] + list(info["whole_disks"])
-            for name in flush_order:
-                device_node = dev_base / name
-                if not device_node.exists():
-                    raise InspectionError(f"block device node missing for {name}")
-                step_timeout = remaining_timeout(deadline)
-                if step_timeout <= 0:
-                    return {"status": "busy", "mount": sanitize_text(str(device_node))}
-                try:
-                    result = runner(["blockdev", "--flushbufs", str(device_node)], timeout=step_timeout)
-                except subprocess.TimeoutExpired:
-                    return {"status": "busy", "mount": sanitize_text(str(device_node))}
-                except (OSError, subprocess.SubprocessError) as exc:
-                    raise InspectionError(f"blockdev --flushbufs failed on {name}: {exc}") from exc
-                if result.returncode != 0:
-                    raise InspectionError(f"blockdev --flushbufs failed on {name}")
+            if not aborted:
+                flush_order = [name for name in block_names if name not in info["whole_disks"]] + list(info["whole_disks"])
+                for name in flush_order:
+                    device_node = dev_base / name
+                    if not device_node.exists():
+                        raise InspectionError(f"block device node missing for {name}")
+                    step_timeout = remaining_timeout(deadline)
+                    if step_timeout <= 0:
+                        outcome = {"status": "busy", "mount": sanitize_text(str(device_node))}
+                        aborted = True
+                        break
+                    try:
+                        result = runner(["blockdev", "--flushbufs", str(device_node)], timeout=step_timeout)
+                    except subprocess.TimeoutExpired:
+                        outcome = {"status": "busy", "mount": sanitize_text(str(device_node))}
+                        aborted = True
+                        break
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        raise InspectionError(f"blockdev --flushbufs failed on {name}: {exc}") from exc
+                    if result.returncode != 0:
+                        raise InspectionError(f"blockdev --flushbufs failed on {name}")
 
-            if not require_sync(runner, deadline=deadline):
-                return {"status": "busy", "detail": "eject timed out"}
+            if not aborted and not require_sync(runner, deadline=deadline):
+                outcome = {"status": "busy", "detail": "eject timed out"}
+                aborted = True
 
-            # Final check against late writers immediately before removing SCSI disks.
-            final_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
-            if final_writer is not None:
-                return {"status": "busy", "mount": sanitize_text(final_writer)}
+            if not aborted:
+                # Final check against late writers immediately before removing SCSI disks.
+                final_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
+                if final_writer is not None:
+                    outcome = {"status": "busy", "mount": sanitize_text(final_writer)}
+                    aborted = True
 
-            for disk_name in info["whole_disks"]:
-                if remaining_timeout(deadline) <= 0:
-                    return {"status": "busy", "detail": "eject timed out"}
-                delete_path = info["delete_paths"].get(disk_name)
-                if delete_path is None:
-                    raise InspectionError(f"missing SCSI delete control for {disk_name}")
-                try:
-                    delete_path.write_text("1\n", encoding="utf-8")
-                except OSError as exc:
-                    raise InspectionError(f"could not remove SCSI disk {disk_name}: {exc}") from exc
-                deleted_nodes.add(dev_base / disk_name)
+            if not aborted:
+                for disk_name in info["whole_disks"]:
+                    if remaining_timeout(deadline) <= 0:
+                        if deleted_nodes:
+                            outcome = {
+                                "status": "partial",
+                                "detail": "Some disks on this USB device were already removed inside Omarchy before eject timed out; finish ejecting or reconnect the drive.",
+                            }
+                        else:
+                            outcome = {"status": "busy", "detail": "eject timed out"}
+                        break
+                    delete_path = info["delete_paths"].get(disk_name)
+                    if delete_path is None:
+                        if deleted_nodes:
+                            outcome = {
+                                "status": "partial",
+                                "detail": sanitize_text(
+                                    f"Removed some disks on this USB device before missing SCSI delete control for {disk_name}."
+                                ),
+                            }
+                            break
+                        raise InspectionError(f"missing SCSI delete control for {disk_name}")
+                    try:
+                        delete_path.write_text("1\n", encoding="utf-8")
+                    except OSError as exc:
+                        if deleted_nodes:
+                            outcome = {
+                                "status": "partial",
+                                "detail": sanitize_text(
+                                    f"Removed some disks on this USB device before failing to remove {disk_name}: {exc}"
+                                ),
+                            }
+                            break
+                        raise InspectionError(f"could not remove SCSI disk {disk_name}: {exc}") from exc
+                    deleted_nodes.add(dev_base / disk_name)
+        except InspectionError as exc:
+            outcome = {"status": "error", "detail": sanitize_text(str(exc))}
         finally:
             for disk_node in readonly_nodes:
                 if disk_node not in deleted_nodes:
                     try:
-                        runner(["blockdev", "--setrw", str(disk_node)], timeout=2)
+                        rw_result = runner(["blockdev", "--setrw", str(disk_node)], timeout=2)
+                        if rw_result.returncode != 0:
+                            failed_rw.append(str(disk_node))
                     except (OSError, subprocess.SubprocessError):
-                        pass
+                        failed_rw.append(str(disk_node))
             for held in exclusive_fds:
                 try:
                     os.close(held)
                 except OSError:
                     pass
 
-        return {"status": "ok"}
+        if failed_rw:
+            names = ", ".join(failed_rw)
+            prefix = "Removed some disks on this USB device and " if deleted_nodes else ""
+            base_detail = outcome.get("detail") if outcome.get("status") == "error" else None
+            rw_detail = f"{prefix}could not restore read-write access on {names} inside Omarchy; eject or reconnect the drive."
+            combined = f"{base_detail}; {rw_detail}" if base_detail else rw_detail
+            return {
+                "status": "partial" if deleted_nodes else "error",
+                "detail": sanitize_text(combined),
+            }
+        return outcome
     except InspectionError as exc:
         return {"status": "error", "detail": sanitize_text(str(exc))}
 

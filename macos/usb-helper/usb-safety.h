@@ -675,6 +675,59 @@ static inline int64_t usb_monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+struct usb_mount_guard {
+    DASessionRef session;
+    dispatch_queue_t queue;
+    uint32_t location;
+    bool active;
+};
+
+static inline DADissenterRef usb_mount_approval_callback(DADiskRef disk, void *context) {
+    const struct usb_mount_guard *guard = (const struct usb_mount_guard *)context;
+    if (!disk || !guard || guard->location == 0) return NULL;
+    io_service_t media = DADiskCopyIOMedia(disk);
+    if (media == IO_OBJECT_NULL) return NULL;
+    uint32_t locs[16] = {0};
+    size_t loc_count = 0;
+    bool block = !usb_iokit_collect_usb_ancestors(media, locs, 16, &loc_count, NULL) ||
+        usb_locations_contain(locs, loc_count, guard->location);
+    IOObjectRelease(media);
+    if (!block) return NULL;
+    return DADissenterCreate(
+        kCFAllocatorDefault,
+        kDAReturnBusy,
+        CFSTR("USB device is attaching to Try Omarchy")
+    );
+}
+
+static inline bool usb_mount_guard_start(struct usb_mount_guard *guard, uint32_t location) {
+    if (!guard || location == 0) return false;
+    memset(guard, 0, sizeof(*guard));
+    guard->location = location;
+    guard->session = DASessionCreate(kCFAllocatorDefault);
+    guard->queue = dispatch_queue_create("dev.tryomarchy.usb.mount-guard", DISPATCH_QUEUE_SERIAL);
+    if (!guard->session || !guard->queue) {
+        if (guard->session) CFRelease(guard->session);
+        if (guard->queue) dispatch_release(guard->queue);
+        memset(guard, 0, sizeof(*guard));
+        return false;
+    }
+    DARegisterDiskMountApprovalCallback(guard->session, NULL, usb_mount_approval_callback, guard);
+    DASessionSetDispatchQueue(guard->session, guard->queue);
+    guard->active = true;
+    return true;
+}
+
+static inline void usb_mount_guard_stop(struct usb_mount_guard *guard) {
+    if (!guard || !guard->active) return;
+    DAUnregisterCallback(guard->session, (void *)usb_mount_approval_callback, guard);
+    DASessionSetDispatchQueue(guard->session, NULL);
+    dispatch_sync(guard->queue, ^{});
+    CFRelease(guard->session);
+    dispatch_release(guard->queue);
+    memset(guard, 0, sizeof(*guard));
+}
+
 static inline bool usb_mounted_volumes_snapshot_current(
     uint32_t location,
     struct usb_mounted_volumes *out_current

@@ -87,6 +87,12 @@ enum USBHelperAvailability: Equatable {
     case unavailable(String)
 }
 
+enum USBHelperIdleState: Equatable {
+    case idle
+    case active(String)
+    case unavailable
+}
+
 enum USBServiceCheck {
     static func run(client: URL, resources: URL) -> String? {
         let process = Process()
@@ -106,6 +112,64 @@ enum USBServiceCheck {
         let text = String(decoding: detail.prefix(4_096), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? "USB helper did not respond." : text
+    }
+
+    static func checkIdle(client: URL) -> USBHelperIdleState {
+        let process = Process()
+        process.executableURL = client
+        process.arguments = ["check-idle"]
+        process.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        process.standardError = errors
+        do {
+            try process.run()
+        } catch {
+            return .unavailable
+        }
+        let detail = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        switch process.terminationStatus {
+        case 0:
+            return .idle
+        case 77:
+            let text = String(decoding: detail.prefix(4_096), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return .active(text.isEmpty
+                ? "A USB device is still attached to Omarchy. Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper."
+                : text)
+        default:
+            return .unavailable
+        }
+    }
+
+    /// Scans processes owned by the current Mac user to detect a live Omarchy VM
+    /// or privileged USB helper client when daemon status cannot be confirmed.
+    static func hasLiveVMOrUSBClientProcess() -> Bool {
+        let selfPID = getpid()
+        let selfUID = getuid()
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return true }
+        var pids = [pid_t](repeating: 0, count: Int(estimated) + 64)
+        let returned = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard returned > 0 else { return true }
+        let count = min(Int(returned), pids.count)
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        for pid in pids.prefix(count) where pid > 1 && pid != selfPID {
+            var bsd = proc_bsdinfo()
+            let infoSize = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
+            guard infoSize == MemoryLayout<proc_bsdinfo>.size, bsd.pbi_uid == selfUID else { continue }
+            let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+            guard pathLen > 0 else { continue }
+            let path = String(cString: pathBuffer)
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            if name == USBServiceLayout.clientName ||
+                name == USBServiceLayout.serverName ||
+                name == "Try Omarchy" ||
+                name == "qemu-system-aarch64" {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -160,9 +224,46 @@ enum USBService {
     }
 
     static func remove() async throws {
-        if service.status != .notRegistered && service.status != .notFound {
-            try await service.unregister()
+        let clientURL = layout.client
+        try await remove(
+            isServiceRegistered: service.status != .notRegistered && service.status != .notFound,
+            isServiceEnabled: service.status == .enabled,
+            checkIdle: {
+                guard let clientURL else { return .unavailable }
+                return await Task.detached(priority: .userInitiated) {
+                    USBServiceCheck.checkIdle(client: clientURL)
+                }.value
+            },
+            hasActiveVMOrUSBClient: {
+                await Task.detached(priority: .userInitiated) {
+                    USBServiceCheck.hasLiveVMOrUSBClientProcess()
+                }.value
+            },
+            unregister: { try await service.unregister() }
+        )
+    }
+
+    static func remove(
+        isServiceRegistered: Bool,
+        isServiceEnabled: Bool,
+        checkIdle: () async -> USBHelperIdleState,
+        hasActiveVMOrUSBClient: () async -> Bool,
+        unregister: () async throws -> Void
+    ) async throws {
+        guard isServiceRegistered else { return }
+        if isServiceEnabled {
+            switch await checkIdle() {
+            case .idle:
+                break
+            case .active(let reason):
+                throw HelperError.io(reason)
+            case .unavailable:
+                if await hasActiveVMOrUSBClient() {
+                    throw HelperError.io("Could not confirm whether a USB device is active in Omarchy. Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper.")
+                }
+            }
         }
+        try await unregister()
     }
 
     static func repair() async throws {
@@ -224,10 +325,14 @@ struct USBServiceControls {
     @MainActor
     static func liveSessionMutationBlocker(socketDirectory: URL?) -> String? {
         guard let socketDirectory else { return nil }
-        if let live = USBPrivateJSONFile.read(
+        guard USBControlPayload.isBridgeActive(in: socketDirectory) else { return nil }
+        guard let live = USBPrivateJSONFile.read(
             USBLiveStatus.self,
             from: socketDirectory.appendingPathComponent("usb-status.json")
-        ), live.state == .attached || live.state == .guestBusy || live.state == .connecting {
+        ) else {
+            return "Could not confirm whether a USB device is active in Omarchy. Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper."
+        }
+        if live.state == .attached || live.state == .guestBusy || live.state == .connecting {
             return "Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper so open drive writes can finish."
         }
         return nil

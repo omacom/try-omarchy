@@ -187,6 +187,54 @@ class USBEjectAgentTests(unittest.TestCase):
         self.assertNotIn(["blockdev", "--setro", str(self.dev_root / "sda")], calls)
         self.assertNotIn(["blockdev", "--setrw", str(self.dev_root / "sda")], calls)
 
+    def test_failed_setrw_rollback_reports_error_naming_readonly_disk(self):
+        delete_file = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1",))
+
+        def fake_runner(args, timeout=10):
+            if args == ["blockdev", "--flushbufs", str(self.dev_root / "sda1")]:
+                raise subprocess.TimeoutExpired(args, timeout)
+            if args == ["blockdev", "--setrw", str(self.dev_root / "sda")]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="failed")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        result = self.eject(0x0781, 0x5581, timeout_seconds=1.0, runner=fake_runner)
+        self.assertEqual(result["status"], "error")
+        self.assertIn(str(self.dev_root / "sda"), result["detail"])
+        self.assertIn("read-write", result["detail"])
+        self.assertEqual(delete_file.read_text(encoding="utf-8"), "")
+
+    def test_partial_multi_lun_removal_reports_partial_instead_of_busy(self):
+        # Two SCSI disks on the same USB device; deadline expires right after the first disk is removed.
+        del_a = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1",))
+        scsi_b = self.sys_usb / "1-1/1-1:1.0/host0/target0:0:0/0:0:0:1"
+        disk_b = scsi_b / "block/sdb"
+        disk_b.mkdir(parents=True)
+        del_b = scsi_b / "delete"
+        del_b.write_text("", encoding="utf-8")
+        (disk_b / "dev").write_text("8:16\n", encoding="utf-8")
+        (self.dev_root / "sdb").write_text("", encoding="utf-8")
+        (self.sys_block / "sdb/holders").mkdir(parents=True)
+
+        orig_monotonic = agent.time.monotonic
+        try:
+            def clock_expiring_after_first_delete():
+                if del_a.read_text(encoding="utf-8") == "1\n" or del_b.read_text(encoding="utf-8") == "1\n":
+                    return 5.0
+                return 0.0
+
+            agent.time.monotonic = clock_expiring_after_first_delete
+            result = self.eject(
+                0x0781, 0x5581,
+                timeout_seconds=1.0,
+                runner=lambda args, timeout=10: SimpleNamespace(returncode=0, stdout="", stderr=""),
+            )
+        finally:
+            agent.time.monotonic = orig_monotonic
+
+        self.assertEqual(result["status"], "partial")
+        deleted_count = sum(1 for p in (del_a, del_b) if p.read_text(encoding="utf-8") == "1\n")
+        self.assertEqual(deleted_count, 1)
+
     def test_stacked_mounts_at_same_path_are_both_unmounted(self):
         delete_file = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1", "sda2"))
         self.mountinfo.write_text(
