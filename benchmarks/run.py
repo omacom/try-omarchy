@@ -45,6 +45,10 @@ def collect(args, directory):
     compile_native(directory)
     host = Host(directory)
     if not args.native_only:
+        if host.check_display()["mac_locked"]:
+            if args.fullscreen:
+                raise RuntimeError("Unlock the Mac before running in full screen")
+            print("Mac locked. Measuring a background session.")
         print("Preparing a disposable VM and building the guest worker on first boot")
         vm = VM(args.app.resolve(), directory, args.fullscreen)
         with vm.boot():

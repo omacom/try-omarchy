@@ -82,6 +82,7 @@ def processes(helper_pid, qmp):
 class VM:
     def __init__(self, app, directory, fullscreen):
         self.app = app
+        self.fullscreen = fullscreen
         self.work = directory / "vm"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("OMARCHY_", "TRYOMARCHY_"))}
         subprocess.run([ROOT / "tests/e2e/run.sh", "--app", app, "--out", directory / "logs",

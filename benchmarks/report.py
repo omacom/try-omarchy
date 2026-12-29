@@ -103,9 +103,16 @@ def summarize(run):
     if len({(run[k]["mac_locked"], run[k].get("display_asleep")) for k in windows}) != 1:
         raise ValueError("Mac lock state or display sleep changed between phases")
     if "try" in run:
-        first, last = run["try_idle"]["guest_start"], run["try_after"]["guest_end"]
-        if any(first[k] != last[k] for k in GUEST_SETTINGS):
+        first = run["try_idle"]["guest_start"]
+        if any(first[k] != run[phase][edge][k] for phase in ("try_idle", "try_after")
+               for edge in ("guest_start", "guest_end") for k in GUEST_SETTINGS):
             raise ValueError("Guest configuration changed between phases")
+        window = run["try_idle"].get("mac_window")
+        if window != run["try_after"].get("mac_window"):
+            raise ValueError("Mac window changed between phases")
+        if window and run["fullscreen"] and (window["frame_points"] != window["display_points"] or
+                                             window["display_pixels"] != first["display"][:2]):
+            raise ValueError("Full-screen measurements do not match the display")
     for key in windows:
         samples = run[key]["intervals"]
         if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
@@ -280,6 +287,8 @@ def differences_between(before, after):
         differences.append("Mac lock state")
     if before["try_idle"].get("display_asleep") != after["try_idle"].get("display_asleep"):
         differences.append("display sleep")
+    if before["try_idle"].get("mac_window") != after["try_idle"].get("mac_window"):
+        differences.append("Mac window or display")
     return differences
 
 

@@ -9,6 +9,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "benchmarks"))
 import measure
 import report
+import run as driver
 import vm
 
 DESKTOP = {
@@ -76,6 +78,8 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                 host = measure.Host(directory)
                 self.assertIn(host.locked(), (-1, 0, 1))
                 self.assertIn(host.asleep(), (-1, 0, 1))
+                with self.assertRaisesRegex(RuntimeError, "not on screen"):
+                    host.check_window(-1, False)
                 before = host.snapshot({"launcher": os.getpid()})
             else:
                 subprocess.run([*vm.CFLAGS, "-lEGL", "-lGL", "-o", worker], cwd=vm.HERE, check=True)
@@ -110,6 +114,35 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
         host.asleep = lambda: 1
         with self.assertRaisesRegex(RuntimeError, "display sleep"):
             host.check_display()
+
+    def test_locked_mac_cannot_start_a_full_screen_run(self):
+        args = SimpleNamespace(app=None, native_only=False, fullscreen=True)
+        with patch.object(driver, "environment"), patch.object(driver, "compile_native"), \
+                patch.object(driver, "Host") as host, patch.object(driver, "VM") as session:
+            host.return_value.check_display.return_value = {"mac_locked": True}
+            with self.assertRaisesRegex(RuntimeError, "Unlock"):
+                driver.collect(args, None)
+            session.assert_not_called()
+
+    def test_checks_real_window_bounds_and_guest_pixels_in_full_screen(self):
+        host = measure.Host.__new__(measure.Host)
+        host.window = None
+
+        def geometry(pid, sizes):
+            sizes[:] = [1512, 982, 1512, 982, 3024, 1964]
+            return 1
+
+        host.geometry = geometry
+        self.assertEqual(host.check_window(42, True, [3024, 1964, 2, 60])["display_points"], [1512, 982])
+        with self.assertRaisesRegex(RuntimeError, "differs from Mac"):
+            host.check_window(42, True, DESKTOP["display"])
+        with self.assertRaisesRegex(RuntimeError, "requested display mode"):
+            host.check_window(42, False)
+        host.geometry = lambda pid, sizes: 0
+        with self.assertRaisesRegex(RuntimeError, "requested display mode"):
+            host.check_window(42, True)
+        with self.assertRaisesRegex(RuntimeError, "changed size"):
+            host.check_window(42, False)
 
     def test_worker_must_reply_within_limits(self):
         for message in (b"x" * 129 + b"\n", b"incomplete", b""):
@@ -302,6 +335,17 @@ class ReportTests(unittest.TestCase):
             report.combine([first, second])
 
     def test_conditions_must_stay_stable_within_a_run(self):
+        run = run_fixture()
+        run["fullscreen"] = True
+        window = {"frame_points": [1920, 1080], "display_points": [1920, 1080], "display_pixels": [1920, 1080]}
+        run["try_idle"]["mac_window"] = window
+        with self.assertRaisesRegex(ValueError, "Mac window"):
+            report.summarize(run)
+        run["try_after"]["mac_window"] = window
+        report.summarize(run)
+        window["display_pixels"] = [3840, 2160]
+        with self.assertRaisesRegex(ValueError, "Full-screen measurements"):
+            report.summarize(run)
         run = run_fixture()
         run["mac_after"]["mac_locked"] = True
         with self.assertRaisesRegex(ValueError, "lock state"):

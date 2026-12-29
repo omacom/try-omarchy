@@ -40,6 +40,9 @@ class Host:
         sensors = ctypes.CDLL(str(directory / "gpu.dylib"))
         self.locked = sensors.screen_locked
         self.asleep = sensors.display_asleep
+        self.geometry = sensors.window_geometry
+        self.geometry.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        self.window = None
         self.display_state = None
         self.gpu = sensors.sample_gpu
         self.gpu.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
@@ -53,6 +56,21 @@ class Host:
             raise RuntimeError("Mac lock or display sleep state changed during measurement")
         self.display_state = state
         return state
+
+    def check_window(self, pid, fullscreen, guest_display=None):
+        sizes = (ctypes.c_int * 6)()
+        covers_screen = self.geometry(pid, sizes)
+        if covers_screen < 0:
+            raise RuntimeError("The Try window is not on screen")
+        if bool(covers_screen) != fullscreen:
+            raise RuntimeError("The Try window did not reach the requested display mode")
+        if fullscreen and guest_display and guest_display[:2] != sizes[4:]:
+            raise RuntimeError(f"Full-screen guest size {guest_display[:2]} differs from Mac display {sizes[4:]}")
+        window = {"frame_points": sizes[:2], "display_points": sizes[2:4], "display_pixels": sizes[4:]}
+        if self.window is not None and window != self.window:
+            raise RuntimeError("The Try window or Mac display changed size")
+        self.window = window
+        return window
 
     def snapshot(self, pids):
         device = ctypes.c_int()
@@ -105,6 +123,7 @@ class Host:
 def idle(host, seconds, pids, monitor=None, vm=None):
     if vm:
         first = vm.desktop()
+        host.check_window(pids["qemu"], vm.fullscreen, first["display"])
     intervals = []
     display = host.check_display()
     previous = host.snapshot(pids)
@@ -123,6 +142,7 @@ def idle(host, seconds, pids, monitor=None, vm=None):
     result = {"intervals": intervals, **display}
     if vm:
         last = vm.desktop()
+        result["mac_window"] = host.check_window(pids["qemu"], vm.fullscreen, last["display"])
         if any(first[k] != last[k] for k in GUEST_SETTINGS):
             raise RuntimeError("The guest configuration changed during sampling")
         result["guest_start"] = first
@@ -222,6 +242,8 @@ def run_suite(host, label, repeats, directory, pids=None, vm=None, monitor=None)
         for case in CASES:
             if case == "shared" and not vm:
                 continue
+            if vm:
+                host.check_window(pids["qemu"], vm.fullscreen)
             print(f"  {case}", end="", flush=True)
             results[case] = workload(host, case, repeats, directory, port, pids, vm, monitor)
     print(flush=True)

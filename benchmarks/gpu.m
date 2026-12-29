@@ -11,13 +11,45 @@ int display_asleep(void) {
     return display ? (int)CGDisplayIsAsleep(display) : -1;
 }
 
+int window_geometry(pid_t pid, int *sizes) {
+    @autoreleasepool {
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        CGRect frame = CGRectZero;
+        for (NSDictionary *window in windows) {
+            if ([window[(__bridge id)kCGWindowOwnerPID] intValue] != pid) continue;
+            CGRect bounds;
+            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &bounds)
+                && bounds.size.width * bounds.size.height > frame.size.width * frame.size.height) {
+                frame = bounds;
+            }
+        }
+        CGDirectDisplayID display;
+        uint32_t count;
+        if (CGRectIsEmpty(frame) || CGGetDisplaysWithRect(frame, 1, &display, &count) != kCGErrorSuccess || !count) {
+            return -1;
+        }
+        CGRect screen = CGDisplayBounds(display);
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+        if (!mode) return -1;
+        sizes[0] = frame.size.width;
+        sizes[1] = frame.size.height;
+        sizes[2] = screen.size.width;
+        sizes[3] = screen.size.height;
+        sizes[4] = (int)CGDisplayModeGetPixelWidth(mode);
+        sizes[5] = (int)CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        return CGRectEqualToRect(frame, screen);
+    }
+}
+
 int screen_locked(void) {
     @autoreleasepool {
-        io_object_t root = IORegistryGetRootEntry(kIOMainPortDefault);
-        if (!root) return -1;
-        NSNumber *locked = property(root, CFSTR("IOConsoleLocked"));
-        IOObjectRelease(root);
-        return [locked isKindOfClass:NSNumber.class] ? locked.boolValue : -1;
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        NSNumber *onConsole = session[(__bridge id)kCGSessionOnConsoleKey];
+        NSNumber *locked = session[@"CGSSessionScreenIsLocked"];
+        if (![onConsole isKindOfClass:NSNumber.class]) return -1;
+        return !onConsole.boolValue || locked.boolValue;
     }
 }
 
