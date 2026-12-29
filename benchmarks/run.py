@@ -33,6 +33,8 @@ def build_digest(contents):
 
 def environment(directory, app):
     sources = [HERE / name for name in WORKERS]
+    harness = [HERE / name for name in ("run.py", "measure.py", "vm.py", "guest.py", "gpu.m")]
+    harness.append(ROOT / "scripts/profile-process.py")
     host = {
         "chip": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "macos": platform.mac_ver()[0],
@@ -42,6 +44,7 @@ def environment(directory, app):
         "compiler": subprocess.check_output(["cc", "--version"], text=True).splitlines()[0],
     }
     info = {"host": host, "workload_sha256": hashlib.sha256(b"".join(s.read_bytes() for s in sources)).hexdigest()}
+    info["harness_sha256"] = hashlib.sha256(b"".join(s.read_bytes() for s in harness)).hexdigest()
     if app:
         plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         factory = json.loads((app / "Contents/Resources/guest/factory.json").read_text())

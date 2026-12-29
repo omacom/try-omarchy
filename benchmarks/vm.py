@@ -176,7 +176,8 @@ class VM:
                     except subprocess.TimeoutExpired:
                         helper.kill()
                     raise RuntimeError("Timed out shutting down the test VM")
-            last = json.loads(events.read_bytes().splitlines()[-1])
+            lines = events.read_bytes().splitlines()
+            last = json.loads(lines[-1]) if lines else {}
             if (helper.returncode or last.get("event") != "exited" or last.get("status") != 0 or
                     subprocess.run(["grep", "-aq", "context error reported", log]).returncode != 1):
                 raise RuntimeError("Unclean exit or VirGL context error")

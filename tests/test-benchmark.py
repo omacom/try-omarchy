@@ -261,7 +261,7 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
             with patch("vm.subprocess.check_output", side_effect=error), self.assertRaises(subprocess.CalledProcessError):
                 vm.processes(88, directory / "qmp.sock")
 
-    def fake_vm(self, root):
+    def fake_vm(self, root, exit_event=True):
         helper = root / "Contents/MacOS/omarchy-vm-helper"
         helper.parent.mkdir(parents=True)
         helper.write_text("""#!/bin/sh
@@ -271,8 +271,7 @@ echo "$OMARCHY_QEMU_GPU_PORT_FORWARDS" > "$OMARCHY_QEMU_GPU_STATE_ROOT/forward"
 printf '%s' "$config" > "$OMARCHY_QEMU_GPU_STATE_ROOT/config"
 cat >/dev/null
 touch "$OMARCHY_QEMU_GPU_STATE_ROOT/closed"
-echo '{"event":"exited","status":0}'
-""")
+""" + ("""echo '{"event":"exited","status":0}'\n""" if exit_event else ""))
         helper.chmod(0o700)
         with patch.dict(os.environ, OMARCHY_QEMU_GPU_STATE_ROOT="/unused", OMARCHY_QEMU_GPU_USB_HOST="other"):
             with patch("vm.subprocess.run") as prepare:
@@ -309,6 +308,13 @@ echo '{"event":"exited","status":0}'
                     raise RuntimeError("measurement aborted")
             self.assertTrue((state / "closed").is_file())
 
+    def test_missing_exit_event_is_an_unclean_shutdown(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            session, _ = self.fake_vm(Path(scratch), exit_event=False)
+            with self.assertRaisesRegex(RuntimeError, "Unclean exit"):
+                with session.boot():
+                    pass
+
 
 def trial(ms):
     return {"check": 42, "wall_ns": ms * 1000000, "cpu_ns": ms * 500000, "frames_ns": [],
@@ -319,7 +325,7 @@ def run_fixture():
     run = {
         "format": 1, "trials": 3, "workload_sha256": "a" * 64, "factory_sha256": "b" * 64,
         "started_utc": "2026-01-01T10:00:00+00:00",
-        "app": "dev", "build_sha256": "c" * 64, "boot_seconds": 9, "fullscreen": False,
+        "app": "dev", "build_sha256": "c" * 64, "harness_sha256": "d" * 64, "boot_seconds": 9, "fullscreen": False,
         "idle_seconds": 5, "settle_seconds": 10,
         "host": {"cpus": 8, "chip": "Test", "macos": "15", "memory_mib": 16384, "compiler": "clang"},
     }
@@ -547,6 +553,11 @@ class ReportTests(unittest.TestCase):
             self.assertIn("| 11.00 | 32.50 | 2.95× | 1.83–4.40× | 2/2 |", text)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             report.combine([first, first])
+        second["harness_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "harness"):
+            report.combine([first, second])
+        self.assertIn("harness", report.compare(first, second))
+        second["harness_sha256"] = first["harness_sha256"]
         second["fullscreen"] = True
         with self.assertRaisesRegex(ValueError, "fullscreen"):
             report.combine([first, second])

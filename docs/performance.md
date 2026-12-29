@@ -24,7 +24,7 @@ The default run takes about ten minutes. Read `results.md` in the new `dist/benc
 
 Use `--idle-only` to measure the empty desktop once after it settles. It skips both native controls and all workloads. This is the shortest way to check a change to idle CPU, memory, wakeups or GPU use. Idle-only reports can be compared or pooled with other idle-only reports.
 
-To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources. A digest of the bundled executables, runtime, scripts, firmware and guest package distinguishes local builds with the same version. Reports with missing or different build digests can be compared but cannot be pooled.
+To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources. A digest of the bundled executables, runtime, scripts, firmware and guest package distinguishes local builds with the same version. A second digest tracks the measurement code. Reports with missing or different digests for the build or measurement code can be compared but cannot be pooled.
 
 For a baseline, repeat the full run on the same Mac. `--combine` pools the raw trials and idle samples and shows idle costs by process. It refuses duplicate runs and mismatched settings. Check the Mac CPU readings before and after each session for other activity. The observed range takes each run’s Try median divided by each of its two native medians, then shows the smallest and largest ratio across runs. It describes variation on this Mac. It does not estimate a confidence interval for other Macs.
 
@@ -55,7 +55,7 @@ The benchmark keeps the Mac awake with `caffeinate` and checks the Try window on
 | TCP | The same Mac loopback echo server, directly or through Try's NAT. Small requests measure latency. Larger requests move 32 MiB each way |
 | Graphics | Accelerated native OpenGL and guest VirGL. Each offscreen 1920×1080 frame draws 576 tiles or uploads and draws a new RGBA texture. Timings include the wait for GPU completion and exclude presentation and input latency |
 
-**Idle CPU** counts QEMU, the run-mode helper, launcher, its short-lived children and bridge processes. 100% is one logical core. The whole-Mac percentage includes all cores and other apps. Mac CPU time during a trial covers the native worker or Try's processes, including the cost of the guest's start and result messages. The echo server is outside both groups.
+**Idle CPU** counts QEMU, the run-mode helper, launcher, its short-lived children and bridge processes. 100% is one logical core. The whole-Mac percentage includes all cores and other apps. Mac CPU time during a trial covers the native worker or Try's processes, including VM processing of the guest's start and result messages. The Mac SSH client and echo server are outside both groups.
 
 **Memory** sums macOS physical footprint charges, including compressed memory. It excludes other processes such as WindowServer. Workload figures are sampled at the end of each trial and include memory retained from earlier work. Linux's estimate uses `MemTotal - MemAvailable`. Guest usage is already inside the VM's footprint. Do not add the two or interpret their difference as wasted RAM.
 
