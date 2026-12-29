@@ -60,7 +60,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      if (eventsTap) {
          CFRelease(eventsTap);
      }
-@@ -2181,7 +2189,105 @@
+@@ -2181,7 +2189,117 @@
          }
      } else if (!covered || notchLeaving) {
          notchBoundsWarned = false;
@@ -114,15 +114,24 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +    [self hideNotchTitleBar];
 +}
 +
-+/* Setting the alpha here notifies the observer, which calls this again. */
++/*
++ * This runs on every mouse move, so it only sets what isn't set yet. Setting
++ * the alpha here notifies the observer, which calls this again.
++ */
 +- (void) hideNotchTitleBar
 +{
++    NSView *content = [notchTitleBar contentView];
++
 +    if (notchTitleBarHiding) {
 +        return;
 +    }
 +    notchTitleBarHiding = true;
-+    [[notchTitleBar contentView] setHidden:YES];
-+    [notchTitleBar setIgnoresMouseEvents:YES];
++    if (![content isHidden]) {
++        [content setHidden:YES];
++    }
++    if (![notchTitleBar ignoresMouseEvents]) {
++        [notchTitleBar setIgnoresMouseEvents:YES];
++    }
 +    if ([notchTitleBar alphaValue] > 0) {
 +        [notchTitleBar setAlphaValue:0];
 +    }
@@ -156,17 +165,20 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +                         change:(NSDictionary *)change context:(void *)context
 +{
 +    if (context == &cocoa_title_bar_alpha_context) {
-+        if (!notchTitleBarHiding) {
-+            notchTitleBarAlpha = [notchTitleBar alphaValue];
++        /* NSObject raises for a context it doesn't know, so never pass ours on. */
++        if (object == notchTitleBar) {
++            if (!notchTitleBarHiding) {
++                notchTitleBarAlpha = [notchTitleBar alphaValue];
++            }
++            [self hideNotchTitleBar];
 +        }
-+        [self hideNotchTitleBar];
 +        return;
      }
 +    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
  }
  
  /*
-@@ -2213,6 +2319,8 @@
+@@ -2213,6 +2331,8 @@
      if (reveal != notchReveal) {
          notchReveal = reveal;
          [self updateNotchLevel];
@@ -175,7 +187,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      }
  }
  
-@@ -3713,6 +3821,10 @@
+@@ -3713,6 +3833,10 @@
      [view updateScale];
      [view updateUIInfo];
      [view updateNotchLevel];
@@ -186,7 +198,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  }
  
  /* Every window is a head's; the notification says which. */
-@@ -3781,6 +3893,12 @@
+@@ -3781,6 +3905,12 @@
      [cocoa_view_of_window([notification object]) setNotchLeaving:true];
  }
  

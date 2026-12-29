@@ -106,9 +106,30 @@ class CocoaFullscreenTitleBarTests(unittest.TestCase):
         self.assertLess(update.index("notchTitleBarAlpha = [titleBar alphaValue];"),
                         update.index("[self hideNotchTitleBar];"))
         observe = block(patched(), OBSERVE)
-        self.assertLess(observe.index("        if (!notchTitleBarHiding) {\n"
-                                      "            notchTitleBarAlpha = [notchTitleBar alphaValue];"),
+        self.assertLess(observe.index("            if (!notchTitleBarHiding) {\n"
+                                      "                notchTitleBarAlpha = [notchTitleBar alphaValue];"),
                         observe.index("[self hideNotchTitleBar];"))
+
+    def test_only_the_held_title_bars_alpha_is_handled(self) -> None:
+        observe = block(patched(), OBSERVE)
+        ours = observe[observe.index("    if (context == &cocoa_title_bar_alpha_context) {"):
+                       observe.index("\n    }\n    [super observeValueForKeyPath:")]
+        self.assertTrue(ours.endswith("\n        }\n        return;"))
+        held = ours.index("        if (object == notchTitleBar) {")
+        self.assertLess(held, ours.index("notchTitleBarAlpha = "))
+        self.assertLess(held, ours.index("[self hideNotchTitleBar];"))
+
+    def test_the_observer_hides_at_once(self) -> None:
+        for method in (HIDE, OBSERVE):
+            text = block(patched(), method)
+            for later in ("dispatch_", "performSelector", "NSTimer"):
+                self.assertNotIn(later, text)
+
+    def test_hiding_only_sets_what_is_not_set(self) -> None:
+        hide = block(patched(), HIDE)
+        self.assertIn("    if (![content isHidden]) {\n        [content setHidden:YES];", hide)
+        self.assertIn("    if (![notchTitleBar ignoresMouseEvents]) {\n"
+                      "        [notchTitleBar setIgnoresMouseEvents:YES];", hide)
 
     def test_hiding_does_not_recurse_through_the_observer(self) -> None:
         hide = block(patched(), HIDE)
@@ -166,6 +187,7 @@ typedef struct {{ bool full_screen_entering; }} QemuCocoaHead;
     bool fading;
     bool fullScreen;
     int alphaChanges;
+    int mouseChanges;
 }}
 @end
 
@@ -182,9 +204,30 @@ typedef struct {{ bool full_screen_entering; }} QemuCocoaHead;
     [super setAlphaValue:alpha];
 }}
 
+- (void) setIgnoresMouseEvents:(BOOL)ignores
+{{
+    mouseChanges++;
+    [super setIgnoresMouseEvents:ignores];
+}}
+
 - (NSWindowStyleMask) styleMask
 {{
     return [super styleMask] | (fullScreen ? NSWindowStyleMaskFullScreen : 0);
+}}
+@end
+
+@interface CountingView : NSView
+{{
+@public
+    int hiddenChanges;
+}}
+@end
+
+@implementation CountingView
+- (void) setHidden:(BOOL)hide
+{{
+    hiddenChanges++;
+    [super setHidden:hide];
 }}
 @end
 
@@ -265,7 +308,11 @@ static NSWindow *make_window(NSWindowStyleMask style)
                                                        styleMask:style
                                                          backing:NSBackingStoreBuffered
                                                            defer:YES];
+    CountingView *content = [[CountingView alloc] initWithFrame:NSMakeRect(0, 0, 640, 360)];
+
     [window setReleasedWhenClosed:NO];
+    [window setContentView:content];
+    [content release];
     return window;
 }}
 
@@ -360,12 +407,45 @@ int main(void)
             [bar setAlphaValue:0.5];
             CHECK(hidden(bar));
 
+            /* Mouse moves and AppKit's fades set nothing that is already set. */
+            CountingView *content = (CountingView *)[bar contentView];
+            fader->alphaChanges = fader->mouseChanges = content->hiddenChanges = 0;
+            for (int i = 0; i < 3; i++) {{
+                [view updateNotchTitleBar];
+            }}
+            CHECK(fader->alphaChanges == 0);
+            [bar setAlphaValue:0.5];
+            CHECK(fader->alphaChanges == 2);
+            CHECK(fader->mouseChanges == 0 && content->hiddenChanges == 0 && hidden(bar));
+
+            /* Each one is set again on its own when AppKit undoes it. */
+            [content setHidden:NO];
+            [view updateNotchTitleBar];
+            CHECK(content->hiddenChanges == 2 && fader->mouseChanges == 0 && hidden(bar));
+            [bar setIgnoresMouseEvents:NO];
+            [view updateNotchTitleBar];
+            CHECK(content->hiddenChanges == 2 && fader->mouseChanges == 2 && hidden(bar));
+
+            /* Another window's alpha is neither remembered nor answered. */
+            [bar setIgnoresMouseEvents:NO];
+            [next setAlphaValue:0.25];
+            [view observeValueForKeyPath:@"alphaValue" ofObject:next change:nil
+                                 context:&cocoa_title_bar_alpha_context];
+            CHECK(view->notchTitleBarAlpha == 0.5 && ![bar ignoresMouseEvents]);
+            CHECK([next alphaValue] == 0.25);
+            [next setAlphaValue:1];
+            [view updateNotchTitleBar];
+            CHECK(hidden(bar) && usable(next));
+
             /* Leaving gives it back, and AppKit's fade runs undisturbed. */
             view->notchLeaving = true;
             [view updateNotchTitleBar];
             CHECK(view->notchTitleBar == nil && usable(bar));
             [bar setAlphaValue:0.5];
             CHECK([bar alphaValue] == 0.5);
+            [view observeValueForKeyPath:@"alphaValue" ofObject:bar change:nil
+                                 context:&cocoa_title_bar_alpha_context];
+            CHECK(view->notchTitleBar == nil && [bar alphaValue] == 0.5 && ![bar ignoresMouseEvents]);
 
             /* A failed exit is still over the strip: hide it again. */
             TestDelegate *delegate = [[TestDelegate alloc] init];
