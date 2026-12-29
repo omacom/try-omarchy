@@ -416,7 +416,7 @@ enum FIDODevicePolicy {
     }
 }
 
-struct FIDODeviceIdentity: Equatable, Codable {
+struct FIDODeviceIdentity: Equatable, Codable, Sendable {
     let registryID: UInt64
     let name: String
     let isSupported: Bool
@@ -890,7 +890,7 @@ enum HostFIDODevices {
         return (IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>).map(Array.init) ?? []
     }
 
-    private static func identity(_ device: IOHIDDevice) -> FIDODeviceIdentity? {
+    static func identity(_ device: IOHIDDevice) -> FIDODeviceIdentity? {
         var id: UInt64 = 0
         guard IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(device), &id) == KERN_SUCCESS,
               id != 0 else { return nil }
@@ -915,25 +915,95 @@ enum HostFIDODevices {
             locationId: location(kIOHIDLocationIDKey)
         )
     }
+
+    static func registryID(of device: IOHIDDevice) -> UInt64? {
+        var id: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(device), &id) == KERN_SUCCESS,
+              id != 0 else { return nil }
+        return id
+    }
+}
+
+enum HostFIDODeviceEvent: Equatable, Sendable {
+    case attached(FIDODeviceIdentity)
+    case removed(registryID: UInt64)
+    case unknownChange
+}
+
+/// Tracks attached FIDO interfaces across ordered IOKit arrival and removal
+/// callbacks so brief overlaps of two keys sharing a serial number are always
+/// observed even if the first key is unplugged before a rescan runs.
+final class HostFIDODeviceTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var liveByRegistryID: [UInt64: FIDODeviceIdentity] = [:]
+
+    init(initial: [FIDODeviceIdentity] = []) {
+        for device in initial {
+            liveByRegistryID[device.registryID] = device
+        }
+    }
+
+    @discardableResult
+    func apply(_ event: HostFIDODeviceEvent) -> [FIDODeviceIdentity] {
+        lock.lock()
+        defer { lock.unlock() }
+        switch event {
+        case .attached(let device):
+            liveByRegistryID[device.registryID] = device
+        case .removed(let registryID):
+            liveByRegistryID.removeValue(forKey: registryID)
+        case .unknownChange:
+            break
+        }
+        return Array(liveByRegistryID.values)
+    }
+
+    func snapshot() -> [FIDODeviceIdentity] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(liveByRegistryID.values)
+    }
 }
 
 final class HostFIDODeviceWatcher: @unchecked Sendable {
     private final class Box: @unchecked Sendable {
         let manager: IOHIDManager
-        let onChange: @Sendable () -> Void
+        let onEvent: @Sendable (HostFIDODeviceEvent) -> Void
         let lock = NSLock()
         var cancelled = false
+        var knownRegistryIDs: [UnsafeRawPointer: UInt64] = [:]
 
-        init(manager: IOHIDManager, onChange: @escaping @Sendable () -> Void) {
+        init(manager: IOHIDManager, onEvent: @escaping @Sendable (HostFIDODeviceEvent) -> Void) {
             self.manager = manager
-            self.onChange = onChange
+            self.onEvent = onEvent
         }
 
-        func notify() {
+        func handleMatched(_ device: IOHIDDevice) {
+            let key = Unmanaged.passUnretained(device).toOpaque()
+            let identity = HostFIDODevices.identity(device)
             lock.lock()
             let active = !cancelled
+            if active, let identity {
+                knownRegistryIDs[key] = identity.registryID
+            }
             lock.unlock()
-            if active { onChange() }
+            guard active else { return }
+            onEvent(identity.map { .attached($0) } ?? .unknownChange)
+        }
+
+        func handleRemoved(_ device: IOHIDDevice) {
+            let key = Unmanaged.passUnretained(device).toOpaque()
+            let queriedID = HostFIDODevices.registryID(of: device)
+            lock.lock()
+            let active = !cancelled
+            let recordedID = knownRegistryIDs.removeValue(forKey: key)
+            lock.unlock()
+            guard active else { return }
+            if let id = recordedID ?? queriedID {
+                onEvent(.removed(registryID: id))
+            } else {
+                onEvent(.unknownChange)
+            }
         }
     }
 
@@ -941,20 +1011,24 @@ final class HostFIDODeviceWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var box: Box?
 
-    init(onChange: @escaping @Sendable () -> Void) {
+    convenience init(onChange: @escaping @Sendable () -> Void) {
+        self.init(onEvent: { _ in onChange() })
+    }
+
+    init(onEvent: @escaping @Sendable (HostFIDODeviceEvent) -> Void) {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let box = Box(manager: manager, onChange: onChange)
+        let box = Box(manager: manager, onEvent: onEvent)
         self.box = box
         let retained = Unmanaged.passRetained(box)
         let context = retained.toOpaque()
         IOHIDManagerSetDeviceMatching(manager, HostFIDODevices.matchingCriteria as CFDictionary)
-        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, _ in
+        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, device in
             guard let context else { return }
-            Unmanaged<Box>.fromOpaque(context).takeUnretainedValue().notify()
+            Unmanaged<Box>.fromOpaque(context).takeUnretainedValue().handleMatched(device)
         }, context)
-        IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, _ in
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
             guard let context else { return }
-            Unmanaged<Box>.fromOpaque(context).takeUnretainedValue().notify()
+            Unmanaged<Box>.fromOpaque(context).takeUnretainedValue().handleRemoved(device)
         }, context)
         IOHIDManagerSetDispatchQueue(manager, queue)
         IOHIDManagerSetCancelHandler(manager) {
@@ -975,6 +1049,7 @@ final class HostFIDODeviceWatcher: @unchecked Sendable {
         guard let current else { return }
         current.lock.lock()
         current.cancelled = true
+        current.knownRegistryIDs.removeAll()
         current.lock.unlock()
         IOHIDManagerCancel(current.manager)
     }

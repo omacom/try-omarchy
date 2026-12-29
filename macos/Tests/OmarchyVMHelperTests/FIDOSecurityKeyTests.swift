@@ -393,7 +393,7 @@ struct FIDOSecurityKeyTests {
             var connects = 0
             var openAttempts = 0
             var peerSockets: [Int32] = []
-            var notify: (@Sendable () -> Void)?
+            var notify: (@Sendable (HostFIDODeviceEvent) -> Void)?
             let secondOpen = DispatchSemaphore(value: 0)
             let thirdConnect = DispatchSemaphore(value: 0)
         }
@@ -467,7 +467,7 @@ struct FIDOSecurityKeyTests {
         shared.status = .connected(yubiKey)
         let notify = shared.notify
         shared.lock.unlock()
-        notify?()
+        notify?(.attached(yubiKey))
         #expect(shared.secondOpen.wait(timeout: .now() + .seconds(2)) == .success)
 
         // Rapid replug with a new registryID must close old socket and connect a 3rd time.
@@ -484,7 +484,8 @@ struct FIDOSecurityKeyTests {
         shared.status = .connected(replugged)
         let notify2 = shared.notify
         shared.lock.unlock()
-        notify2?()
+        notify2?(.removed(registryID: yubiKey.registryID))
+        notify2?(.attached(replugged))
         #expect(shared.thirdConnect.wait(timeout: .now() + .seconds(2)) == .success)
 
         // Observe duplicate serial ambiguity, then remove one twin -> must stay locked out (no 4th connect).
@@ -492,7 +493,7 @@ struct FIDOSecurityKeyTests {
         shared.status = .ambiguous
         let notify3 = shared.notify
         shared.lock.unlock()
-        notify3?()
+        notify3?(.unknownChange)
         Thread.sleep(forTimeInterval: 0.05)
 
         shared.lock.lock()
@@ -500,7 +501,7 @@ struct FIDOSecurityKeyTests {
         let connectsBefore = shared.connects
         let notify4 = shared.notify
         shared.lock.unlock()
-        notify4?()
+        notify4?(.unknownChange)
         Thread.sleep(forTimeInterval: 0.08)
 
         shared.lock.lock()
@@ -1021,5 +1022,388 @@ struct FIDOSecurityKeyTests {
         )
         let unreadableStore = SecurityKeyPreferenceStore(storage: unreadableSettings)
         #expect(!unreadableStore.recordAmbiguousIfMatching(selector, selectionID: nil))
+    }
+
+    @Test("briefly overlapping same-serial keys lock out forwarding via ordered attachment events even when scans only see the replacement")
+    func overlappingSameSerialEventsLockOutWithoutScanSeeingBoth() throws {
+        final class Shared: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var status: FIDODeviceMatchStatus
+            var connects = 0
+            var openedIDs: [UInt64] = []
+            var persistedLockout = false
+            var peerSockets: [Int32] = []
+            var deliverEvent: (@Sendable (HostFIDODeviceEvent) -> Void)?
+            let firstOpened = DispatchSemaphore(value: 0)
+            let lockedOut = DispatchSemaphore(value: 0)
+            init(status: FIDODeviceMatchStatus) { self.status = status }
+        }
+        let replacement = FIDODeviceIdentity(
+            registryID: 0x502,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0240_0000
+        )
+        let shared = Shared(status: .connected(yubiKey))
+        defer {
+            shared.lock.lock()
+            let fds = shared.peerSockets
+            shared.lock.unlock()
+            for fd in fds { Darwin.close(fd) }
+        }
+
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+        let supervisor = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.alive
+            },
+            matchDevice: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.status
+            },
+            connect: {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+                    throw HelperError.io("socketpair failed")
+                }
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                shared.lock.lock()
+                shared.connects += 1
+                let count = shared.connects
+                shared.peerSockets.append(pair[0])
+                shared.lock.unlock()
+                let hello = FIDOFrame.hello(Array(repeating: UInt8(count), count: 16)).bytes
+                _ = hello.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+                return pair[1]
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 30,
+            startWatcher: { callback in
+                shared.lock.lock()
+                shared.deliverEvent = callback
+                shared.lock.unlock()
+                // Match IOHIDManagerActivate initial enumeration of the already-connected key.
+                callback(.attached(yubiKey))
+                return {}
+            },
+            onAmbiguousSerial: {
+                shared.lock.lock()
+                shared.persistedLockout = true
+                shared.lock.unlock()
+                shared.lockedOut.signal()
+                return true
+            },
+            openDevice: { expectedRegistryID, _, _ in
+                shared.lock.lock()
+                shared.openedIDs.append(expectedRegistryID)
+                let count = shared.openedIDs.count
+                shared.lock.unlock()
+                if count == 1 { shared.firstOpened.signal() }
+                return FIDOSimulatedDevice()
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try supervisor.run() } catch { Issue.record("Unexpected supervisor error: \(error)") }
+            done.signal()
+        }
+        #expect(shared.firstOpened.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Simulate matchDevice() already seeing only `replacement` (original unplugged before scan),
+        // while ordered IOKit events report attachment of `replacement` before removal of `yubiKey`.
+        shared.lock.lock()
+        shared.status = .connected(replacement)
+        let deliver = shared.deliverEvent
+        shared.lock.unlock()
+        deliver?(.attached(replacement))
+        deliver?(.removed(registryID: yubiKey.registryID))
+
+        #expect(shared.lockedOut.wait(timeout: .now() + .seconds(2)) == .success)
+        // Wait longer than the 200 ms reconnect backoff to confirm the replacement is never acquired.
+        Thread.sleep(forTimeInterval: 0.35)
+
+        shared.lock.lock()
+        let totalConnects = shared.connects
+        let opened = shared.openedIDs
+        let persisted = shared.persistedLockout
+        shared.alive = false
+        shared.lock.unlock()
+        #expect(persisted)
+        #expect(totalConnects == 1)
+        #expect(opened == [yubiKey.registryID])
+
+        supervisor.stop()
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
+    }
+
+    @Test("clean unplug before replug does not falsely lock out even when a scan races removal")
+    func cleanUnplugBeforeReplugNeverFalselyLocksOut() throws {
+        let tracker = HostFIDODeviceTracker()
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+        let replugged = FIDODeviceIdentity(
+            registryID: 0x503,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0240_0000
+        )
+        #expect(FIDODevicePolicy.match(selector: selector, from: tracker.apply(.attached(yubiKey))) == .connected(yubiKey))
+        #expect(FIDODevicePolicy.match(selector: selector, from: tracker.apply(.removed(registryID: yubiKey.registryID))) == .absent)
+        #expect(FIDODevicePolicy.match(selector: selector, from: tracker.apply(.attached(replugged))) == .connected(replugged))
+    }
+
+    @Test("sleep release timeout force-closes a stalled HID write before acknowledging sleep and recovers after wake without waiting for the stalled write")
+    func sleepTimeoutForceClosesStalledWriteAndRecoversAfterWake() throws {
+        final class DelayedWriteDevice: FIDOReportDevice, @unchecked Sendable {
+            private let lock = NSLock()
+            let writeStarted = DispatchSemaphore(value: 0)
+            let releaseWrite = DispatchSemaphore(value: 0)
+            let writeExited = DispatchSemaphore(value: 0)
+            var closeCount = 0
+            var writes: [[UInt8]] = []
+            var onEcho: (([UInt8]) -> Void)?
+            let shouldDelay: Bool
+
+            init(shouldDelay: Bool, onEcho: (([UInt8]) -> Void)? = nil) {
+                self.shouldDelay = shouldDelay
+                self.onEcho = onEcho
+            }
+
+            func write(_ report: [UInt8]) throws {
+                lock.lock()
+                writes.append(report)
+                lock.unlock()
+                if shouldDelay {
+                    writeStarted.signal()
+                    _ = releaseWrite.wait(timeout: .now() + .seconds(5))
+                    writeExited.signal()
+                } else {
+                    onEcho?(report)
+                }
+            }
+
+            func close() {
+                lock.lock()
+                closeCount += 1
+                lock.unlock()
+            }
+
+            var closes: Int {
+                lock.lock(); defer { lock.unlock() }
+                return closeCount
+            }
+        }
+
+        final class Shared: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var connects = 0
+            var peerSockets: [Int32] = []
+            var firstDevice: DelayedWriteDevice?
+            var secondDevice: DelayedWriteDevice?
+            let firstCreated = DispatchSemaphore(value: 0)
+            let secondEchoed = DispatchSemaphore(value: 0)
+        }
+        let shared = Shared()
+        defer {
+            shared.lock.lock()
+            let fds = shared.peerSockets
+            let stalled = shared.firstDevice
+            shared.lock.unlock()
+            stalled?.releaseWrite.signal()
+            for fd in fds { Darwin.close(fd) }
+        }
+
+        let stalledPacket = FIDOSimulatedFixtures.report(channel: 0x1111_2222)
+        let wakePacket = FIDOSimulatedFixtures.report(channel: 0x3333_4444)
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+        let supervisor = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.alive
+            },
+            matchDevice: { .connected(yubiKey) },
+            connect: {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+                    throw HelperError.io("socketpair failed")
+                }
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                shared.lock.lock()
+                shared.connects += 1
+                let count = shared.connects
+                shared.peerSockets.append(pair[0])
+                shared.lock.unlock()
+                let nonce = Array(repeating: UInt8(count), count: 16)
+                let packet = count == 1 ? stalledPacket : wakePacket
+                let wire = FIDOFrame.hello(nonce).bytes + FIDOFrame.report(packet).bytes
+                _ = wire.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+                return pair[1]
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 20,
+            sleepReleaseTimeout: .milliseconds(80),
+            openDevice: { _, received, _ in
+                shared.lock.lock()
+                let isFirst = shared.firstDevice == nil
+                let dev = DelayedWriteDevice(shouldDelay: isFirst) { report in
+                    received(report)
+                    shared.secondEchoed.signal()
+                }
+                if isFirst { shared.firstDevice = dev } else { shared.secondDevice = dev }
+                shared.lock.unlock()
+                if isFirst { shared.firstCreated.signal() }
+                return dev
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try supervisor.run() } catch { Issue.record("Unexpected supervisor error: \(error)") }
+            done.signal()
+        }
+
+        #expect(shared.firstCreated.wait(timeout: .now() + .seconds(3)) == .success)
+        shared.lock.lock()
+        let firstDevice = shared.firstDevice
+        shared.lock.unlock()
+        let stalledDevice = try #require(firstDevice)
+        #expect(stalledDevice.writeStarted.wait(timeout: .now() + .seconds(3)) == .success)
+
+        // Sleep hits the 80 ms timeout and MUST force-close the stalled device BEFORE acknowledging.
+        let ack = DispatchSemaphore(value: 0)
+        let closeCountAtAckLock = NSLock()
+        var closeCountAtAck = 0
+        supervisor.handleSystemSleep {
+            closeCountAtAckLock.lock()
+            closeCountAtAck = stalledDevice.closes
+            closeCountAtAckLock.unlock()
+            ack.signal()
+        }
+        #expect(ack.wait(timeout: .now() + .seconds(2)) == .success)
+        closeCountAtAckLock.lock()
+        let closedBeforeAck = closeCountAtAck
+        closeCountAtAckLock.unlock()
+        #expect(closedBeforeAck == 1)
+
+        // Wake the Mac while the old HID write is STILL blocked: supervisor must detach the
+        // stalled bridge, reconnect cleanly on wake, and forward reports without waiting.
+        supervisor.handleSystemWake()
+        #expect(shared.secondEchoed.wait(timeout: .now() + .seconds(3)) == .success)
+
+        // Releasing the old stalled write afterward must unwind cleanly without double-closing.
+        stalledDevice.releaseWrite.signal()
+        #expect(stalledDevice.writeExited.wait(timeout: .now() + .seconds(2)) == .success)
+
+        shared.lock.lock()
+        shared.alive = false
+        shared.lock.unlock()
+        supervisor.stop()
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(stalledDevice.closes == 1)
+    }
+
+    @Test("abort during a stalled cancellation write still force-closes the physical HID handle once")
+    func abortDuringStalledCancellationWriteClosesHandleOnce() throws {
+        final class StalledCancelDevice: FIDOReportDevice, @unchecked Sendable {
+            let lock = NSLock()
+            let cancelWriteStarted = DispatchSemaphore(value: 0)
+            let releaseCancelWrite = DispatchSemaphore(value: 0)
+            var writeCount = 0
+            var closeCount = 0
+            func write(_ report: [UInt8]) throws {
+                lock.lock()
+                writeCount += 1
+                let n = writeCount
+                lock.unlock()
+                if n == 2 {
+                    cancelWriteStarted.signal()
+                    _ = releaseCancelWrite.wait(timeout: .now() + .seconds(3))
+                }
+            }
+            func close() {
+                lock.lock()
+                closeCount += 1
+                lock.unlock()
+            }
+            var closes: Int {
+                lock.lock(); defer { lock.unlock() }
+                return closeCount
+            }
+        }
+        let dev = StalledCancelDevice()
+        defer { dev.releaseCancelWrite.signal() }
+        let session = FIDOForwardingSession { dev }
+        _ = try session.receive(.hello(Array(repeating: 0x11, count: 16)))
+        _ = try session.receive(.report(FIDOSimulatedFixtures.report(channel: 0x2222_3333)))
+
+        let closeDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            session.close()
+            closeDone.signal()
+        }
+        #expect(dev.cancelWriteStarted.wait(timeout: .now() + .seconds(2)) == .success)
+        session.abort()
+        #expect(dev.closes == 1)
+        dev.releaseCancelWrite.signal()
+        #expect(closeDone.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(dev.closes == 1)
+    }
+
+    @Test("a supported security key without a usable serial or port appears disabled with an explanation, and disconnecting the last key shows the empty-state message")
+    func supportedKeyWithoutSerialOrPortShowsDisabledRow() throws {
+        _ = NSApplication.shared
+        let unsaveableKey = FIDODeviceIdentity(
+            registryID: 0x601,
+            name: "Mystery FIDO Key",
+            isSupported: true,
+            vendorId: 0x1050,
+            productId: 0x0407,
+            serialNumber: nil,
+            locationId: nil
+        )
+        let editor = SecurityKeyEditor(
+            preference: .disabled,
+            connected: [unsaveableKey],
+            save: { _ in nil },
+            didClose: {}
+        )
+        let popup = try #require(Mirror(reflecting: editor).children.first { $0.label == "devices" }?.value as? NSPopUpButton)
+        let detail = try #require(Mirror(reflecting: editor).children.first { $0.label == "detail" }?.value as? NSTextField)
+        #expect(popup.numberOfItems == 1)
+        #expect(popup.item(at: 0)?.isEnabled == false)
+        #expect(popup.item(at: 0)?.title.contains("Mystery FIDO Key") == true)
+        #expect(popup.item(at: 0)?.title.contains("cannot be saved") == true)
+        #expect(detail.stringValue.contains("lack a usable USB serial number or port"))
+        #expect(editor.selectedKey == nil)
+        #expect(!editor.saveEnabled)
+
+        // Disconnecting the last selected key shows the empty-state message even though a
+        // disabled "Disconnected:" placeholder remains in the popup.
+        let disconnectingEditor = SecurityKeyEditor(
+            preference: .disabled,
+            connected: [yubiKey],
+            save: { _ in nil },
+            didClose: {}
+        )
+        disconnectingEditor.reload(connected: [])
+        let disconnectingPopup = try #require(Mirror(reflecting: disconnectingEditor).children.first { $0.label == "devices" }?.value as? NSPopUpButton)
+        let disconnectingDetail = try #require(Mirror(reflecting: disconnectingEditor).children.first { $0.label == "detail" }?.value as? NSTextField)
+        #expect(disconnectingPopup.numberOfItems == 1)
+        #expect(disconnectingPopup.item(at: 0)?.title.hasPrefix("Disconnected:") == true)
+        #expect(disconnectingDetail.stringValue.contains("No supported USB security keys are connected"))
+        #expect(!disconnectingEditor.saveEnabled)
     }
 }

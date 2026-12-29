@@ -61,12 +61,17 @@ final class SecurityKeyEditor: NSObject {
         devices.removeAllItems()
 
         var selectableKeys: [SavedSecurityKey] = []
+        var hasUnselectableConnectedKey = false
         for device in connected {
             if let key = SavedSecurityKey(device: device, among: connected) {
                 addItem(title: device.selectionName(among: connected), key: key, enabled: true)
                 selectableKeys.append(key)
             } else if !device.isSupported {
+                hasUnselectableConnectedKey = true
                 addItem(title: "\(device.displayName) (unsupported report layout)", key: nil, enabled: false)
+            } else {
+                hasUnselectableConnectedKey = true
+                addItem(title: "\(device.displayName) (missing USB serial or port — cannot be saved)", key: nil, enabled: false)
             }
         }
         if let saved = savedPreference.key,
@@ -96,13 +101,17 @@ final class SecurityKeyEditor: NSObject {
 
         devices.isEnabled = devices.numberOfItems > 0
         updateSaveButton()
-        detail.stringValue = !selectableKeys.isEmpty
-            ? """
+        if !selectableKeys.isEmpty {
+            detail.stringValue = """
                 Only the key’s FIDO interface is shared. Omarchy uses it while an app requests it, and your Mac can still use it the rest of the time.
 
                 Keys with a unique serial number work on any USB port and survive replugging. Keys without a serial number authorize that specific USB port.
                 """
-            : "No supported USB security keys are connected to this Mac. Plug one in — it will appear here automatically."
+        } else if hasUnselectableConnectedKey {
+            detail.stringValue = "Connected security keys cannot be saved automatically because they lack a usable USB serial number or port, or use an unsupported report layout."
+        } else {
+            detail.stringValue = "No supported USB security keys are connected to this Mac. Plug one in — it will appear here automatically."
+        }
 
         stack.layoutSubtreeIfNeeded()
         stack.setFrameSize(NSSize(width: 430, height: stack.fittingSize.height))

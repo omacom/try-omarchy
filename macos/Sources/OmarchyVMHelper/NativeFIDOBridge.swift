@@ -129,13 +129,15 @@ final class NativeFIDOBridge: @unchecked Sendable {
     private let processAlive: () -> Bool
     private let openDevice: DeviceOpener
     private let now: () -> ContinuousClock.Instant
-    private let observeSystemSleep: Bool
+    private let sleepReleaseTimeout: Duration
     private let stateLock = NSLock()
     private var stopped = false
     private var finished = false
     private var disconnectRequested = false
     private var hostSleeping = false
+    private var sleepForceReleased = false
     private var activeGeneration: UInt64 = 0
+    private var activeSession: FIDOForwardingSession?
     private var pendingReports: [[UInt8]] = []
     private var pendingFailure: Error?
     private var pendingSleepWaiters: [DispatchSemaphore] = []
@@ -149,37 +151,16 @@ final class NativeFIDOBridge: @unchecked Sendable {
     private static let cleanBurstLimit = 20
     private static let maxPendingReports = 256
 
-    convenience init(targetPID: pid_t, socketPath: String, registryID: UInt64) throws {
-        try self.init(targetPID: targetPID, socketPath: socketPath, selector: .registryID(registryID))
-    }
-
-    convenience init(targetPID: pid_t, socketPath: String, selector: FIDODeviceSelector) throws {
-        guard getuid() != 0,
-              let identity = KernelProcessIdentity.capture(processIdentifier: targetPID),
-              identity.isQEMUSystemProcess else {
-            throw HelperError.io("FIDO forwarding needs a normal Mac user and a QEMU system process")
-        }
-        let descriptor = try NativeBridgeSocket.connectSecure(path: socketPath, label: "FIDO bridge")
-        try self.init(
-            descriptor: descriptor,
-            processAlive: { identity.isStillRunning },
-            observeSystemSleep: true,
-            openDevice: { received, failed in
-                try HostFIDODevices.open(selector: selector, received: received, failed: failed)
-            }
-        )
-    }
-
     init(descriptor: Int32, processAlive: @escaping () -> Bool,
          now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
-         observeSystemSleep: Bool = false,
          initialHostSleeping: Bool = false,
+         sleepReleaseTimeout: Duration = .seconds(2),
          openDevice: @escaping DeviceOpener) throws {
         self.descriptor = descriptor
         self.processAlive = processAlive
         self.now = now
-        self.observeSystemSleep = observeSystemSleep
         self.hostSleeping = initialHostSleeping
+        self.sleepReleaseTimeout = sleepReleaseTimeout
         self.openDevice = openDevice
         do {
             let pipe = try makeWakePipe()
@@ -214,6 +195,29 @@ final class NativeFIDOBridge: @unchecked Sendable {
         stateLock.unlock()
         // Wait for run()'s defer to close the physical device before signaling sleep waiters.
         signalWakePipe(writeFD)
+    }
+
+    func forceAbortForShutdown() {
+        stateLock.lock()
+        stopped = true
+        disconnectRequested = true
+        sleepForceReleased = true
+        activeGeneration &+= 1
+        let stalledSession = activeSession
+        activeSession = nil
+        if descriptor >= 0 {
+            _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+        }
+        let writeFD = wakeWrite
+        stateLock.unlock()
+        stalledSession?.abort()
+        signalWakePipe(writeFD)
+    }
+
+    private var isStoppedOrDetached: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped || disconnectRequested || sleepForceReleased
     }
 
     func disconnectForRemoval() {
@@ -275,7 +279,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
         signalWakePipe(writeFD)
     }
 
-    func requestSleepRelease(acknowledge: @escaping () -> Void) {
+    func requestSleepRelease(onForceRelease: (() -> Void)? = nil, acknowledge: @escaping () -> Void) {
         let semaphore = DispatchSemaphore(value: 0)
         stateLock.lock()
         hostSleeping = true
@@ -288,7 +292,31 @@ final class NativeFIDOBridge: @unchecked Sendable {
         let writeFD = wakeWrite
         stateLock.unlock()
         signalWakePipe(writeFD)
-        _ = semaphore.wait(timeout: .now() + .seconds(2))
+        let timeoutNanoseconds = Int64(sleepReleaseTimeout.components.seconds) * 1_000_000_000
+            + Int64(sleepReleaseTimeout.components.attoseconds / 1_000_000_000)
+        let waitResult = semaphore.wait(timeout: .now() + .nanoseconds(Int(max(1_000_000, timeoutNanoseconds))))
+        if waitResult == .timedOut {
+            // A stalled HID or cancellation write outlasted the grace window:
+            // force-close the physical HID device and shut down the QEMU peer socket
+            // synchronously before acknowledging sleep so macOS never sleeps with the
+            // key seized and wake can immediately reconnect on a fresh channel.
+            stateLock.lock()
+            pendingSleepWaiters.removeAll { $0 === semaphore }
+            sleepForceReleased = true
+            disconnectRequested = true
+            activeGeneration &+= 1
+            let stalledSession = activeSession
+            activeSession = nil
+            if descriptor >= 0 {
+                _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+            }
+            let wakeFD = wakeWrite
+            stateLock.unlock()
+            stalledSession?.abort()
+            onForceRelease?()
+            fputs("[fido-bridge] Timed out waiting for clean FIDO release before sleep; force-closed the FIDO interface.\n", stderr)
+            signalWakePipe(wakeFD)
+        }
         acknowledge()
     }
 
@@ -309,6 +337,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
         drainWakePipe(wakeRead)
         stateLock.lock()
         let shouldDisconnect = disconnectRequested
+        let forceReleased = sleepForceReleased
         let sleeping = hostSleeping
         let sleepWaiters = pendingSleepWaiters
         pendingSleepWaiters.removeAll()
@@ -318,6 +347,12 @@ final class NativeFIDOBridge: @unchecked Sendable {
         pendingFailure = nil
         stateLock.unlock()
 
+        if forceReleased {
+            release("the Mac went to sleep during a stalled FIDO operation", notifyGuest: true)
+            flushOutputNonBlocking()
+            for waiter in sleepWaiters { waiter.signal() }
+            return .disconnect
+        }
         if sleeping || !sleepWaiters.isEmpty {
             release("the Mac is going to sleep", notifyGuest: true)
             flushOutputNonBlocking()
@@ -357,24 +392,6 @@ final class NativeFIDOBridge: @unchecked Sendable {
     }
 
     func run() throws {
-        let sleepObserver: HostPowerSleepObserver?
-        if observeSystemSleep {
-            guard let observer = HostPowerSleepObserver(
-                onWillSleep: { [weak self] acknowledge in
-                    guard let self else { acknowledge(); return }
-                    self.requestSleepRelease(acknowledge: acknowledge)
-                },
-                onDidWake: { [weak self] in
-                    self?.handleSystemWake()
-                }
-            ) else {
-                fputs("[fido-bridge] Could not observe Mac sleep events; refusing FIDO forwarding without sleep protection.\n", stderr)
-                throw HelperError.io("cannot observe Mac sleep events for FIDO forwarding")
-            }
-            sleepObserver = observer
-        } else {
-            sleepObserver = nil
-        }
         defer {
             let negotiated = session != nil
             stateLock.lock()
@@ -383,24 +400,29 @@ final class NativeFIDOBridge: @unchecked Sendable {
             pendingFailure = nil
             stateLock.unlock()
             session?.close()
+            stateLock.lock()
+            activeSession = nil
+            stateLock.unlock()
             session = nil
             leaseDeadline = nil
             if negotiated, output.bytes.isEmpty, descriptor >= 0 {
                 let goodbye = FIDOFrame.bye.bytes
                 _ = goodbye.withUnsafeBytes { Darwin.send(descriptor, $0.baseAddress, $0.count, 0) }
             }
-            if descriptor >= 0 {
-                Darwin.close(descriptor)
-                descriptor = -1
+            stateLock.lock()
+            let fdToClose = descriptor
+            descriptor = -1
+            stateLock.unlock()
+            if fdToClose >= 0 {
+                Darwin.close(fdToClose)
             }
-            // Release sleep waiters after the physical key is closed, then stop the observer.
+            // Release sleep waiters after the physical key and peer socket are closed.
             stateLock.lock()
             finished = true
             let waiters = pendingSleepWaiters
             pendingSleepWaiters.removeAll()
             stateLock.unlock()
             for waiter in waiters { waiter.signal() }
-            sleepObserver?.stop()
         }
         var reader = FIDOFrameReader()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -489,11 +511,28 @@ final class NativeFIDOBridge: @unchecked Sendable {
         stateLock.unlock()
         let next = FIDOForwardingSession { [weak self] in
             guard let self else { throw HelperError.io("FIDO bridge stopped") }
-            return try self.openDevice({ [weak self] report in
+            guard !self.isHostSleeping, !self.isStoppedOrDetached else {
+                throw FIDODeviceOpenError.hostSleeping
+            }
+            let opened = try self.openDevice({ [weak self] report in
                 self?.enqueueReport(report, generation: generation)
             }, { [weak self] in
                 self?.enqueueFailure(FIDODeviceOpenError.absent, generation: generation)
             })
+            if self.isHostSleeping || self.isStoppedOrDetached {
+                opened.close()
+                throw FIDODeviceOpenError.hostSleeping
+            }
+            return opened
+        }
+        stateLock.lock()
+        let unavailable = hostSleeping || stopped || disconnectRequested || sleepForceReleased
+        if !unavailable {
+            activeSession = next
+        }
+        stateLock.unlock()
+        guard !unavailable else {
+            throw FIDODeviceOpenError.hostSleeping
         }
         session = next
         lastNegotiation = instant
@@ -501,6 +540,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
             if let response = try next.receive(hello) { try output.append(response) }
         } catch {
             stateLock.lock()
+            if activeSession === next { activeSession = nil }
             if activeGeneration == generation {
                 activeGeneration &+= 1
                 pendingReports.removeAll()
@@ -523,6 +563,9 @@ final class NativeFIDOBridge: @unchecked Sendable {
         pendingFailure = nil
         stateLock.unlock()
         session.close()
+        stateLock.lock()
+        if activeSession === session { activeSession = nil }
+        stateLock.unlock()
         self.session = nil
         leaseDeadline = nil
         if notifyGuest { try? output.append(.bye) }
@@ -531,7 +574,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
 }
 
 final class NativeFIDOSupervisor: @unchecked Sendable {
-    typealias WatcherStarter = (@escaping @Sendable () -> Void) -> () -> Void
+    typealias WatcherStarter = (@escaping @Sendable (HostFIDODeviceEvent) -> Void) -> () -> Void
     typealias SleepObserverStarter = (
         _ onWillSleep: @escaping (@escaping () -> Void) -> Void,
         _ onDidWake: @escaping () -> Void
@@ -550,10 +593,49 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
     private let onAmbiguousSerial: () -> Bool
     private let busyBackoffMilliseconds: Int32
     private let absentPollMilliseconds: Int32
+    private let sleepReleaseTimeout: Duration
+    private let tracker = HostFIDODeviceTracker()
+    private final class BridgeRunCompletion: @unchecked Sendable {
+        enum Outcome {
+            case finished(Result<Void, Error>)
+            case detachedAfterSleepTimeout
+        }
+        private let lock = NSLock()
+        private var outcome: Outcome?
+        private let semaphore = DispatchSemaphore(value: 0)
+
+        func finish(_ result: Result<Void, Error>) {
+            lock.lock()
+            let first = outcome == nil
+            if first { outcome = .finished(result) }
+            lock.unlock()
+            if first { semaphore.signal() }
+        }
+
+        func detachAfterSleepTimeout() {
+            lock.lock()
+            let first = outcome == nil
+            if first { outcome = .detachedAfterSleepTimeout }
+            lock.unlock()
+            if first { semaphore.signal() }
+        }
+
+        func wait(timeoutMilliseconds: Int) -> Outcome? {
+            guard semaphore.wait(timeout: .now() + .milliseconds(max(1, timeoutMilliseconds))) == .success else {
+                return nil
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return outcome
+        }
+    }
+
     private let lock = NSLock()
     private var stopped = false
     private var hostSleeping = false
     private var activeBridge: NativeFIDOBridge?
+    private var activeBridgeCompletion: BridgeRunCompletion?
+    private var activeBridgeGeneration: UInt64 = 0
     private var activeRegistryID: UInt64?
     private var ambiguousSerialObserved = false
     private var ambiguousSerialPersisted = false
@@ -589,8 +671,8 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
             matchDevice: { HostFIDODevices.match(selector: selector) },
             connect: { try NativeBridgeSocket.connectSecure(path: socketPath, label: "FIDO bridge") },
             observeSystemSleep: true,
-            startWatcher: { onChange in
-                let watcher = HostFIDODeviceWatcher(onChange: onChange)
+            startWatcher: { onEvent in
+                let watcher = HostFIDODeviceWatcher(onEvent: onEvent)
                 return { watcher.stop() }
             },
             initiallyAmbiguousLocked: initiallyAmbiguousLocked,
@@ -617,6 +699,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         startSleepObserver: @escaping SleepObserverStarter = NativeFIDOSupervisor.defaultSleepObserverStarter,
         busyBackoffMilliseconds: Int32 = 1000,
         absentPollMilliseconds: Int32 = 2000,
+        sleepReleaseTimeout: Duration = .seconds(2),
         startWatcher: @escaping WatcherStarter = { _ in {} },
         initiallyAmbiguousLocked: Bool = false,
         initiallyAmbiguousPersisted: Bool = false,
@@ -632,6 +715,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         self.startSleepObserver = startSleepObserver
         self.busyBackoffMilliseconds = busyBackoffMilliseconds
         self.absentPollMilliseconds = absentPollMilliseconds
+        self.sleepReleaseTimeout = sleepReleaseTimeout
         self.startWatcher = startWatcher
         self.ambiguousSerialObserved = initiallyAmbiguousLocked && selector.isSerialSelector
         self.ambiguousSerialPersisted = self.ambiguousSerialObserved && initiallyAmbiguousPersisted
@@ -657,15 +741,37 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         signalWakePipe(writeFD)
     }
 
+    private func isActiveGeneration(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopped && !hostSleeping && activeBridgeGeneration == generation && activeBridge != nil
+    }
+
     func handleSystemSleep(acknowledge: @escaping () -> Void) {
         lock.lock()
         hostSleeping = true
         let bridge = activeBridge
+        let completion = activeBridgeCompletion
         let writeFD = wakeWrite
         lock.unlock()
         signalWakePipe(writeFD)
         if let bridge {
-            bridge.requestSleepRelease(acknowledge: acknowledge)
+            bridge.requestSleepRelease(
+                onForceRelease: { [self] in
+                    self.lock.lock()
+                    if self.activeBridge === bridge {
+                        self.activeBridge = nil
+                        self.activeRegistryID = nil
+                        self.activeBridgeCompletion = nil
+                        self.activeBridgeGeneration &+= 1
+                    }
+                    let wakeFD = self.wakeWrite
+                    self.lock.unlock()
+                    completion?.detachAfterSleepTimeout()
+                    signalWakePipe(wakeFD)
+                },
+                acknowledge: acknowledge
+            )
         } else {
             acknowledge()
         }
@@ -742,8 +848,8 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
             stopSleepObserver = nil
         }
         defer { stopSleepObserver?() }
-        let stopWatcher = startWatcher { [weak self] in
-            self?.handlePresenceChange()
+        let stopWatcher = startWatcher { [weak self] event in
+            self?.handleDeviceEvent(event)
         }
         defer { stopWatcher() }
         var loggedState: String?
@@ -779,25 +885,44 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 throw error
             }
             let expectedRegistryID = matched.registryID
+            let bridgeGeneration: UInt64 = {
+                lock.lock()
+                defer { lock.unlock() }
+                activeBridgeGeneration &+= 1
+                if activeBridgeGeneration == 0 { activeBridgeGeneration = 1 }
+                return activeBridgeGeneration
+            }()
             let bridge = try NativeFIDOBridge(
                 descriptor: descriptor,
                 processAlive: { [weak self] in self?.processAlive() ?? false },
                 now: now,
-                observeSystemSleep: false,
                 initialHostSleeping: isHostSleeping,
+                sleepReleaseTimeout: sleepReleaseTimeout,
                 openDevice: { [self] received, failed in
-                    guard !self.isHostSleeping else { throw FIDODeviceOpenError.hostSleeping }
+                    guard self.isActiveGeneration(bridgeGeneration) else {
+                        throw FIDODeviceOpenError.hostSleeping
+                    }
                     guard self.evaluatePresence().connectedDevice?.registryID == expectedRegistryID else {
                         throw FIDODeviceOpenError.absent
                     }
-                    return try self.openDevice(expectedRegistryID, received, failed)
+                    guard self.isActiveGeneration(bridgeGeneration) else {
+                        throw FIDODeviceOpenError.hostSleeping
+                    }
+                    let opened = try self.openDevice(expectedRegistryID, received, failed)
+                    if !self.isActiveGeneration(bridgeGeneration) {
+                        opened.close()
+                        throw FIDODeviceOpenError.hostSleeping
+                    }
+                    return opened
                 }
             )
+            let completion = BridgeRunCompletion()
             lock.lock()
             let alreadyStopped = stopped
             let sleepingNow = hostSleeping
             if !alreadyStopped && !sleepingNow {
                 activeBridge = bridge
+                activeBridgeCompletion = completion
                 activeRegistryID = matched.registryID
             }
             lock.unlock()
@@ -817,35 +942,72 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 lock.lock()
                 if activeBridge === bridge {
                     activeBridge = nil
+                    activeBridgeCompletion = nil
                     activeRegistryID = nil
+                    activeBridgeGeneration &+= 1
                 }
                 lock.unlock()
             }
-            do {
-                try bridge.run()
-                if !hasStopped, processAlive(), !isHostSleeping, evaluatePresence().connectedDevice != nil {
-                    waitInterruptibly(milliseconds: 200, wakeOnPresent: false)
+            DispatchQueue.global(qos: .userInitiated).async {
+                completion.finish(Result { try bridge.run() })
+            }
+            var waitOutcome: BridgeRunCompletion.Outcome?
+            while waitOutcome == nil {
+                if let resolved = completion.wait(timeoutMilliseconds: 100) {
+                    waitOutcome = resolved
+                    break
                 }
-            } catch FIDODeviceOpenError.busy {
-                fputs("[fido-bridge] Selected FIDO key is in use on the Mac; waiting before retrying.\n", stderr)
-                waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
-            } catch FIDODeviceOpenError.io(let message) {
-                fputs("[fido-bridge] FIDO I/O failed: \(message). Waiting before retrying.\n", stderr)
-                waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
-            } catch FIDODeviceOpenError.hostSleeping {
-                fputs("[fido-bridge] Deferred FIDO acquisition while the Mac is going to sleep.\n", stderr)
-                waitInterruptibly(milliseconds: absentPollMilliseconds, wakeOnPresent: false, wakeOnAwake: true)
-            } catch FIDODeviceOpenError.absent {
-                fputs("[fido-bridge] Selected FIDO key was disconnected; waiting for it to return.\n", stderr)
-                waitInterruptibly(milliseconds: 200, wakeOnPresent: true)
-            } catch FIDODeviceOpenError.ambiguous {
-                markAmbiguousAndPersistIfNeeded()
-                waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
-            } catch FIDODeviceOpenError.unsupported {
-                fputs("[fido-bridge] Selected FIDO interface has an unsupported report layout.\n", stderr)
-                waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
+                if hasStopped || !processAlive() {
+                    bridge.stop()
+                    if let resolved = completion.wait(timeoutMilliseconds: 500) {
+                        waitOutcome = resolved
+                    } else {
+                        bridge.forceAbortForShutdown()
+                        waitOutcome = .detachedAfterSleepTimeout
+                    }
+                    break
+                }
+            }
+            guard let waitOutcome else { continue }
+            switch waitOutcome {
+            case .detachedAfterSleepTimeout:
+                continue
+            case .finished(let result):
+                do {
+                    try result.get()
+                    if !hasStopped, processAlive(), !isHostSleeping, evaluatePresence().connectedDevice != nil {
+                        waitInterruptibly(milliseconds: 200, wakeOnPresent: false)
+                    }
+                } catch FIDODeviceOpenError.busy {
+                    fputs("[fido-bridge] Selected FIDO key is in use on the Mac; waiting before retrying.\n", stderr)
+                    waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
+                } catch FIDODeviceOpenError.io(let message) {
+                    fputs("[fido-bridge] FIDO I/O failed: \(message). Waiting before retrying.\n", stderr)
+                    waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
+                } catch FIDODeviceOpenError.hostSleeping {
+                    fputs("[fido-bridge] Deferred FIDO acquisition while the Mac is going to sleep.\n", stderr)
+                    waitInterruptibly(milliseconds: absentPollMilliseconds, wakeOnPresent: false, wakeOnAwake: true)
+                } catch FIDODeviceOpenError.absent {
+                    fputs("[fido-bridge] Selected FIDO key was disconnected; waiting for it to return.\n", stderr)
+                    waitInterruptibly(milliseconds: 200, wakeOnPresent: true)
+                } catch FIDODeviceOpenError.ambiguous {
+                    markAmbiguousAndPersistIfNeeded()
+                    waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
+                } catch FIDODeviceOpenError.unsupported {
+                    fputs("[fido-bridge] Selected FIDO interface has an unsupported report layout.\n", stderr)
+                    waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
+                }
             }
         }
+    }
+
+    private func handleDeviceEvent(_ event: HostFIDODeviceEvent) {
+        let tracked = tracker.apply(event)
+        if selector.isSerialSelector,
+           FIDODevicePolicy.match(selector: selector, from: tracked) == .ambiguous {
+            markAmbiguousAndPersistIfNeeded()
+        }
+        handlePresenceChange()
     }
 
     private func handlePresenceChange() {

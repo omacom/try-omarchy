@@ -223,15 +223,8 @@ def relay(port, uhid, *, clock=time.monotonic, wait=select.select, nonce=None,
 
     while True:
         now = clock()
-        if state == "waiting_cooldown":
-            if close_pending:
-                state = "idle"
-                pending_outputs.clear()
-                pending_bytes = 0
-                close_pending = False
-                deadline = None
-            elif now >= last_negotiated_at + reacquire_cooldown:
-                start_acquire(now)
+        if state == "waiting_cooldown" and now >= last_negotiated_at + reacquire_cooldown:
+            start_acquire(now)
         if deadline is not None and now >= deadline:
             raise TimeoutError("FIDO host lease expired")
         if state == "active" and idle_timeout is not None and last_io_at is not None and now >= last_io_at + idle_timeout:

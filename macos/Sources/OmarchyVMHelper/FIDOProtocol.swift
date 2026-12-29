@@ -183,10 +183,18 @@ struct FIDOPendingRequests {
 
 final class FIDOForwardingSession {
     private let openDevice: () throws -> FIDOReportDevice
+    private let deviceLock = NSLock()
     private var device: FIDOReportDevice?
+    private var aborted = false
+    private var closed = false
     private var pending = FIDOPendingRequests()
     private(set) var isReady = false
-    private(set) var isClosed = false
+
+    var isClosed: Bool {
+        deviceLock.lock()
+        defer { deviceLock.unlock() }
+        return closed
+    }
 
     init(openDevice: @escaping () throws -> FIDOReportDevice) {
         self.openDevice = openDevice
@@ -199,18 +207,39 @@ final class FIDOForwardingSession {
         catch { close(); throw error }
     }
 
+    private func currentDevice() -> FIDOReportDevice? {
+        deviceLock.lock()
+        defer { deviceLock.unlock() }
+        return (aborted || closed) ? nil : device
+    }
+
     private func handle(_ frame: FIDOFrame) throws -> FIDOFrame? {
         guard !isClosed else { throw HelperError.io("FIDO session is closed") }
         if !isReady {
             guard case .hello(let nonce) = frame, nonce.count == 16 else { throw HelperError.io("FIDO guest must negotiate before device access") }
-            device = try openDevice()
+            deviceLock.lock()
+            let preAborted = aborted || closed
+            deviceLock.unlock()
+            guard !preAborted else { throw FIDODeviceOpenError.hostSleeping }
+            let opened = try openDevice()
+            deviceLock.lock()
+            let wasAborted = aborted || closed
+            if !wasAborted {
+                device = opened
+            }
+            deviceLock.unlock()
+            if wasAborted {
+                opened.close()
+                throw FIDODeviceOpenError.hostSleeping
+            }
             isReady = true
             return .ready(nonce)
         }
         switch frame {
         case .report(let report):
             try pending.sent(report)
-            try device?.write(report)
+            guard let active = currentDevice() else { throw FIDODeviceOpenError.hostSleeping }
+            try active.write(report)
             return nil
         case .ping:
             return .pong
@@ -230,15 +259,43 @@ final class FIDOForwardingSession {
         return .report(report)
     }
 
-    func close() {
-        guard !isClosed else { return }
-        isClosed = true
-        guard let opened = device else { return }
+    /// Force-closes the underlying HID device from another thread (such as when
+    /// a stalled HID or cancellation write outlasts the pre-sleep release timeout)
+    /// without attempting further cancellation writes on the stalled handle.
+    func abort() {
+        deviceLock.lock()
+        aborted = true
+        let opened = device
         device = nil
-        let nonce = (0..<8).map { _ in UInt8.random(in: .min ... .max) }
-        for report in pending.cancellationReports(nonce: nonce) {
-            try? opened.write(report)
+        deviceLock.unlock()
+        opened?.close()
+    }
+
+    func close() {
+        deviceLock.lock()
+        guard !closed else {
+            deviceLock.unlock()
+            return
         }
-        opened.close()
+        closed = true
+        let opened = device
+        let wasAborted = aborted
+        deviceLock.unlock()
+        guard let opened else { return }
+        if !wasAborted {
+            let nonce = (0..<8).map { _ in UInt8.random(in: .min ... .max) }
+            for report in pending.cancellationReports(nonce: nonce) {
+                deviceLock.lock()
+                let stillOwned = !aborted && device != nil
+                deviceLock.unlock()
+                guard stillOwned else { break }
+                try? opened.write(report)
+            }
+        }
+        deviceLock.lock()
+        let remaining = device
+        device = nil
+        deviceLock.unlock()
+        remaining?.close()
     }
 }
