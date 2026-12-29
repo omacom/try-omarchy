@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import resource
+import socket
 import subprocess
 import sys
 import tempfile
@@ -245,28 +246,62 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
             with patch("vm.subprocess.check_output", return_value="42"), self.assertRaises(RuntimeError):
                 vm.processes(88, directory / "qmp.sock")
 
-    def test_failed_measurement_still_closes_the_disposable_session(self):
+    def test_missing_children_identify_the_lost_process(self):
         with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            helper = root / "Contents/MacOS/omarchy-vm-helper"
-            helper.parent.mkdir(parents=True)
-            helper.write_text("""#!/bin/sh
+            directory = Path(scratch)
+            (directory / ".qemu.pid").write_text("90")
+            (directory / ".run-qemu-gpu.owner").write_text("run-qemu-gpu:v2:89")
+            for parent, replies, missing in ((88, [], "launcher"), (89, ["89"], "QEMU")):
+                error = subprocess.CalledProcessError(1, ["pgrep", "-P", str(parent)])
+                with self.subTest(parent=parent), patch("vm.subprocess.check_output", side_effect=[*replies, error]):
+                    with self.assertRaisesRegex(RuntimeError, missing):
+                        vm.processes(88, directory / "qmp.sock")
+            error = subprocess.CalledProcessError(2, ["pgrep", "-P", "88"])
+            with patch("vm.subprocess.check_output", side_effect=error), self.assertRaises(subprocess.CalledProcessError):
+                vm.processes(88, directory / "qmp.sock")
+
+    def fake_vm(self, root):
+        helper = root / "Contents/MacOS/omarchy-vm-helper"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("""#!/bin/sh
 read config
-printf '%s' "$config" > "$OMARCHY_QEMU_GPU_STATE_ROOT/config"
 echo '[qemu-gpu] Ready. QMP: /tmp/omarchy-qemu-gpu.abc123/qmp.sock' >&2
+echo "$OMARCHY_QEMU_GPU_PORT_FORWARDS" > "$OMARCHY_QEMU_GPU_STATE_ROOT/forward"
+printf '%s' "$config" > "$OMARCHY_QEMU_GPU_STATE_ROOT/config"
 cat >/dev/null
 touch "$OMARCHY_QEMU_GPU_STATE_ROOT/closed"
 echo '{"event":"exited","status":0}'
 """)
-            helper.chmod(0o700)
-            with patch.dict(os.environ, OMARCHY_QEMU_GPU_STATE_ROOT="/unused", OMARCHY_QEMU_GPU_USB_HOST="other"):
-                with patch("vm.subprocess.run") as prepare:
-                    session = vm.VM(root, root, False)
-                    self.assertIn("--prepare-in", prepare.call_args.args[0])
-            state = session.work / "state"
-            state.mkdir(parents=True)
-            self.assertNotIn("OMARCHY_QEMU_GPU_USB_HOST", session.env)
-            session.ssh = ["sh", "-c", 'test -s "$1"', "probe", str(state / "config")]
+        helper.chmod(0o700)
+        with patch.dict(os.environ, OMARCHY_QEMU_GPU_STATE_ROOT="/unused", OMARCHY_QEMU_GPU_USB_HOST="other"):
+            with patch("vm.subprocess.run") as prepare:
+                session = vm.VM(root, root, False)
+                self.assertIn("--prepare-in", prepare.call_args.args[0])
+        state = session.work / "state"
+        state.mkdir(parents=True)
+        self.assertNotIn("OMARCHY_QEMU_GPU_USB_HOST", session.env)
+        session.ssh = ["sh", "-c", 'test -s "$1"', "probe", str(state / "config"), *session.ssh]
+        return session, state
+
+    def test_boot_uses_a_free_port_even_if_the_previous_port_was_taken(self):
+        with tempfile.TemporaryDirectory() as scratch, socket.socket() as other:
+            session, state = self.fake_vm(Path(scratch))
+            for attempt in range(2):
+                with session.boot():
+                    command = session.user("true")
+                    port = int(command[command.index("-p") + 1])
+                    self.assertIn("HostKeyAlias=try-omarchy-benchmark", command)
+                    self.assertIn(f'UserKnownHostsFile="{session.work}/known_hosts"', command)
+                    self.assertEqual((state / "forward").read_text().strip(), f"tcp:{port}:22")
+                if attempt == 0:
+                    other.bind(("127.0.0.1", port))
+                    other.listen()
+                    (state / "config").unlink()
+            self.assertNotEqual(port, other.getsockname()[1])
+
+    def test_failed_measurement_still_closes_the_disposable_session(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            session, state = self.fake_vm(Path(scratch))
             with self.assertRaisesRegex(RuntimeError, "measurement aborted"):
                 with session.boot():
                     self.assertEqual(json.loads((state / "config").read_text())["storageRoot"], str(state))

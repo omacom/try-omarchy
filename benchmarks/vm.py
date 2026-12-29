@@ -61,16 +61,24 @@ def check_desktop(record):
     return record
 
 
+def child_pids(parent):
+    try:
+        return subprocess.check_output(["pgrep", "-P", str(parent)], text=True).split()
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return []
+        raise
+
+
 def processes(helper_pid, qmp):
     launcher = (qmp.parent / ".run-qemu-gpu.owner").read_text().strip().split(":")[-1]
+    if not launcher.isdecimal() or launcher not in child_pids(helper_pid):
+        raise RuntimeError("The launcher is missing or belongs to another session")
     qemu = int((qmp.parent / ".qemu.pid").read_text())
-    if not launcher.isdecimal() or launcher not in subprocess.check_output(
-            ["pgrep", "-P", str(helper_pid)], text=True).split():
-        raise RuntimeError("The launcher does not belong to this session")
     pids = {"helper": helper_pid, "launcher": int(launcher), "qemu": qemu}
-    children = subprocess.check_output(["pgrep", "-P", launcher], text=True).split()
+    children = child_pids(launcher)
     if str(qemu) not in children:
-        raise RuntimeError("QEMU does not belong to this launcher")
+        raise RuntimeError("QEMU is missing or belongs to another launcher")
     for row in subprocess.check_output(["ps", "-ww", "-o", "pid=,command=", "-p",
                                         ",".join(children)], text=True).splitlines():
         match = re.match(r"\s*(\d+) .*omarchy-vm-helper --bridge-(?:native-)?([a-z-]+) " + str(qemu) + " ", row)
@@ -90,21 +98,17 @@ class VM:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("OMARCHY_", "TRYOMARCHY_"))}
         subprocess.run([ROOT / "tests/e2e/run.sh", "--app", app, "--out", directory / "logs",
                         "--prepare-in", self.work], check=True, env=self.env, stdout=subprocess.DEVNULL)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
         self.env.update(OMARCHY_QEMU_GPU_STATE_ROOT=str(self.work / "state"),
                         OMARCHY_QEMU_GPU_IMMERSIVE="1" if fullscreen else "0",
-                        OMARCHY_QEMU_GPU_PORT_FORWARDS=f"tcp:{port}:22",
                         OMARCHY_QEMU_GPU_SHARED_FOLDER=str(self.work / "share"))
-        self.ssh = ["ssh", "-F", "/dev/null", "-i", str(self.work / "ssh-key"), "-p", str(port),
+        self.ssh = ["ssh", "-F", "/dev/null", "-i", str(self.work / "ssh-key"),
                     "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
                     "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
-                    "-o", f'UserKnownHostsFile="{self.work}/known_hosts"', "root@127.0.0.1"]
+                    "-o", "HostKeyAlias=try-omarchy-benchmark", "-o", f'UserKnownHostsFile="{self.work}/known_hosts"']
 
     def user(self, command):
-        return [*self.ssh, shlex.join(["runuser", "-u", USER, "--", "sh", "-ec",
-                                     f"cd {HOME} && {command}"])]
+        return [*self.ssh, "-p", str(self.port), "root@127.0.0.1",
+                shlex.join(["runuser", "-u", USER, "--", "sh", "-ec", f"cd {HOME} && {command}"])]
 
     def prepare(self):
         archive = subprocess.check_output(["/usr/bin/tar", "--no-xattrs", "--no-mac-metadata", "-cf", "-",
@@ -129,8 +133,12 @@ class VM:
         config = {"version": 1, "productName": "Try Omarchy", "storageRoot": str(self.work / "state"),
                   "network": "shared", "bridges": BRIDGES}
         log = self.work / "launch.log"
-        started = time.monotonic()
         events = self.work / "events"
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.env["OMARCHY_QEMU_GPU_PORT_FORWARDS"] = f"tcp:{self.port}:22"
+        started = time.monotonic()
         with log.open("wb") as stream, events.open("wb") as output, subprocess.Popen(
                 [self.app / "Contents/MacOS/omarchy-vm-helper", "--run-vm"], env=self.env,
                 stdin=subprocess.PIPE, stdout=output, stderr=stream) as helper:
