@@ -365,7 +365,10 @@ if ((fido_simulated)); then
   fido_sock="${qmp2%/*}/fido.sock"
   if [[ -S $fido_sock ]]; then
     log "Security key (FIDO on-demand bridge)"
-    /usr/bin/python3 "$repo/tests/e2e/fido-check.py" "$fido_sock" "$user" ssh "${ssh_options[@]}" root@127.0.0.1 2>&1 | record
+    if ! /usr/bin/python3 "$repo/tests/e2e/fido-check.py" "$fido_sock" "$user" ssh "${ssh_options[@]}" root@127.0.0.1 2>&1 |
+        tee "$out/fido.log" | record; then
+      grep -q '^FAIL' "$out/fido.log" || miss "FIDO check exited without reporting a failure"
+    fi
   else
     miss "no FIDO socket at $fido_sock on the second boot"
   fi
