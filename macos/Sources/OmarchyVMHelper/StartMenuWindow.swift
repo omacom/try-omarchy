@@ -839,7 +839,11 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         ensureSecurityKeyWatcher()
         let keyState = securityKeyStatus()
         let editor = SecurityKeyEditor(
-            preference: SecurityKeyPreference(key: keyState.key, isEnabled: keyState.isEnabled),
+            preference: SecurityKeyPreference(
+                key: keyState.key,
+                isEnabled: keyState.isEnabled,
+                requiresReselection: keyState.requiresReselection
+            ),
             connected: connectedSecurityKeys(),
             save: { [weak self] preference in self?.saveSecurityKey(preference) },
             didClose: { [weak self] in

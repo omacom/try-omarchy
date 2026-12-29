@@ -68,6 +68,7 @@ final class SecurityKeyEditor: NSObject {
             }
         }
         if let saved = savedPreference.key,
+           !savedPreference.requiresReselection,
            !selectableKeys.contains(saved) {
             addItem(title: "Not connected: \(saved.selectionName)", key: saved, enabled: true)
             selectableKeys.append(saved)
