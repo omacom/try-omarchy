@@ -355,6 +355,8 @@ def differences_between(before, after):
                                 for k in CASES):
         raise ValueError("the two runs produced different results")
     differences = []
+    if not before.get("build_sha256") or before["build_sha256"] != after.get("build_sha256"):
+        differences.append("app build changed or unknown")
     for group, fields in (("host", ("chip", "cpus", "memory_mib", "macos", "compiler")),
                           ("guest", GUEST_SETTINGS)):
         a, b = [run["host"] if group == "host" else run["try_idle"]["guest_start"] for run in (before, after)]

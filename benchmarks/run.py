@@ -21,6 +21,16 @@ from report import combined_markdown, compare, markdown, summarize
 from vm import HERE, ROOT, VM, WORKERS, processes
 
 
+def build_digest(contents):
+    digest = hashlib.sha256()
+    for folder in ("MacOS", "Resources/runtime", "Resources/scripts", "Resources/firmware", "Resources/guest-packages"):
+        for path in sorted((contents / folder).rglob("*")):
+            if path.is_file():
+                digest.update(bytes(path.relative_to(contents)) + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def environment(directory, app):
     sources = [HERE / name for name in WORKERS]
     host = {
@@ -36,6 +46,7 @@ def environment(directory, app):
         plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         factory = json.loads((app / "Contents/Resources/guest/factory.json").read_text())
         info["app"] = plist.get("TryOmarchyBuildDescribe", plist["CFBundleShortVersionString"])
+        info["build_sha256"] = build_digest(app / "Contents")
         info["factory_sha256"] = factory["compressed"]["sha256"]
     return info
 

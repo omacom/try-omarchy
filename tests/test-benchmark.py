@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import resource
 import socket
 import subprocess
@@ -318,7 +319,8 @@ def run_fixture():
     run = {
         "format": 1, "trials": 3, "workload_sha256": "a" * 64, "factory_sha256": "b" * 64,
         "started_utc": "2026-01-01T10:00:00+00:00",
-        "app": "dev", "boot_seconds": 9, "fullscreen": False, "idle_seconds": 5, "settle_seconds": 10,
+        "app": "dev", "build_sha256": "c" * 64, "boot_seconds": 9, "fullscreen": False,
+        "idle_seconds": 5, "settle_seconds": 10,
         "host": {"cpus": 8, "chip": "Test", "macos": "15", "memory_mib": 16384, "compiler": "clang"},
     }
     for key, times in (("before", [8, 10, 60]), ("after", [9, 12, 100]), ("try", [21, 22, 23])):
@@ -351,6 +353,34 @@ def run_fixture():
 
 
 class ReportTests(unittest.TestCase):
+    def test_different_builds_with_the_same_dirty_version_cannot_be_pooled(self):
+        first, second = run_fixture(), run_fixture()
+        second["started_utc"] = "2026-01-02T10:00:00+00:00"
+        with tempfile.TemporaryDirectory() as scratch:
+            app = Path(scratch)
+            contents = app / "Contents"
+            factory = contents / "Resources/guest/factory.json"
+            factory.parent.mkdir(parents=True)
+            factory.write_text(json.dumps({"compressed": {"sha256": "b" * 64}}))
+            (contents / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleShortVersionString": "0.0.0", "TryOmarchyBuildDescribe": "abc-dirty"}))
+            for name in ("MacOS/omarchy-vm-helper", "Resources/runtime/bin/Try Omarchy", "Resources/scripts/run-qemu-gpu.sh"):
+                path = contents / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                for run, data in ((first, b"one"), (second, b"two")):
+                    path.write_bytes(data)
+                    with patch("run.subprocess.check_output", side_effect=["Test", "1234", "cc"]):
+                        run.update(driver.environment(app, app))
+                with self.subTest(name=name):
+                    self.assertIn("build", report.compare(first, second))
+                    with self.assertRaisesRegex(ValueError, "build"):
+                        report.combine([first, second])
+        for run in (first, second):
+            del run["build_sha256"]
+        self.assertIn("unknown", report.compare(first, second))
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            report.combine([first, second])
+
     def test_idle_gpu_precision_and_pooled_process_costs(self):
         first = run_fixture()
         second = run_fixture()

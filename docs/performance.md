@@ -24,7 +24,7 @@ The default run takes about ten minutes. Read `results.md` in the new `dist/benc
 
 Use `--idle-only` to measure the empty desktop once after it settles. It skips both native controls and all workloads. This is the shortest way to check a change to idle CPU, memory, wakeups or GPU use. Idle-only reports can be compared or pooled with other idle-only reports.
 
-To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources.
+To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources. A digest of the bundled executables, runtime, scripts, firmware and guest package distinguishes local builds with the same version. Reports with missing or different build digests can be compared but cannot be pooled.
 
 For a baseline, repeat the full run on the same Mac. `--combine` pools the raw trials and idle samples and shows idle costs by process. It refuses duplicate runs and mismatched settings. Check the Mac CPU readings before and after each session for other activity. The observed range takes each run’s Try median divided by each of its two native medians, then shows the smallest and largest ratio across runs. It describes variation on this Mac. It does not estimate a confidence interval for other Macs.
 
