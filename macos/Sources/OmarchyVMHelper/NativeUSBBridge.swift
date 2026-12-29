@@ -520,7 +520,7 @@ final class USBChildStatusWatcher: @unchecked Sendable {
         if flags >= 0 { _ = fcntl(readFD, F_SETFL, flags | O_NONBLOCK) }
 
         let wakeRead = pipeFDs[0]
-        DispatchQueue.global(qos: .utility).async { [self] in
+        Thread.detachNewThread { [self] in
             defer {
                 Darwin.close(readFD)
                 onEOF?()
@@ -935,6 +935,7 @@ final class NativeUSBBridge: @unchecked Sendable {
     private var activeSession: ActiveSession?
     private var activeSessionID: UInt64 = 0
     private var nextSessionID: UInt64 = 1
+    private let statusWriteLock = NSLock()
     private var lastWrittenStatus: USBLiveStatus = .idle
     private var currentControl: USBControlPayload = .disabled
     private var blockedUntilReplugGeneration: UInt64?
@@ -1090,14 +1091,12 @@ final class NativeUSBBridge: @unchecked Sendable {
     }
 
     private func setRetryBackoff(milliseconds: Int) {
+        lock.withLock { setRetryBackoffLocked(milliseconds: milliseconds) }
+    }
+
+    private func setRetryBackoffLocked(milliseconds: Int) {
         let target = ContinuousClock.now.advanced(by: .milliseconds(milliseconds))
-        lock.lock()
-        if let existing = retryNotBefore, existing > target {
-            // Keep the longer backoff.
-        } else {
-            retryNotBefore = target
-        }
-        lock.unlock()
+        retryNotBefore = max(retryNotBefore ?? target, target)
     }
 
     private func isInRetryBackoff() -> Bool {
@@ -1136,10 +1135,18 @@ final class NativeUSBBridge: @unchecked Sendable {
     }
 
     private func writeStatus(_ status: USBLiveStatus) {
-        lock.lock()
-        lastWrittenStatus = status
-        lock.unlock()
-        try? USBPrivateJSONFile.write(status, to: statusURL)
+        updateStatus { status }
+    }
+
+    private func updateStatus(_ updateLocked: () -> USBLiveStatus?) {
+        statusWriteLock.lock()
+        defer { statusWriteLock.unlock() }
+        let status = lock.withLock {
+            let next = updateLocked()
+            if let next { lastWrittenStatus = next }
+            return next
+        }
+        if let status { try? USBPrivateJSONFile.write(status, to: statusURL) }
     }
 
     private func allocateSessionID() -> UInt64 {
@@ -1440,11 +1447,9 @@ final class NativeUSBBridge: @unchecked Sendable {
                 continue
             case .connected(let matched):
                 if let session = currentActiveSession(), session.handle.isRunning, session.locationId == matched.locationId {
-                    lock.lock()
-                    let shouldRestoreAttached = !session.hasTerminalRuntimeStatus && lastWrittenStatus.state == .guestBusy
-                    lock.unlock()
-                    if shouldRestoreAttached {
-                        writeStatus(USBLiveStatus(state: .attached, detail: nil, deviceName: session.displayName))
+                    updateStatus {
+                        guard !session.hasTerminalRuntimeStatus, lastWrittenStatus.state == .guestBusy else { return nil }
+                        return USBLiveStatus(state: .attached, detail: nil, deviceName: session.displayName)
                     }
                     waitInterruptibly(milliseconds: 250)
                     continue
@@ -1680,33 +1685,31 @@ final class NativeUSBBridge: @unchecked Sendable {
     }
 
     private func handleRuntimeStatusLine(_ line: String, sessionID: UInt64, displayName: String) {
-        lock.lock()
-        let isCurrent = (activeSessionID == sessionID && sessionID != 0)
-        if isCurrent, let session = activeSession, session.id == sessionID {
-            session.hasTerminalRuntimeStatus = true
-        }
-        lock.unlock()
-        guard isCurrent else { return }
+        let status: USBLiveStatus
+        let retryMilliseconds: Int
         if line == "STATUS:DISCONNECTED" {
-            setRetryBackoff(milliseconds: 1500)
-            writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: displayName))
-            return
-        }
-        if line.hasPrefix("STATUS:ERROR:") {
+            status = USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: displayName)
+            retryMilliseconds = 1500
+        } else if line.hasPrefix("STATUS:ERROR:") {
             let msg = String(line.dropFirst("STATUS:ERROR:".count))
-            setRetryBackoff(milliseconds: 2500)
-            writeStatus(USBLiveStatus(state: .error, detail: msg, deviceName: displayName))
-            return
-        }
-        if line == "STATUS:BUSY" {
-            setRetryBackoff(milliseconds: 2000)
-            writeStatus(USBLiveStatus(state: .busy, detail: "The USB device is in use by another Mac app.", deviceName: displayName))
-            return
-        }
-        if line.hasPrefix("STATUS:BLOCKED:") {
+            status = USBLiveStatus(state: .error, detail: msg, deviceName: displayName)
+            retryMilliseconds = 2500
+        } else if line == "STATUS:BUSY" {
+            status = USBLiveStatus(state: .busy, detail: "The USB device is in use by another Mac app.", deviceName: displayName)
+            retryMilliseconds = 2000
+        } else if line.hasPrefix("STATUS:BLOCKED:") {
             let msg = String(line.dropFirst("STATUS:BLOCKED:".count))
-            setRetryBackoff(milliseconds: 2500)
-            writeStatus(USBLiveStatus(state: .blocked, detail: msg, deviceName: displayName))
+            status = USBLiveStatus(state: .blocked, detail: msg, deviceName: displayName)
+            retryMilliseconds = 2500
+        } else {
+            return
+        }
+
+        updateStatus {
+            guard sessionID != 0, activeSessionID == sessionID else { return nil }
+            activeSession?.hasTerminalRuntimeStatus = true
+            setRetryBackoffLocked(milliseconds: retryMilliseconds)
+            return status
         }
     }
 

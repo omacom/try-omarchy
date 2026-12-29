@@ -204,11 +204,16 @@ struct USBPassthroughTests {
         let watcher = USBChildStatusWatcher(readFD: fds[0]) { line in
             collector.append(line)
         }
-        let payload = "STATUS:ERROR:QEMU rejected the USB device.\n"
-        _ = payload.withCString { Darwin.write(fds[1], $0, strlen($0)) }
+        let lines = [
+            "STATUS:ERROR:" + String(repeating: "x", count: 600),
+            "STATUS:ERROR:QEMU rejected the USB device.",
+        ]
+        let payload = lines.joined(separator: "\n")
+        let written = payload.withCString { Darwin.write(fds[1], $0, strlen($0)) }
         Darwin.close(fds[1])
         watcher.drainAndStop(timeoutMilliseconds: 500)
-        #expect(collector.snapshot() == ["STATUS:ERROR:QEMU rejected the USB device."])
+        #expect(written == payload.utf8.count)
+        #expect(collector.snapshot() == lines)
     }
 
     @Test("runtime status ignores stale sessions and pauses after disconnect")
@@ -238,7 +243,9 @@ struct USBPassthroughTests {
         // Current session 2 disconnect sets backoff and writes waitingForDevice.
         bridge.applyRuntimeStatusLineForTesting("STATUS:DISCONNECTED", sessionID: 2, displayName: "New")
         #expect(bridge.isInRetryBackoffForTesting)
-        #expect(USBPrivateJSONFile.read(USBLiveStatus.self, from: statusURL)?.state == .waitingForDevice)
+        bridge.applyRuntimeStatusLineForTesting("STATUS:ERROR:Late failure", sessionID: 1, displayName: "Old")
+        let current = USBPrivateJSONFile.read(USBLiveStatus.self, from: statusURL)
+        #expect(current == USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: "New"))
     }
 
     @Test("guest eject client handles ping, clean eject, busy mount sanitization, and stale replies")
