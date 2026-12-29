@@ -879,11 +879,13 @@ struct FIDOSecurityKeyTests {
         #expect(connects1 == 0)
         #expect(persistCalls >= 2)
 
-        // 3. A restarted supervisor initialized with initiallyAmbiguousLocked refuses to connect even with only one key attached.
+        // 3. A restarted supervisor initialized with initiallyAmbiguousLocked refuses to connect AND still retries persistence when not yet persisted.
         final class RestartState: @unchecked Sendable {
             let lock = NSLock()
             var alive = true
             var connects = 0
+            var persistRetries = 0
+            let retried = DispatchSemaphore(value: 0)
         }
         let restartState = RestartState()
         let restarted = try NativeFIDOSupervisor(
@@ -899,6 +901,14 @@ struct FIDOSecurityKeyTests {
             },
             absentPollMilliseconds: 20,
             initiallyAmbiguousLocked: true,
+            initiallyAmbiguousPersisted: false,
+            onAmbiguousSerial: {
+                restartState.lock.lock()
+                restartState.persistRetries += 1
+                restartState.lock.unlock()
+                restartState.retried.signal()
+                return true
+            },
             openDevice: { _, _, _ in FIDOSimulatedDevice() }
         )
         let done2 = DispatchSemaphore(value: 0)
@@ -906,13 +916,28 @@ struct FIDOSecurityKeyTests {
             do { try restarted.run() } catch { Issue.record("Unexpected supervisor error: \(error)") }
             done2.signal()
         }
-        Thread.sleep(forTimeInterval: 0.08)
+        #expect(restartState.retried.wait(timeout: .now() + .seconds(2)) == .success)
+        Thread.sleep(forTimeInterval: 0.05)
         restartState.lock.lock()
         let connects2 = restartState.connects
+        let retries2 = restartState.persistRetries
         restartState.alive = false
         restartState.lock.unlock()
         restarted.stop()
         #expect(done2.wait(timeout: .now() + .seconds(2)) == .success)
         #expect(connects2 == 0)
+        #expect(retries2 == 1)
+
+        // 4. An unreadable settings directory returns false instead of silently succeeding.
+        let missingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omarchy-fido-unreadable-\(UUID().uuidString)", isDirectory: true)
+        let unreadableSettings = LauncherSettingsFile.vmSettings(
+            legacy: nil,
+            legacyIsWritable: false,
+            adoptsLegacy: { false },
+            root: { missingRoot }
+        )
+        let unreadableStore = SecurityKeyPreferenceStore(storage: unreadableSettings)
+        #expect(!unreadableStore.recordAmbiguousIfMatching(selector))
     }
 }

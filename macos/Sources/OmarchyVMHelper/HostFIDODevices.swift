@@ -589,6 +589,10 @@ struct SecurityKeyPreferenceStore {
     @discardableResult
     func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector) -> Bool {
         guard selector.isSerialSelector else { return true }
+        guard storage.isReadable else {
+            fputs("[fido-bridge] Settings are temporarily unreadable; will retry persisting duplicate-serial lockout.\n", stderr)
+            return false
+        }
         var preference = load()
         guard preference.key?.selector == selector else { return true }
         guard !preference.requiresReselection else { return true }

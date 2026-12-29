@@ -8,6 +8,11 @@ protocol LauncherSettingsStorage: AnyObject {
     /// Set when values are stored but cannot be trusted, so their absence
     /// must not be read as the default.
     var untrustedReason: String? { get }
+    var isReadable: Bool { get }
+}
+
+extension LauncherSettingsStorage {
+    var isReadable: Bool { true }
 }
 
 extension UserDefaults: LauncherSettingsStorage {
@@ -117,6 +122,14 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     /// another identity. Read only: the full app moves them into the files.
     static func fullAppPreferences() -> UserDefaults {
         UserDefaults(suiteName: fullAppPreferencesDomain) ?? .standard
+    }
+
+    var isReadable: Bool {
+        guard let folder = readyFolder(creating: false) else { return legacy != nil }
+        switch try? contents(in: folder) {
+        case .settings?, .absent?: return true
+        case .unreadable?, nil: return false
+        }
     }
 
     func settingData(forKey key: String) -> Data? {

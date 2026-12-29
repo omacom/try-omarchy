@@ -264,6 +264,7 @@ do {
             socketPath: socketPath,
             selector: selector,
             initiallyAmbiguousLocked: sessionLocked || persistedLocked,
+            initiallyAmbiguousPersisted: persistedStore == nil ? sessionLocked : (sessionLocked && persistedLocked),
             onAmbiguousSerial: {
                 let fd = Darwin.open(sessionLockURL.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 let sessionOK: Bool

@@ -575,6 +575,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         socketPath: String,
         selector: FIDODeviceSelector,
         initiallyAmbiguousLocked: Bool = false,
+        initiallyAmbiguousPersisted: Bool = false,
         onAmbiguousSerial: @escaping () -> Bool = { true }
     ) throws {
         guard getuid() != 0,
@@ -593,6 +594,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 return { watcher.stop() }
             },
             initiallyAmbiguousLocked: initiallyAmbiguousLocked,
+            initiallyAmbiguousPersisted: initiallyAmbiguousPersisted,
             onAmbiguousSerial: onAmbiguousSerial,
             openDevice: { expectedRegistryID, received, failed in
                 try HostFIDODevices.open(
@@ -617,6 +619,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         absentPollMilliseconds: Int32 = 2000,
         startWatcher: @escaping WatcherStarter = { _ in {} },
         initiallyAmbiguousLocked: Bool = false,
+        initiallyAmbiguousPersisted: Bool = false,
         onAmbiguousSerial: @escaping () -> Bool = { true },
         openDevice: @escaping AttachmentDeviceOpener
     ) throws {
@@ -631,7 +634,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         self.absentPollMilliseconds = absentPollMilliseconds
         self.startWatcher = startWatcher
         self.ambiguousSerialObserved = initiallyAmbiguousLocked && selector.isSerialSelector
-        self.ambiguousSerialPersisted = self.ambiguousSerialObserved
+        self.ambiguousSerialPersisted = self.ambiguousSerialObserved && initiallyAmbiguousPersisted
         self.onAmbiguousSerial = onAmbiguousSerial
         self.openDevice = openDevice
         let pipe = try makeWakePipe()
