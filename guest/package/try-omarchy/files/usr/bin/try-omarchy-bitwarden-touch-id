@@ -18,6 +18,7 @@ policy_source=${TRY_OMARCHY_BITWARDEN_POLICY_SOURCE:-/usr/share/try-omarchy/com.
 policy_target=${TRY_OMARCHY_BITWARDEN_POLICY_TARGET:-/etc/polkit-1/actions/com.bitwarden.Bitwarden.policy}
 wants_dir=${TRY_OMARCHY_BITWARDEN_WANTS_DIR:-/etc/systemd/system/multi-user.target.wants}
 action_id=com.bitwarden.Bitwarden.unlock
+policy_installed=0
 as_root() {
   if [[ -n ${TRY_OMARCHY_SUDO-sudo} ]]; then
     "${TRY_OMARCHY_SUDO-sudo}" "$@"
@@ -82,6 +83,7 @@ ensure_polkit_policy() {
   fi
   as_root install -d -m 0755 "$(dirname "$policy_target")"
   as_root install -m 0644 "$policy_source" "$policy_target"
+  policy_installed=1
   reload_polkit_for_action
 }
 
@@ -99,9 +101,19 @@ remove_polkit_policy() {
   fi
 }
 
+rollback_installed_policy() {
+  if ((policy_installed)); then
+    policy_installed=0
+    remove_polkit_policy || true
+  fi
+}
+
+trap rollback_installed_policy EXIT
+
 enable_unlock() {
   if enabled; then
     ensure_polkit_policy
+    policy_installed=0
     echo "Touch ID unlock is already enabled for Bitwarden."
     return
   fi
@@ -123,6 +135,7 @@ enable_unlock() {
   confirm "Enable Touch ID unlock for Bitwarden?" || exit 130
   ensure_polkit_policy
   as_root systemctl enable --now "$unit"
+  policy_installed=0
   refresh_menu
   printf '%s\n' \
     "Touch ID unlock is enabled for Bitwarden." \
