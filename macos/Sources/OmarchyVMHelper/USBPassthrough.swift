@@ -20,8 +20,10 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
     var isBuiltIn: Bool = false
     var isNonRemovable: Bool = false
     var hasFIDOInterface: Bool = false
+    var hasMassStorage: Bool = false
     var isBlockedVMDisk: Bool = false
     var isBlockedBootDisk: Bool = false
+    var isBlockedLookupFailure: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case vendorId, productId, name, locationId, serialNumber, expectsNoSerial
@@ -38,8 +40,10 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         isBuiltIn: Bool = false,
         isNonRemovable: Bool = false,
         hasFIDOInterface: Bool = false,
+        hasMassStorage: Bool = false,
         isBlockedVMDisk: Bool = false,
-        isBlockedBootDisk: Bool = false
+        isBlockedBootDisk: Bool = false,
+        isBlockedLookupFailure: Bool = false
     ) {
         self.vendorId = vendorId
         self.productId = productId
@@ -51,8 +55,10 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         self.isBuiltIn = isBuiltIn
         self.isNonRemovable = isNonRemovable
         self.hasFIDOInterface = hasFIDOInterface
+        self.hasMassStorage = hasMassStorage
         self.isBlockedVMDisk = isBlockedVMDisk
         self.isBlockedBootDisk = isBlockedBootDisk
+        self.isBlockedLookupFailure = isBlockedLookupFailure
     }
 
     init(from decoder: Decoder) throws {
@@ -133,38 +139,37 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         vendorId == other.vendorId && productId == other.productId
     }
 
-    /// Matches a saved selection (`other`) against this connected device (or vice
-    /// versa). Serial-pinned selections survive moving ports; newly saved
-    /// serial-less selections require the connected device to also lack a valid
-    /// serial; legacy port-only records (no `serialNumber`, `expectsNoSerial == false`)
+    /// Strict physical match for live connected devices in the picker:
+    /// requires exact VID, PID, port location, and valid serial equality
+    /// (never falls back to legacy port-only matching).
+    func matchesExactPhysicalDevice(_ other: USBDeviceIdentity) -> Bool {
+        matches(other)
+            && locationId == other.locationId
+            && Self.validSerial(serialNumber) == Self.validSerial(other.serialNumber)
+    }
+
+    /// Returns true when this connected device satisfies a saved selection (`saved`).
+    /// Serial-only selections follow across ports; port-pinned selections with a
+    /// serial require both the same port and exact serial; newly saved serial-less
+    /// selections (`saved.expectsNoSerial`) require the same port and no valid serial;
+    /// legacy pre-upgrade port-only records (no `serialNumber`, `expectsNoSerial == false`)
     /// match by exact VID/PID/location so existing saved devices keep working.
-    func matchesSelection(_ other: USBDeviceIdentity) -> Bool {
-        guard matches(other) else { return false }
-        let lhsSerial = Self.validSerial(serialNumber)
-        let rhsSerial = Self.validSerial(other.serialNumber)
-        if let rhsSerial, other.locationId == nil {
-            return lhsSerial == rhsSerial
+    func matchesSavedSelection(_ saved: USBDeviceIdentity) -> Bool {
+        guard matches(saved) else { return false }
+        let connectedSerial = Self.validSerial(serialNumber)
+        let savedSerial = Self.validSerial(saved.serialNumber)
+        if let savedSerial, saved.locationId == nil {
+            return connectedSerial == savedSerial
         }
-        if let lhsSerial, locationId == nil {
-            return lhsSerial == rhsSerial
+        guard locationId == saved.locationId else { return false }
+        if let savedSerial {
+            return connectedSerial == savedSerial
         }
-        guard locationId == other.locationId else { return false }
-        if lhsSerial != nil && rhsSerial != nil {
-            return lhsSerial == rhsSerial
+        if saved.expectsNoSerial {
+            return connectedSerial == nil
         }
-        if other.expectsNoSerial {
-            return lhsSerial == nil
-        }
-        if expectsNoSerial {
-            return rhsSerial == nil
-        }
-        if other.locationId != nil && rhsSerial == nil {
-            return true
-        }
-        if locationId != nil && lhsSerial == nil {
-            return true
-        }
-        return lhsSerial == rhsSerial
+        // Legacy pre-upgrade port-only saved record without serial metadata.
+        return saved.locationId != nil
     }
 
     /// Builds the saved identity to persist when the user chooses this device.
@@ -249,6 +254,11 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
     }
 }
 
+enum USBBackingLookupResult: Equatable {
+    case resolved(Set<Int>)
+    case failed
+}
+
 enum USBSafetyPolicy {
     static let hubDeviceClass = 9
 
@@ -262,6 +272,9 @@ enum USBSafetyPolicy {
         if device.isNonRemovable {
             return "Non-removable Mac devices cannot be shared with Omarchy."
         }
+        if device.isBlockedLookupFailure {
+            return "Could not verify protected Mac or VM disks — cannot be shared."
+        }
         if device.isBlockedBootDisk {
             return "Contains macOS — cannot be shared."
         }
@@ -271,17 +284,17 @@ enum USBSafetyPolicy {
         return nil
     }
 
-    static func backingUSBLocations(forPath path: String) -> Set<Int> {
-        guard !path.isEmpty else { return [] }
+    static func backingUSBLocations(forPath path: String) -> USBBackingLookupResult {
+        guard !path.isEmpty else { return .failed }
         var fs = statfs()
-        guard statfs(path, &fs) == 0 else { return [] }
+        guard statfs(path, &fs) == 0 else { return .failed }
         let mntFrom = withUnsafePointer(to: fs.f_mntfromname) {
             $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
         }
-        guard mntFrom.hasPrefix("/dev/") else { return [] }
+        guard mntFrom.hasPrefix("/dev/") else { return .resolved([]) }
         let bsdName = String(mntFrom.dropFirst(5))
         guard !bsdName.isEmpty,
-              let session = DASessionCreate(kCFAllocatorDefault) else { return [] }
+              let session = DASessionCreate(kCFAllocatorDefault) else { return .failed }
         var disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName)
         if disk == nil,
            let lastS = bsdName.lastIndex(of: "s"),
@@ -289,22 +302,19 @@ enum USBSafetyPolicy {
            bsdName[bsdName.index(after: lastS)...].allSatisfy(\.isNumber) {
             disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, String(bsdName[..<lastS]))
         }
-        guard let disk else { return [] }
+        guard let disk else { return .failed }
         let media = DADiskCopyIOMedia(disk)
-        guard media != IO_OBJECT_NULL else { return [] }
+        guard media != IO_OBJECT_NULL else { return .failed }
         defer { IOObjectRelease(media) }
         return ancestorUSBLocations(of: media)
     }
 
-    static func backingUSBLocationID(forPath path: String) -> Int? {
-        backingUSBLocations(forPath: path).first
-    }
-
     /// Walks all parents in `kIOServicePlane` (BFS) so multi-store APFS
-    /// containers identify every backing USB disk.
-    private static func ancestorUSBLocations(of entry: io_registry_entry_t) -> Set<Int> {
+    /// containers identify every backing USB disk; fails closed on traversal error.
+    private static func ancestorUSBLocations(of entry: io_registry_entry_t) -> USBBackingLookupResult {
         let rootEntry = IORegistryGetRootEntry(kIOMainPortDefault)
-        defer { if rootEntry != IO_OBJECT_NULL { IOObjectRelease(rootEntry) } }
+        guard rootEntry != IO_OBJECT_NULL else { return .failed }
+        defer { IOObjectRelease(rootEntry) }
         var queue: [(io_registry_entry_t, Int)] = []
         var visited: Set<UInt64> = []
         var locations: Set<Int> = []
@@ -315,31 +325,40 @@ enum USBSafetyPolicy {
             visited.insert(startID)
         }
         var index = 0
-        while index < queue.count {
+        var ok = true
+        while index < queue.count, ok {
             let (current, depth) = queue[index]
             index += 1
             if IOObjectConformsTo(current, "IOUSBHostDevice") != 0 {
                 if let prop = IORegistryEntryCreateCFProperty(current, "locationID" as CFString, kCFAllocatorDefault, 0),
-                   let number = prop.takeRetainedValue() as? NSNumber {
-                    let value = Int(number.uint32Value)
-                    if value > 0 { locations.insert(value) }
+                   let number = prop.takeRetainedValue() as? NSNumber,
+                   number.uint32Value > 0 {
+                    locations.insert(Int(number.uint32Value))
+                } else {
+                    ok = false
                 }
                 IOObjectRelease(current)
                 continue
             }
-            if rootEntry != IO_OBJECT_NULL && IOObjectIsEqualTo(current, rootEntry) != 0 {
+            if IOObjectIsEqualTo(current, rootEntry) != 0 {
                 IOObjectRelease(current)
                 continue
             }
             guard depth < 64 else {
                 IOObjectRelease(current)
-                continue
+                ok = false
+                break
             }
             var parents: io_iterator_t = IO_OBJECT_NULL
             let kr = IORegistryEntryGetParentIterator(current, kIOServicePlane, &parents)
             IOObjectRelease(current)
-            guard kr == KERN_SUCCESS, parents != IO_OBJECT_NULL else { continue }
+            guard kr == KERN_SUCCESS, parents != IO_OBJECT_NULL else {
+                ok = false
+                break
+            }
+            var sawParent = false
             while case let parent = IOIteratorNext(parents), parent != IO_OBJECT_NULL {
+                sawParent = true
                 var pid: UInt64 = 0
                 if IORegistryEntryGetRegistryEntryID(parent, &pid) == KERN_SUCCESS {
                     if !visited.insert(pid).inserted {
@@ -351,11 +370,20 @@ enum USBSafetyPolicy {
                     queue.append((parent, depth + 1))
                 } else {
                     IOObjectRelease(parent)
+                    ok = false
+                    break
                 }
+            }
+            if IOIteratorIsValid(parents) == 0 || !sawParent {
+                ok = false
             }
             IOObjectRelease(parents)
         }
-        return locations
+        while index < queue.count {
+            IOObjectRelease(queue[index].0)
+            index += 1
+        }
+        return ok ? .resolved(locations) : .failed
     }
 }
 
@@ -544,59 +572,103 @@ final class USBDeviceSessionStore {
     }
 }
 
+enum USBDeviceEnumerationResult: Equatable {
+    case devices([USBDeviceIdentity])
+    case failed
+}
+
 enum HostUSBDevices {
     static let hubDeviceClass = USBSafetyPolicy.hubDeviceClass
 
     static func connected(vmStoragePath: String? = nil) -> [USBDeviceIdentity] {
-        let bootLocations = USBSafetyPolicy.backingUSBLocations(forPath: "/")
-        let vmLocations = vmStoragePath.map { USBSafetyPolicy.backingUSBLocations(forPath: $0) } ?? []
+        switch enumerate(vmStoragePath: vmStoragePath) {
+        case .devices(let list): return list
+        case .failed: return []
+        }
+    }
+
+    static func enumerate(vmStoragePath: String? = nil) -> USBDeviceEnumerationResult {
+        let bootLookup = USBSafetyPolicy.backingUSBLocations(forPath: "/")
+        let vmLookup: USBBackingLookupResult = vmStoragePath.flatMap { !$0.isEmpty ? $0 : nil }
+            .map { USBSafetyPolicy.backingUSBLocations(forPath: $0) } ?? .resolved([])
+        let lookupFailed: Bool
+        let bootLocations: Set<Int>
+        let vmLocations: Set<Int>
+        switch (bootLookup, vmLookup) {
+        case (.resolved(let boot), .resolved(let vm)):
+            lookupFailed = false
+            bootLocations = boot
+            vmLocations = vm
+        default:
+            lookupFailed = true
+            bootLocations = []
+            vmLocations = []
+        }
         let fidoLocations = connectedFIDOLocations()
-        guard let matching = IOServiceMatching("IOUSBHostDevice") else { return [] }
+        guard let matching = IOServiceMatching("IOUSBHostDevice") else { return .failed }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
-            return []
+            return .failed
         }
         defer { IOObjectRelease(iterator) }
 
         var devices: [USBDeviceIdentity] = []
-        while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            var unmanaged: Unmanaged<CFMutableDictionary>?
-            guard IORegistryEntryCreateCFProperties(service, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-                  let properties = unmanaged?.takeRetainedValue() as? [String: Any],
-                  let vendorId = (properties["idVendor"] as? NSNumber)?.intValue,
-                  let productId = (properties["idProduct"] as? NSNumber)?.intValue else {
-                continue
-            }
-            let deviceClass = (properties["bDeviceClass"] as? NSNumber)?.intValue
-            if deviceClass == hubDeviceClass { continue }
-            let isBuiltIn = isTruthy(properties["Built-In"]) || isTruthy(properties["BuiltIn"])
-            let isNonRemovable = isTruthy(properties["non-removable"]) || isTruthy(properties["NonRemovable"])
-            if isBuiltIn || isNonRemovable { continue }
+        var enumerationFailed = false
+        for attempt in 0..<3 {
+            devices.removeAll(keepingCapacity: true)
+            enumerationFailed = false
+            while case let service = IOIteratorNext(iterator), service != 0 {
+                defer { IOObjectRelease(service) }
+                var unmanaged: Unmanaged<CFMutableDictionary>?
+                guard IORegistryEntryCreateCFProperties(service, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                      let properties = unmanaged?.takeRetainedValue() as? [String: Any] else {
+                    enumerationFailed = true
+                    continue
+                }
+                guard let vendorId = (properties["idVendor"] as? NSNumber)?.intValue,
+                      let productId = (properties["idProduct"] as? NSNumber)?.intValue else {
+                    continue
+                }
+                let deviceClass = (properties["bDeviceClass"] as? NSNumber)?.intValue
+                if deviceClass == hubDeviceClass { continue }
+                let isBuiltIn = isTruthy(properties["Built-In"]) || isTruthy(properties["BuiltIn"])
+                let isNonRemovable = isTruthy(properties["non-removable"]) || isTruthy(properties["NonRemovable"])
+                if isBuiltIn || isNonRemovable { continue }
 
-            let locationId = (properties["locationID"] as? NSNumber).map { Int($0.uint32Value) }
-            let name = (properties["USB Product Name"] as? String)
-                ?? (properties["kUSBProductString"] as? String)
-                ?? ""
-            let serial = (properties["USB Serial Number"] as? String)
-                ?? (properties["kUSBSerialNumberString"] as? String)
-            let device = USBDeviceIdentity(
-                vendorId: vendorId,
-                productId: productId,
-                name: name,
-                locationId: locationId,
-                serialNumber: serial,
-                deviceClass: deviceClass,
-                isBuiltIn: isBuiltIn,
-                isNonRemovable: isNonRemovable,
-                hasFIDOInterface: locationId.map { fidoLocations.contains($0) } ?? false,
-                isBlockedVMDisk: locationId.map { vmLocations.contains($0) } ?? false,
-                isBlockedBootDisk: locationId.map { bootLocations.contains($0) } ?? false
-            )
-            guard USBPassthroughPolicy.isValid(device) else { continue }
-            devices.append(device)
+                let locationId = (properties["locationID"] as? NSNumber).map { Int($0.uint32Value) }
+                let name = (properties["USB Product Name"] as? String)
+                    ?? (properties["kUSBProductString"] as? String)
+                    ?? ""
+                let serial = (properties["USB Serial Number"] as? String)
+                    ?? (properties["kUSBSerialNumberString"] as? String)
+                let hasStorage = deviceClass == 8 || hasMassStorageDescendant(service)
+                let device = USBDeviceIdentity(
+                    vendorId: vendorId,
+                    productId: productId,
+                    name: name,
+                    locationId: locationId,
+                    serialNumber: serial,
+                    deviceClass: deviceClass,
+                    isBuiltIn: isBuiltIn,
+                    isNonRemovable: isNonRemovable,
+                    hasFIDOInterface: locationId.map { fidoLocations.contains($0) } ?? false,
+                    hasMassStorage: hasStorage,
+                    isBlockedVMDisk: locationId.map { vmLocations.contains($0) } ?? false,
+                    isBlockedBootDisk: locationId.map { bootLocations.contains($0) } ?? false,
+                    isBlockedLookupFailure: lookupFailed
+                )
+                guard USBPassthroughPolicy.isValid(device) else { continue }
+                devices.append(device)
+            }
+            if IOIteratorIsValid(iterator) != 0 { break }
+            if attempt == 2 {
+                enumerationFailed = true
+            } else {
+                IOIteratorReset(iterator)
+            }
         }
-        return devices.sorted {
+        guard !enumerationFailed else { return .failed }
+        devices.sort {
             if $0.name != $1.name {
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
@@ -605,6 +677,102 @@ enum HostUSBDevices {
             }
             return ($0.locationId ?? 0) < ($1.locationId ?? 0)
         }
+        return .devices(devices)
+    }
+
+    private static func hasMassStorageDescendant(_ deviceService: io_registry_entry_t) -> Bool {
+        var queue: [(io_registry_entry_t, Int)] = []
+        var visited: Set<UInt64> = []
+        IOObjectRetain(deviceService)
+        queue.append((deviceService, 0))
+        var startID: UInt64 = 0
+        if IORegistryEntryGetRegistryEntryID(deviceService, &startID) == KERN_SUCCESS {
+            visited.insert(startID)
+        }
+        var found = false
+        var inspectionFailed = false
+        var index = 0
+        while index < queue.count, !found, !inspectionFailed {
+            let (current, depth) = queue[index]
+            index += 1
+            if depth > 0 {
+                if IOObjectConformsTo(current, "IOMedia") != 0
+                    || IOObjectConformsTo(current, "IOStorage") != 0
+                    || IOObjectConformsTo(current, "IOUSBMassStorageInterfaceNub") != 0 {
+                    found = true
+                    IOObjectRelease(current)
+                    break
+                }
+                if IOObjectConformsTo(current, "IOUSBHostInterface") != 0 {
+                    if let prop = IORegistryEntryCreateCFProperty(current, "bInterfaceClass" as CFString, kCFAllocatorDefault, 0),
+                       let number = prop.takeRetainedValue() as? NSNumber {
+                        if number.intValue == 8 {
+                            found = true
+                            IOObjectRelease(current)
+                            break
+                        }
+                    } else {
+                        inspectionFailed = true
+                        IOObjectRelease(current)
+                        break
+                    }
+                }
+            }
+            var children: io_iterator_t = IO_OBJECT_NULL
+            let kr = IORegistryEntryGetChildIterator(current, kIOServicePlane, &children)
+            IOObjectRelease(current)
+            guard kr == KERN_SUCCESS, children != IO_OBJECT_NULL else {
+                inspectionFailed = true
+                break
+            }
+            var batch: [io_registry_entry_t] = []
+            var iteratorValid = false
+            for attempt in 0..<3 {
+                for entry in batch { IOObjectRelease(entry) }
+                batch.removeAll(keepingCapacity: true)
+                while case let child = IOIteratorNext(children), child != IO_OBJECT_NULL {
+                    batch.append(child)
+                }
+                if IOIteratorIsValid(children) != 0 {
+                    iteratorValid = true
+                    break
+                }
+                if attempt < 2 { IOIteratorReset(children) }
+            }
+            IOObjectRelease(children)
+            if !iteratorValid {
+                for entry in batch { IOObjectRelease(entry) }
+                inspectionFailed = true
+                break
+            }
+            if depth >= 6 && !batch.isEmpty {
+                for entry in batch { IOObjectRelease(entry) }
+                inspectionFailed = true
+                break
+            }
+            for child in batch {
+                var cid: UInt64 = 0
+                if IORegistryEntryGetRegistryEntryID(child, &cid) == KERN_SUCCESS {
+                    if !visited.insert(cid).inserted {
+                        IOObjectRelease(child)
+                        continue
+                    }
+                }
+                if queue.count < 128 {
+                    queue.append((child, depth + 1))
+                } else {
+                    IOObjectRelease(child)
+                    inspectionFailed = true
+                }
+            }
+        }
+        while index < queue.count {
+            IOObjectRelease(queue[index].0)
+            index += 1
+        }
+        // Fail safe: if IOKit child inspection was incomplete or invalidated,
+        // treat as potential storage so guest eject is required.
+        return found || inspectionFailed
     }
 
     private static func isTruthy(_ value: Any?) -> Bool {
@@ -805,7 +973,7 @@ enum USBPassthroughPolicy {
 
     static func match(_ saved: USBDeviceIdentity, from connected: [USBDeviceIdentity]) -> USBDeviceMatchStatus {
         guard hasSafeSelector(saved) else { return .unsafeLocation }
-        let matches = connected.filter { $0.matchesSelection(saved) }
+        let matches = connected.filter { $0.matchesSavedSelection(saved) }
         if matches.isEmpty { return .absent }
         if matches.count > 1 { return .ambiguous }
         if let reason = matches[0].blockReason { return .blocked(reason) }
@@ -864,6 +1032,7 @@ struct USBLiveStatus: Equatable, Codable {
         case attached
         case needsHelper
         case volumeBusy
+        case guestBusy
         case blocked
         case ambiguous
         case busy

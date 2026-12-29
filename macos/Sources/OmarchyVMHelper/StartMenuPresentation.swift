@@ -300,6 +300,17 @@ enum StartMenuPresentation {
                 actionsEnabled: true
             )
         }
+        if let live = state.liveStatus, live.state == .guestBusy {
+            let warning = live.detail ?? "Close open files or eject this drive inside Omarchy before disconnecting."
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(warning)",
+                compactDetailLines: ["Mac device: \(device.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: state.isEnabled ? "Turn Off" : (state.requiresReselection ? nil : "Turn On"),
+                actionsEnabled: true
+            )
+        }
         if !state.isEnabled {
             return StartMenuUSBDevicePresentation(
                 detail: "Mac device: \(device.selectionName). In Omarchy: Off.",
@@ -367,7 +378,7 @@ enum StartMenuPresentation {
                     toggleActionTitle: "Turn Off",
                     actionsEnabled: true
                 )
-            case .volumeBusy, .blocked, .ambiguous, .busy, .error:
+            case .volumeBusy, .guestBusy, .blocked, .ambiguous, .busy, .error:
                 let warning = live.detail ?? "Could not attach this USB device."
                 return StartMenuUSBDevicePresentation(
                     detail: "Mac device: \(device.selectionName). \(warning)",

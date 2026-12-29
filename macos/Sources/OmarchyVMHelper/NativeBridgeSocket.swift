@@ -38,6 +38,10 @@ enum NativeBridgeSocket {
         }
         let socketDescriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard socketDescriptor >= 0 else { throw HelperError.io("cannot create \(label) socket") }
+        guard fcntl(socketDescriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+            Darwin.close(socketDescriptor)
+            throw HelperError.io("cannot configure \(label) socket")
+        }
         var noSignal: Int32 = 1
         guard withUnsafePointer(to: &noSignal, {
             setsockopt(socketDescriptor, SOL_SOCKET, SO_NOSIGPIPE, $0, socklen_t(MemoryLayout<Int32>.size))

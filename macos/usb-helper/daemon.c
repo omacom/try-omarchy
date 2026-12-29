@@ -120,8 +120,9 @@ static void stop_active_session(void) {
         kill(session_pid, SIGTERM);
         int status = 0;
         bool exited = false;
-        // Allow up to 11 s so libusb Darwin's 10 s re-enumeration completes cleanly.
-        for (int attempt = 0; attempt < 110; ++attempt) {
+        // Allow up to 18 s so bounded 12 s volume rollback or libusb Darwin's
+        // 10 s re-enumeration completes cleanly before SIGKILL.
+        for (int attempt = 0; attempt < 180; ++attempt) {
             pid_t done = waitpid(session_pid, &status, WNOHANG);
             if (done == session_pid || (done < 0 && errno == ECHILD)) {
                 exited = true;
@@ -188,6 +189,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     const char *app_text = xpc_dictionary_get_string(request, "app");
     const char *vm_root = xpc_dictionary_get_string(request, "vm_root");
     const char *serial_spec = xpc_dictionary_get_string(request, "serial");
+    const char *allow_storage = xpc_dictionary_get_string(request, "allow_storage");
     int64_t owner = xpc_dictionary_get_int64(request, "owner");
     int64_t qemu = xpc_dictionary_get_int64(request, "qemu");
 
@@ -196,7 +198,8 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
         !parse_hex_u32(vid_text, &vid) || !parse_hex_u32(pid_text, &pid) || !parse_hex_u32(loc_text, &location) ||
         !usb_validate_device_ids(vid, pid, location) ||
         owner <= 1 || owner > INT_MAX || qemu <= 1 || qemu > INT_MAX ||
-        !valid_vm_root(vm_root, uid)) {
+        !valid_vm_root(vm_root, uid) ||
+        (allow_storage && strcmp(allow_storage, "0") != 0 && strcmp(allow_storage, "1") != 0)) {
         return "Invalid USB passthrough request.";
     }
     if (serial_spec && *serial_spec && strcmp(serial_spec, "none") != 0) {
@@ -308,7 +311,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     snprintf(owner_arg, sizeof(owner_arg), "%lld", owner);
     snprintf(qemu_arg, sizeof(qemu_arg), "%lld", qemu);
 
-    char *args[22];
+    char *args[24];
     int argc = 0;
     args[argc++] = executable;
     args[argc++] = "--fd"; args[argc++] = "3";
@@ -319,6 +322,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     args[argc++] = "--owner-pid"; args[argc++] = owner_arg;
     args[argc++] = "--qemu-pid"; args[argc++] = qemu_arg;
     args[argc++] = "--detach"; args[argc++] = "1";
+    args[argc++] = "--allow-storage"; args[argc++] = (char *)(allow_storage ? allow_storage : "1");
     if (serial_spec && *serial_spec) {
         args[argc++] = "--serial";
         args[argc++] = (char *)serial_spec;

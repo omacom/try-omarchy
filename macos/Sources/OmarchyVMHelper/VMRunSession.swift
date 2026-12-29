@@ -387,9 +387,19 @@ final class VMRunSession {
     }
 
     /// `willSleepNotification` observers may delay host sleep while they run.
-    /// Keep this synchronous so QEMU acknowledges `stop` before macOS freezes
-    /// the Hypervisor.framework process.
+    /// Ask the USB bridge to flush and unmount any attached guest storage FIRST
+    /// while Linux vCPUs are still running, then synchronously pause the VM so
+    /// QEMU acknowledges `stop` before macOS freezes Hypervisor.framework.
     private func prepareForHostSleep() {
+        if isRunning, !lifecycle.isTerminating, let qmpSocketPath {
+            let sleepSocket = URL(fileURLWithPath: qmpSocketPath)
+                .deletingLastPathComponent()
+                .appendingPathComponent(USBSleepCoordinator.socketName)
+                .path
+            if !USBSleepCoordinator.notifySleep(socketPath: sleepSocket, timeoutSeconds: 22) {
+                fputs("omarchy-vm-helper: USB bridge did not confirm sleep handoff before pausing the VM\n", stderr)
+            }
+        }
         do {
             try hostSleepCoordinator.prepareForHostSleep(vmIsRunning: isRunning, isStopping: lifecycle.isTerminating)
         } catch {
@@ -401,6 +411,13 @@ final class VMRunSession {
         do {
             try hostSleepCoordinator.resumeAfterHostWake(vmIsRunning: isRunning, isStopping: lifecycle.isTerminating)
             hostSleepCoordinator.cancelWakeRetry()
+            if let qmpSocketPath {
+                let sleepSocket = URL(fileURLWithPath: qmpSocketPath)
+                    .deletingLastPathComponent()
+                    .appendingPathComponent(USBSleepCoordinator.socketName)
+                    .path
+                USBSleepCoordinator.notifyWake(socketPath: sleepSocket, timeoutSeconds: 2)
+            }
         } catch {
             fputs("omarchy-vm-helper: could not resume the VM after host wake: \(error.localizedDescription)\n", stderr)
             guard !(error is VMHostSleepControlError),

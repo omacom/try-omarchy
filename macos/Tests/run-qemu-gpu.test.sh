@@ -226,6 +226,7 @@ done
 assert_contains "$output" "-device qemu-xhci,id=omarchy-usb,streams=off"
 assert_contains "$output" "-device usb-kbd,bus=omarchy-usb.0,id=omarchy-boot-keyboard"
 assert_contains "$output" "-device usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev"
+assert_contains "$output" "nr=12,chardev=omarchy-usb-eject,name=dev.tryomarchy.usb"
 assert_not_contains "$output" "usb-host"
 # Unset keeps the app's defaults: brightness, Mission Control, Spotlight,
 # Dictation, Do Not Disturb.
@@ -476,6 +477,7 @@ output=$(launch --reset-storage)
 launch_env=(OMARCHY_QEMU_GPU_USB_DEVICE=vid=05ac,pid=12a8,location=0x01210000)
 output=$(launch)
 assert_contains "$output" "-device usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev"
+assert_contains "$output" "nr=12,chardev=omarchy-usb-eject,name=dev.tryomarchy.usb"
 assert_not_contains "$output" "usb-host"
 launch_env=(OMARCHY_QEMU_GPU_USB_DEVICE=vid=05ac,pid=12a8,location=0x01000000 OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
 output=$(launch) && fail "an invalid USB device selector launched"
@@ -491,6 +493,7 @@ output=$(launch)
 assert_contains "$output" "-device qemu-xhci,id=omarchy-usb,streams=off"
 assert_contains "$output" "-device usb-host,bus=omarchy-usb.0,id=omarchy-usb-host,vendorid=0x05ac,productid=0x12a8,hostbus=1,hostport=2.1"
 assert_not_contains "$output" "usb-redir"
+assert_not_contains "$output" "dev.tryomarchy.usb"
 write_qemu ''
 output=$(launch) && fail "a QEMU without exact USB bus matching was accepted"
 assert_contains "$output" "exact USB bus matching"
@@ -621,6 +624,7 @@ assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy
 assert_contains "$output" "socket,id=omarchy-fido-bridge,path="
 assert_not_contains "$output" "usb-host"
 assert_not_contains "$output" "usb-redir"
+assert_not_contains "$output" "dev.tryomarchy.usb"
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050)
 output=$(launch) && fail "FIDO and whole-device capture were enabled together"
 assert_contains "$output" "choose FIDO forwarding"
@@ -849,7 +853,7 @@ exec python3 - "\$sock_dir" <<'PY'
 import os, signal, socket, sys, time
 sock_dir = sys.argv[1]
 sockets = []
-for name in ("qmp.sock", "guest.sock", "settings.sock", "usb-redir.sock"):
+for name in ("qmp.sock", "guest.sock", "settings.sock", "usb-redir.sock", "usb-eject.sock"):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(os.path.join(sock_dir, name))
     s.listen(1)

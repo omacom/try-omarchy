@@ -1,0 +1,594 @@
+#!/usr/bin/python3 -I
+"""Cleanly flush and unmount passed-through Mac USB storage before host detach.
+
+Listens on the root-only virtio-serial port dev.tryomarchy.usb for newline-
+delimited JSON commands from NativeUSBBridge on the Mac host:
+
+  {"id": 1, "op": "ping"}
+      -> {"id": 1, "status": "ready", "version": 1}
+
+  {"id": 2, "op": "eject", "vid": 1921, "pid": 21889, "serial": "..."}
+      -> {"id": 2, "status": "ok"}
+      -> {"id": 2, "status": "busy", "mount": "/run/media/..."}
+      -> {"id": 2, "status": "error", "detail": "..."}
+"""
+
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+PORT = Path(os.environ.get("TRY_OMARCHY_USB_PORT", "/dev/virtio-ports/dev.tryomarchy.usb"))
+SYS_USB_ROOT = Path(os.environ.get("TRY_OMARCHY_SYS_USB_ROOT", "/sys/bus/usb/devices"))
+SYS_BLOCK_ROOT = Path(os.environ.get("TRY_OMARCHY_SYS_BLOCK_ROOT", "/sys/class/block"))
+MOUNTINFO_PATH = Path(os.environ.get("TRY_OMARCHY_MOUNTINFO", "/proc/self/mountinfo"))
+SWAPS_PATH = Path(os.environ.get("TRY_OMARCHY_SWAPS", "/proc/swaps"))
+PROC_ROOT = Path(os.environ.get("TRY_OMARCHY_PROC_ROOT", "/proc"))
+DEV_ROOT = Path(os.environ.get("TRY_OMARCHY_DEV_ROOT", "/dev"))
+PROTOCOL_VERSION = 1
+MAX_LINE_BYTES = 4096
+MAX_UNMOUNT_ROUNDS = 64
+OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+class InspectionError(Exception):
+    pass
+
+
+def unescape_mountinfo(text):
+    return OCTAL_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), text)
+
+
+def sanitize_text(text, limit=160):
+    cleaned = "".join(ch if 0x20 <= ord(ch) != 0x7F else " " for ch in str(text))
+    return cleaned.strip()[:limit]
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def parse_dev_number(path):
+    raw = read_text(path)
+    if not raw or ":" not in raw:
+        return None
+    parts = raw.split(":", 1)
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def find_usb_device_dirs(vid, pid, serial=None, *, sys_usb_root=None):
+    root = Path(sys_usb_root) if sys_usb_root is not None else SYS_USB_ROOT
+    try:
+        entries = sorted(root.iterdir())
+    except OSError as exc:
+        raise InspectionError(f"cannot read USB sysfs directory: {exc}") from exc
+
+    vid_pid_matches = []
+    exact_matches = []
+    for entry in entries:
+        name = entry.name
+        if ":" in name or name.startswith("usb") or not entry.is_dir():
+            continue
+        vid_path = entry / "idVendor"
+        pid_path = entry / "idProduct"
+        try:
+            has_vid = vid_path.exists()
+            has_pid = pid_path.exists()
+        except OSError as exc:
+            raise InspectionError(f"cannot inspect USB sysfs entry {name}: {exc}") from exc
+        if not has_vid and not has_pid:
+            continue
+        raw_vid = read_text(vid_path)
+        raw_pid = read_text(pid_path)
+        if raw_vid is None or raw_pid is None:
+            raise InspectionError(f"cannot read USB device IDs for {name}")
+        try:
+            dev_vid = int(raw_vid, 16)
+            dev_pid = int(raw_pid, 16)
+        except ValueError as exc:
+            raise InspectionError(f"invalid USB device IDs for {name}") from exc
+        if dev_vid != vid or dev_pid != pid:
+            continue
+        vid_pid_matches.append(entry)
+        if serial:
+            dev_serial = read_text(entry / "serial")
+            if dev_serial != serial:
+                continue
+        exact_matches.append(entry)
+
+    if serial and vid_pid_matches and not exact_matches:
+        raise InspectionError("matching USB device serial could not be verified")
+    return exact_matches
+
+
+def collect_block_devices(usb_dirs, *, sys_block_root=None):
+    block_root = Path(sys_block_root) if sys_block_root is not None else SYS_BLOCK_ROOT
+    whole_disks = []
+    whole_seen = set()
+    block_names = []
+    block_seen = set()
+    dev_numbers = {}
+    delete_paths = {}
+
+    def record_block(name, directory):
+        dev_num = parse_dev_number(directory / "dev")
+        if dev_num is None:
+            raise InspectionError(f"cannot read device number for block device {name}")
+        if name not in block_seen:
+            block_seen.add(name)
+            block_names.append(name)
+        dev_numbers[dev_num] = name
+
+    for usb_dir in usb_dirs:
+        base_depth = len(usb_dir.parts)
+        walk_errors = []
+
+        def on_walk_error(exc):
+            walk_errors.append(exc)
+
+        for current, dirs, _ in os.walk(usb_dir, followlinks=False, onerror=on_walk_error):
+            current_path = Path(current)
+            if len(current_path.parts) - base_depth > 8:
+                raise InspectionError("USB sysfs tree exceeded inspection depth limit")
+            if current_path.name != "block":
+                continue
+            for disk_name in sorted(dirs):
+                disk_dir = current_path / disk_name
+                if disk_name not in whole_seen:
+                    whole_seen.add(disk_name)
+                    whole_disks.append(disk_name)
+                record_block(disk_name, disk_dir)
+                for candidate in (current_path.parent / "delete", block_root / disk_name / "device/delete"):
+                    if candidate.is_file():
+                        delete_paths[disk_name] = candidate
+                        break
+                try:
+                    children = sorted(disk_dir.iterdir())
+                except OSError as exc:
+                    raise InspectionError(f"cannot list partitions for {disk_name}: {exc}") from exc
+                for child in children:
+                    if child.is_dir() and (child / "dev").exists():
+                        record_block(child.name, child)
+            dirs[:] = []
+        if walk_errors:
+            raise InspectionError(f"cannot inspect USB sysfs tree: {walk_errors[0]}")
+
+    holders = []
+    holder_seen = set()
+    queue = list(block_names)
+    idx = 0
+    while idx < len(queue):
+        name = queue[idx]
+        idx += 1
+        holders_dir = block_root / name / "holders"
+        if not holders_dir.is_dir():
+            raise InspectionError(f"cannot inspect block holders for {name}")
+        try:
+            entries = sorted(holders_dir.iterdir())
+        except OSError as exc:
+            raise InspectionError(f"cannot list block holders for {name}: {exc}") from exc
+        for entry in entries:
+            holder_name = entry.name
+            if holder_name not in holder_seen:
+                holder_seen.add(holder_name)
+                holders.append(holder_name)
+            holder_sys = block_root / holder_name
+            if holder_name not in block_seen:
+                record_block(holder_name, holder_sys)
+                queue.append(holder_name)
+
+    return {
+        "whole_disks": whole_disks,
+        "block_names": block_names,
+        "dev_numbers": dev_numbers,
+        "holders": holders,
+        "delete_paths": delete_paths,
+    }
+
+
+def inspect_mounts(block_names, dev_numbers, *, mountinfo_path=None, dev_root=None):
+    """Returns `(usb_mounts, covered_by_other)` where `usb_mounts` is sorted
+    deepest-first and `covered_by_other` holds any USB mount pathname whose
+    topmost visible mount belongs to a different device (e.g. tmpfs over USB)."""
+    path = Path(mountinfo_path) if mountinfo_path is not None else MOUNTINFO_PATH
+    dev_prefix = str(Path(dev_root) if dev_root is not None else DEV_ROOT).rstrip("/") + "/"
+    name_set = set(block_names)
+    dev_id_strings = {f"{major}:{minor}" for major, minor in dev_numbers}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise InspectionError(f"cannot read mountinfo: {exc}") from exc
+
+    entries = []
+    for line in lines:
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 5 or len(right_fields) < 2:
+            continue
+        dev_id = left_fields[2]
+        mount_point = unescape_mountinfo(left_fields[4])
+        source = unescape_mountinfo(right_fields[1])
+        matched = dev_id in dev_id_strings
+        if not matched and source.startswith(dev_prefix):
+            resolved = os.path.realpath(source)
+            if resolved.startswith(dev_prefix) and Path(resolved).name in name_set:
+                matched = True
+            elif Path(source).name in name_set:
+                matched = True
+        entries.append((mount_point, matched))
+
+    topmost_is_usb = {}
+    for mount_point, matched in entries:
+        topmost_is_usb[mount_point] = matched
+
+    usb_mounts = [mount_point for mount_point, matched in entries if matched]
+    covered = {mount_point for mount_point in usb_mounts if not topmost_is_usb.get(mount_point, False)}
+    # Keep duplicate entries so stacked USB mounts at the same pathname are each
+    # unmounted in turn; sort deepest pathnames first.
+    usb_mounts.sort(key=lambda item: (len(Path(item).parts), len(item)), reverse=True)
+    return usb_mounts, covered
+
+
+def matching_mounts(block_names, dev_numbers, *, mountinfo_path=None, dev_root=None):
+    usb_mounts, _ = inspect_mounts(block_names, dev_numbers, mountinfo_path=mountinfo_path, dev_root=dev_root)
+    return usb_mounts
+
+
+def matching_swaps(block_names, *, swaps_path=None, dev_root=None):
+    path = Path(swaps_path) if swaps_path is not None else SWAPS_PATH
+    dev_prefix = str(Path(dev_root) if dev_root is not None else DEV_ROOT).rstrip("/") + "/"
+    name_set = set(block_names)
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise InspectionError(f"cannot read swaps: {exc}") from exc
+    swaps = []
+    for line in lines[1:]:
+        fields = line.split()
+        if not fields:
+            continue
+        source = fields[0]
+        if not source.startswith(dev_prefix):
+            continue
+        resolved = os.path.realpath(source)
+        if Path(source).name in name_set or (resolved.startswith(dev_prefix) and Path(resolved).name in name_set):
+            swaps.append(source)
+    return swaps
+
+
+def find_open_block_writer(dev_numbers, *, proc_root=None):
+    if not dev_numbers:
+        return None
+    root = Path(proc_root) if proc_root is not None else PROC_ROOT
+    try:
+        entries = list(root.iterdir())
+    except OSError as exc:
+        raise InspectionError(f"cannot inspect running processes: {exc}") from exc
+    for proc_entry in entries:
+        if not proc_entry.name.isdigit():
+            continue
+        fd_dir = proc_entry / "fd"
+        fdinfo_dir = proc_entry / "fdinfo"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd_entry in fds:
+            try:
+                info = os.stat(fd_entry)
+            except OSError:
+                continue
+            if not stat.S_ISBLK(info.st_mode):
+                continue
+            key = (os.major(info.st_rdev), os.minor(info.st_rdev))
+            if key not in dev_numbers:
+                continue
+            fdinfo_text = read_text(fdinfo_dir / fd_entry.name) or ""
+            for line in fdinfo_text.splitlines():
+                if line.startswith("flags:"):
+                    try:
+                        flags = int(line.split(":", 1)[1].strip(), 8)
+                    except ValueError:
+                        break
+                    if (flags & 3) != 0:
+                        return f"/dev/{dev_numbers[key]}"
+                    break
+    return None
+
+
+def claim_exclusive_block_access(whole_disks, *, dev_root=None):
+    """Claims O_EXCL on every whole disk and returns `(open_fds, busy_path)`.
+    Callers MUST hold `open_fds` open across flushing and SCSI deletion so no
+    concurrent mount can slip in before removal, and close them in `finally`."""
+    dev_base = Path(dev_root) if dev_root is not None else DEV_ROOT
+    open_fds = []
+    try:
+        for disk_name in whole_disks:
+            node = dev_base / disk_name
+            try:
+                st = os.stat(node)
+            except OSError as exc:
+                raise InspectionError(f"block device node missing for {disk_name}: {exc}") from exc
+            if not stat.S_ISBLK(st.st_mode):
+                continue
+            try:
+                fd = os.open(str(node), os.O_RDONLY | os.O_EXCL | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno == errno.EBUSY:
+                    for held in open_fds:
+                        try:
+                            os.close(held)
+                        except OSError:
+                            pass
+                    return [], f"/dev/{disk_name}"
+                raise InspectionError(f"cannot claim exclusive access on /dev/{disk_name}: {exc}") from exc
+            open_fds.append(fd)
+        return open_fds, None
+    except BaseException:
+        for held in open_fds:
+            try:
+                os.close(held)
+            except OSError:
+                pass
+        raise
+
+
+def run_command(args, timeout=10):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def require_sync(runner):
+    try:
+        result = runner(["sync"], timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InspectionError(f"sync failed: {exc}") from exc
+    if result.returncode != 0:
+        raise InspectionError("sync exited non-zero")
+
+
+def eject_usb_device(
+    vid,
+    pid,
+    serial=None,
+    *,
+    sys_usb_root=None,
+    sys_block_root=None,
+    mountinfo_path=None,
+    swaps_path=None,
+    proc_root=None,
+    dev_root=None,
+    runner=run_command,
+):
+    if not isinstance(vid, int) or isinstance(vid, bool) or not (0 <= vid <= 0xFFFF):
+        return {"status": "error", "detail": "invalid USB vendor ID"}
+    if not isinstance(pid, int) or isinstance(pid, bool) or not (0 <= pid <= 0xFFFF):
+        return {"status": "error", "detail": "invalid USB product ID"}
+    if serial is not None:
+        if not isinstance(serial, str) or len(serial) > 128:
+            return {"status": "error", "detail": "invalid USB serial number"}
+        serial = serial.strip() or None
+
+    try:
+        usb_dirs = find_usb_device_dirs(vid, pid, serial, sys_usb_root=sys_usb_root)
+        info = collect_block_devices(usb_dirs, sys_block_root=sys_block_root)
+        block_names = info["block_names"]
+        dev_numbers = info["dev_numbers"]
+
+        if not block_names:
+            require_sync(runner)
+            return {"status": "ok"}
+
+        for swap_path in matching_swaps(block_names, swaps_path=swaps_path, dev_root=dev_root):
+            try:
+                result = runner(["swapoff", "--", swap_path], timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                return {"status": "busy", "mount": sanitize_text(swap_path)}
+            if result.returncode != 0:
+                return {"status": "busy", "mount": sanitize_text(swap_path)}
+
+        require_sync(runner)
+
+        # Rescan mountinfo after every unmount so stacked mounts at the same
+        # pathname are peeled off one layer at a time, and refuse to unmount an
+        # unrelated filesystem mounted on top of a USB mount.
+        for _ in range(MAX_UNMOUNT_ROUNDS):
+            mounts, covered = inspect_mounts(block_names, dev_numbers, mountinfo_path=mountinfo_path, dev_root=dev_root)
+            if not mounts:
+                break
+            target = mounts[0]
+            if target in covered:
+                return {"status": "busy", "mount": sanitize_text(target)}
+            try:
+                result = runner(["umount", "--", target], timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                return {"status": "busy", "mount": sanitize_text(target)}
+            if result.returncode != 0:
+                remaining, _ = inspect_mounts(block_names, dev_numbers, mountinfo_path=mountinfo_path, dev_root=dev_root)
+                if target in remaining:
+                    return {"status": "busy", "mount": sanitize_text(target)}
+        else:
+            remaining, _ = inspect_mounts(block_names, dev_numbers, mountinfo_path=mountinfo_path, dev_root=dev_root)
+            if remaining:
+                return {"status": "busy", "mount": sanitize_text(remaining[0])}
+
+        if info["holders"]:
+            return {"status": "busy", "mount": sanitize_text(f"/dev/{info['holders'][0]}")}
+
+        open_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
+        if open_writer is not None:
+            return {"status": "busy", "mount": sanitize_text(open_writer)}
+
+        exclusive_fds, busy_block = claim_exclusive_block_access(info["whole_disks"], dev_root=dev_root)
+        if busy_block is not None:
+            return {"status": "busy", "mount": sanitize_text(busy_block)}
+        try:
+            dev_base = Path(dev_root) if dev_root is not None else DEV_ROOT
+            flush_order = [name for name in block_names if name not in info["whole_disks"]] + list(info["whole_disks"])
+            for name in flush_order:
+                device_node = dev_base / name
+                if not device_node.exists():
+                    raise InspectionError(f"block device node missing for {name}")
+                try:
+                    result = runner(["blockdev", "--flushbufs", str(device_node)], timeout=10)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise InspectionError(f"blockdev --flushbufs failed on {name}: {exc}") from exc
+                if result.returncode != 0:
+                    raise InspectionError(f"blockdev --flushbufs failed on {name}")
+
+            require_sync(runner)
+
+            for disk_name in info["whole_disks"]:
+                delete_path = info["delete_paths"].get(disk_name)
+                if delete_path is None:
+                    raise InspectionError(f"missing SCSI delete control for {disk_name}")
+                try:
+                    delete_path.write_text("1\n", encoding="utf-8")
+                except OSError as exc:
+                    raise InspectionError(f"could not remove SCSI disk {disk_name}: {exc}") from exc
+        finally:
+            for held in exclusive_fds:
+                try:
+                    os.close(held)
+                except OSError:
+                    pass
+
+        return {"status": "ok"}
+    except InspectionError as exc:
+        return {"status": "error", "detail": sanitize_text(str(exc))}
+
+
+def handle_request_line(raw_line, *, eject_fn=eject_usb_device):
+    try:
+        payload = json.loads(raw_line)
+    except ValueError:
+        return {"status": "error", "detail": "invalid JSON request"}
+    if not isinstance(payload, dict):
+        return {"status": "error", "detail": "invalid request object"}
+    req_id = payload.get("id")
+    op = payload.get("op")
+    if op == "ping":
+        response = {"status": "ready", "version": PROTOCOL_VERSION}
+    elif op == "eject":
+        response = eject_fn(payload.get("vid"), payload.get("pid"), payload.get("serial"))
+    else:
+        response = {"status": "error", "detail": "unsupported operation"}
+    if isinstance(req_id, int) and not isinstance(req_id, bool):
+        response["id"] = req_id
+    return response
+
+
+def write_all(fd, data, *, timeout=5.0):
+    view = memoryview(data)
+    written = 0
+    deadline = time.monotonic() + timeout
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                return False
+            written += n
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            select.select([], [fd], [], min(0.1, remaining))
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
+def serve_fd(fd, *, stop_flag=None, eject_fn=eject_usb_device, sleep=time.sleep):
+    buffer = bytearray()
+    discarding = False
+    while not (stop_flag and stop_flag()):
+        try:
+            readable, _, _ = select.select([fd], [], [], 0.5)
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if not readable:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if not chunk:
+            buffer.clear()
+            discarding = False
+            sleep(0.2)
+            continue
+        for byte in chunk:
+            if byte == 0x0A:
+                if discarding:
+                    discarding = False
+                    response = {"status": "error", "detail": "request exceeds size limit"}
+                else:
+                    line = buffer.decode("utf-8", errors="replace").strip()
+                    buffer.clear()
+                    if not line:
+                        continue
+                    response = handle_request_line(line, eject_fn=eject_fn)
+                wire = (json.dumps(response, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+                if not write_all(fd, wire):
+                    return
+            elif not discarding:
+                if len(buffer) >= MAX_LINE_BYTES:
+                    buffer.clear()
+                    discarding = True
+                else:
+                    buffer.append(byte)
+
+
+def main():
+    stop = False
+
+    def handle_signal(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    while not stop:
+        fd = -1
+        try:
+            fd = os.open(str(PORT), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+            serve_fd(fd, stop_flag=lambda: stop)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            time.sleep(1.0)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

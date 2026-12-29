@@ -102,6 +102,300 @@ struct USBPassthroughTests {
         #expect(USBPassthroughPolicy.parseWireSelector(wire)?.expectsNoSerial == true)
     }
 
+    @Test("a serial-less connected unit never matches a port pinned to a specific serial")
+    func serialLessUnitNeverMatchesPortPinnedSerial() {
+        let portPinnedWithSerial = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Drive",
+            locationId: 0x0110_0000, serialNumber: "SAME1234"
+        )
+        let serialLessAtSamePort = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Drive",
+            locationId: 0x0110_0000, serialNumber: nil
+        )
+        let differentSerialAtSamePort = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Drive",
+            locationId: 0x0110_0000, serialNumber: "DIFF9999"
+        )
+        #expect(USBPassthroughPolicy.match(portPinnedWithSerial, from: [serialLessAtSamePort]) == .absent)
+        #expect(USBPassthroughPolicy.match(portPinnedWithSerial, from: [differentSerialAtSamePort]) == .absent)
+        #expect(USBPassthroughPolicy.match(portPinnedWithSerial, from: [portPinnedWithSerial]) == .connected(portPinnedWithSerial))
+    }
+
+    @Test("failed disk lookup fails closed and blocks sharing")
+    func failedDiskLookupBlocksSharing() {
+        #expect(USBSafetyPolicy.backingUSBLocations(forPath: "/nonexistent/try-omarchy-missing-\(UUID().uuidString)") == .failed)
+        let unverified = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Drive",
+            locationId: 0x0110_0000, isBlockedLookupFailure: true
+        )
+        #expect(!unverified.isSafeToShare)
+        #expect(unverified.blockReason?.contains("Could not verify protected Mac or VM disks") == true)
+        let config = USBPassthroughLaunchConfiguration.make(
+            baseEnvironment: [:],
+            preference: USBDevicePreference(device: unverified, isEnabled: true),
+            connected: [unverified]
+        )
+        #expect(config.device == nil)
+        #expect(config.environment[USBPassthroughPolicy.deviceEnvironmentKey] == nil)
+    }
+
+    @Test("guest busy status warns even after the user requests Turn Off")
+    func guestBusyShowsWarningEvenWhenDisabled() {
+        let preference = USBDevicePreference(device: drive, isEnabled: false)
+        let state = USBDeviceMenuState.make(
+            preference: preference,
+            connected: [drive],
+            environment: [:],
+            liveStatus: USBLiveStatus(
+                state: .guestBusy,
+                detail: "Files are open on /run/media/user/USB in Omarchy.",
+                deviceName: drive.displayName
+            )
+        )
+        let pres = StartMenuPresentation.usbDevice(state: state)
+        #expect(!pres.isGranted)
+        #expect(pres.warning == "Files are open on /run/media/user/USB in Omarchy.")
+    }
+
+    @Test("startup status reader extends deadline on UNMOUNTING progress heartbeats")
+    func startupStatusReaderAccountsForMultiDiskProgress() throws {
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&fds) == 0)
+        defer { Darwin.close(fds[0]) }
+        let writeFD = fds[1]
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<3 {
+                Thread.sleep(forTimeInterval: 0.12)
+                let msg = "STATUS:UNMOUNTING\n"
+                _ = msg.withCString { Darwin.write(writeFD, $0, strlen($0)) }
+            }
+            Thread.sleep(forTimeInterval: 0.12)
+            let done = "STATUS:ATTACHED\n"
+            _ = done.withCString { Darwin.write(writeFD, $0, strlen($0)) }
+            Darwin.close(writeFD)
+        }
+        // Total elapsed (~0.48 s) exceeds step timeout (0.25 s), but each heartbeat resets it.
+        let result = USBStartupStatusReader.readFirstTerminalLine(
+            fd: fds[0],
+            stepTimeoutSeconds: 0.25,
+            maxTotalSeconds: 3.0,
+            shouldCancel: { false }
+        )
+        #expect(!result.canceled)
+        #expect(result.line == "STATUS:ATTACHED")
+    }
+
+    @Test("child status watcher drains final error lines before closing")
+    func childWatcherDrainsFinalErrors() throws {
+        final class LineCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ line: String) {
+                lock.lock(); items.append(line); lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock(); defer { lock.unlock() }
+                return items
+            }
+        }
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&fds) == 0)
+        let collector = LineCollector()
+        let watcher = USBChildStatusWatcher(readFD: fds[0]) { line in
+            collector.append(line)
+        }
+        let payload = "STATUS:ERROR:QEMU rejected the USB device.\n"
+        _ = payload.withCString { Darwin.write(fds[1], $0, strlen($0)) }
+        Darwin.close(fds[1])
+        watcher.drainAndStop(timeoutMilliseconds: 500)
+        #expect(collector.snapshot() == ["STATUS:ERROR:QEMU rejected the USB device."])
+    }
+
+    @Test("runtime status ignores stale sessions and pauses after disconnect")
+    func runtimeStatusGuardsStaleSessionsAndPausesAfterDisconnect() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-bridge-unit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let statusURL = dir.appendingPathComponent("usb-status.json")
+        let bridge = try NativeUSBBridge(
+            qemuPID: getpid(),
+            appPID: getpid(),
+            socketPath: dir.appendingPathComponent("redir.sock").path,
+            ejectSocketPath: dir.appendingPathComponent("eject.sock").path,
+            controlURL: dir.appendingPathComponent("usb-control.json"),
+            statusURL: statusURL,
+            vmRootPath: nil,
+            layout: USBServiceLayout(bundleURL: dir, resources: nil, executableDirectory: nil),
+            processAlive: { true }
+        )
+
+        bridge.setActiveSessionIDForTesting(2)
+        // Stale session 1 must be ignored and must not write status or set backoff.
+        bridge.applyRuntimeStatusLineForTesting("STATUS:ERROR:Old device failed", sessionID: 1, displayName: "Old")
+        #expect(!bridge.isInRetryBackoffForTesting)
+        #expect(USBPrivateJSONFile.read(USBLiveStatus.self, from: statusURL) == nil)
+
+        // Current session 2 disconnect sets backoff and writes waitingForDevice.
+        bridge.applyRuntimeStatusLineForTesting("STATUS:DISCONNECTED", sessionID: 2, displayName: "New")
+        #expect(bridge.isInRetryBackoffForTesting)
+        #expect(USBPrivateJSONFile.read(USBLiveStatus.self, from: statusURL)?.state == .waitingForDevice)
+    }
+
+    @Test("guest eject client handles ping, clean eject, busy mount sanitization, and stale replies")
+    func guestEjectClientRoundTrip() throws {
+        let dir = URL(fileURLWithPath: "/tmp/omarchy-usb-eject-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("eject.sock").path
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        withUnsafeMutablePointer(to: &addr.sun_path.0) { ptr in
+            _ = sockPath.withCString { strncpy(ptr, $0, maxPathLen) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 4) == 0)
+
+        let serverDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { serverDone.signal() }
+            let conn = Darwin.accept(listenFD, nil, nil)
+            guard conn >= 0 else { return }
+            defer { Darwin.close(conn) }
+            let handle = FileHandle(fileDescriptor: conn, closeOnDealloc: false)
+            var buf = Data()
+            var byte: UInt8 = 0
+            while Darwin.read(conn, &byte, 1) == 1 {
+                if byte == UInt8(ascii: "\n") {
+                    guard let obj = try? JSONSerialization.jsonObject(with: buf) as? [String: Any],
+                          let id = obj["id"] as? Int,
+                          let op = obj["op"] as? String else { break }
+                    buf.removeAll(keepingCapacity: true)
+                    let reply: String
+                    if op == "ping" {
+                        reply = "{\"id\":\(id),\"status\":\"ready\",\"version\":1}\n"
+                    } else if op == "eject", let vid = obj["vid"] as? Int, vid == 1 {
+                        // Send a stale earlier-ID line first, then the real busy reply with a control char.
+                        let stale = "{\"id\":\(id - 1),\"status\":\"ok\"}\n"
+                        try? handle.write(contentsOf: Data(stale.utf8))
+                        reply = "{\"id\":\(id),\"status\":\"busy\",\"mount\":\"/mnt/USB\\u0007Drive\"}\n"
+                    } else {
+                        reply = "{\"id\":\(id),\"status\":\"ok\"}\n"
+                    }
+                    try? handle.write(contentsOf: Data(reply.utf8))
+                } else {
+                    buf.append(byte)
+                }
+            }
+        }
+
+        let client = GuestUSBEjectClient(socketPath: sockPath, expectedPeerPID: getpid())
+        #expect(client.ping(timeoutSeconds: 2.0))
+        #expect(client.eject(vid: 1, pid: 2, serial: nil, timeoutSeconds: 2.0) == .busy(mount: "/mnt/USB Drive"))
+        #expect(client.eject(vid: 3, pid: 4, serial: "SER12345", timeoutSeconds: 2.0) == .ejected)
+        client.disconnect()
+        _ = serverDone.wait(timeout: .now() + .seconds(2))
+    }
+
+    @Test("kit USBServiceControls reads cached status on notification without looping refreshes")
+    @MainActor
+    func kitUSBServiceControlsDoesNotLoopRefresh() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock(); value += 1; lock.unlock()
+            }
+            var count: Int {
+                lock.lock(); defer { lock.unlock() }
+                return value
+            }
+        }
+        let probes = Counter()
+        let dir = FileManager.default.temporaryDirectory
+        let layout = USBServiceLayout(bundleURL: dir, resources: nil, executableDirectory: nil)
+        let controls = USBServiceControls.forRunMode(layout: layout, productName: "TestApp") {
+            probes.increment()
+            return .available
+        }
+        var seenStatuses: [String] = []
+        let cancel = controls.observe? {
+            seenStatuses.append(controls.status())
+        }
+        defer { cancel?() }
+        // Wait briefly for the initial + observe probe(s) to settle, then verify no loop occurs.
+        for _ in 0..<20 {
+            if controls.status() == "USB helper ready" { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(controls.status() == "USB helper ready")
+        #expect(controls.isReady())
+        #expect(probes.count <= 2)
+    }
+
+    @Test("USB sleep coordinator runs bridge sleep handler synchronously before returning")
+    func usbSleepCoordinatorCompletesBeforeReturn() throws {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var sleepCompleted = false
+            var wakeCalled = false
+            func markSleepDone() { lock.lock(); sleepCompleted = true; lock.unlock() }
+            func markWake() { lock.lock(); wakeCalled = true; lock.unlock() }
+            func snapshot() -> (Bool, Bool) { lock.lock(); defer { lock.unlock() }; return (sleepCompleted, wakeCalled) }
+        }
+        let dir = URL(fileURLWithPath: "/tmp/omarchy-usb-sleep-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent(USBSleepCoordinator.socketName).path
+        let state = State()
+        let listener = try #require(USBSleepListener(
+            socketPath: sockPath,
+            expectedPeerPID: getpid(),
+            onSleep: {
+                Thread.sleep(forTimeInterval: 0.08)
+                state.markSleepDone()
+            },
+            onWake: {
+                state.markWake()
+            }
+        ))
+        defer { listener.stop() }
+
+        #expect(USBSleepCoordinator.notifySleep(socketPath: sockPath, timeoutSeconds: 2.0))
+        #expect(state.snapshot().0 == true)
+        #expect(USBSleepCoordinator.notifyWake(socketPath: sockPath, timeoutSeconds: 2.0))
+        #expect(state.snapshot().1 == true)
+    }
+
+    @Test("cancellation drain preserves partial prefix bytes and captures rollback failure messages")
+    func cancellationDrainCapturesRollbackError() {
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&fds) == 0)
+        defer { Darwin.close(fds[0]) }
+        let writeFD = fds[1]
+        DispatchQueue.global(qos: .userInitiated).async {
+            let suffix = "ERROR:Could not remount Data on macOS (timed out)\n"
+            _ = suffix.withCString { Darwin.write(writeFD, $0, strlen($0)) }
+            Darwin.close(writeFD)
+        }
+        let err = USBStartupStatusReader.drainCancellationError(
+            fd: fds[0],
+            initialBuffer: Data("STATUS:".utf8),
+            timeoutSeconds: 2.0
+        )
+        #expect(err == "Could not remount Data on macOS (timed out)")
+    }
+
     @Test("explicit Security Key environment suppresses saved USB device passthrough so launch succeeds")
     func fidoEnvironmentSuppressesSavedUSBDevice() {
         let config = USBPassthroughLaunchConfiguration.make(

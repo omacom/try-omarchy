@@ -6,7 +6,7 @@ import TryOmarchyKitClient
 private var terminationSignalSources: [DispatchSourceSignal] = []
 
 private func usage() -> Never {
-    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --wait-for-session-event [--timeout-ms MS] [--network-dir DIR [--network-dir-id DEV:INO]] PID... | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID | --validate-usb-device SELECTOR | --bridge-native-usb QEMU_PID SOCKET CONTROL_FILE STATUS_FILE APP_PID [VM_ROOT] | --usb-service-status | --usb-service-register | --usb-service-repair | --usb-service-remove\n", stderr)
+    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --wait-for-session-event [--timeout-ms MS] [--network-dir DIR [--network-dir-id DEV:INO]] PID... | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID | --validate-usb-device SELECTOR | --bridge-native-usb QEMU_PID SOCKET EJECT_SOCKET CONTROL_FILE STATUS_FILE APP_PID [VM_ROOT] | --usb-service-status | --usb-service-register | --usb-service-repair | --usb-service-remove\n", stderr)
     exit(64)
 }
 
@@ -123,15 +123,16 @@ do {
         exit(0)
     }
     if arguments.first == "--bridge-native-usb" {
-        guard (arguments.count == 6 || arguments.count == 7),
+        guard (arguments.count == 7 || arguments.count == 8),
               let qemuPID = Int32(arguments[1]), qemuPID > 1,
-              let appPID = Int32(arguments[5]), appPID > 1 else { usage() }
-        let vmRoot = arguments.count == 7 ? arguments[6] : nil
+              let appPID = Int32(arguments[6]), appPID > 1 else { usage() }
+        let vmRoot = arguments.count == 8 ? arguments[7] : nil
         let bridge = try NativeUSBBridge(
             targetPID: qemuPID,
             socketPath: arguments[2],
-            controlPath: arguments[3],
-            statusPath: arguments[4],
+            ejectSocketPath: arguments[3],
+            controlPath: arguments[4],
+            statusPath: arguments[5],
             appPID: appPID,
             vmRootPath: vmRoot
         )

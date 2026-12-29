@@ -19,7 +19,9 @@ final class USBDeviceEditor: NSObject {
     private let save: (USBDevicePreference) -> String?
     private let didClose: () -> Void
     private var lastConnected: [USBDeviceIdentity] = []
-    private var lastExplicitSelection: USBDeviceIdentity?
+    private var userChosenSelection: USBDeviceIdentity?
+    private var currentDisplayedSelection: USBDeviceIdentity?
+    private var displayedSelectionIsDisconnectedSavedRecord = false
     private var stopServiceObserver: (() -> Void)?
     private var serviceBusy = false
     private var serviceMessage: String?
@@ -73,19 +75,22 @@ final class USBDeviceEditor: NSObject {
 
         reload(connected: connected, preferredSelection: preference.device, allowAutoSelect: true)
         stopServiceObserver = service.observe? { [weak self] in
-            self?.serviceChanged()
+            self?.updateHelperViews()
         }
         alert.accessoryView = stack
         alert.layout()
     }
 
     func serviceChanged() {
+        service.refresh?()
         updateHelperViews()
     }
 
     @objc private func selectionChanged() {
         if let device = selectedDevice {
-            lastExplicitSelection = device
+            userChosenSelection = device
+            currentDisplayedSelection = device
+            displayedSelectionIsDisconnectedSavedRecord = devices.selectedItem?.title.hasPrefix("Not connected:") == true
         }
         updateDetailAndButtons()
     }
@@ -98,45 +103,65 @@ final class USBDeviceEditor: NSObject {
         lastConnected = connected
         devices.removeAllItems()
 
-        if let saved = savedPreference.device,
+        if !savedPreferenceLockedAmbiguous,
+           let saved = savedPreference.device,
            saved.survivesAnyPort,
            USBPassthroughPolicy.match(saved, from: connected) == .ambiguous {
             savedPreferenceLockedAmbiguous = true
+            userChosenSelection = nil
+            currentDisplayedSelection = nil
+            displayedSelectionIsDisconnectedSavedRecord = false
         }
 
-        // When locked by duplicate serials, never auto-select from savedPreference
-        // until the user explicitly chooses a physical device in the popup.
+        // When locked by duplicate serials, never auto-select until the user
+        // explicitly picks a physical device from the popup. Reserve legacy
+        // port-only matching strictly for persisted `savedPreference.device`
+        // before it has resolved to a live device, so replacing a live
+        // serial-less device with a serialized one never adopts the replacement.
         let desired: USBDeviceIdentity?
+        let desiredIsSavedRecord: Bool
         if savedPreferenceLockedAmbiguous {
-            desired = lastExplicitSelection
+            desired = userChosenSelection
+            desiredIsSavedRecord = false
+        } else if let preferredSelection {
+            desired = preferredSelection
+            desiredIsSavedRecord = (preferredSelection == savedPreference.device)
+        } else if let userChosenSelection {
+            desired = userChosenSelection
+            desiredIsSavedRecord = displayedSelectionIsDisconnectedSavedRecord
+        } else if let currentDisplayedSelection {
+            desired = currentDisplayedSelection
+            desiredIsSavedRecord = displayedSelectionIsDisconnectedSavedRecord
         } else {
-            desired = preferredSelection ?? selectedDevice ?? lastExplicitSelection ?? savedPreference.device
+            desired = savedPreference.device
+            desiredIsSavedRecord = (savedPreference.device != nil)
         }
 
-        var selectable: [USBDeviceIdentity] = []
         for device in connected {
             if let reason = device.blockReason {
                 addDevice(nil, title: "\(device.displayName) (\(reason))", enabled: false)
             } else {
                 addDevice(device, title: device.selectionName, enabled: true)
-                selectable.append(device)
             }
         }
 
         if let saved = savedPreference.device,
            !savedPreferenceLockedAmbiguous,
-           !connected.contains(where: { $0.matchesSelection(saved) }) {
+           !connected.contains(where: { $0.matchesSavedSelection(saved) }) {
             addDevice(saved, title: "Not connected: \(saved.selectionName)", enabled: true)
-            selectable.append(saved)
         }
 
         if let desired {
             if let item = devices.itemArray.first(where: {
                 guard $0.isEnabled, let candidate = $0.representedObject as? USBDeviceIdentity else { return false }
-                return candidate.matchesSelection(desired)
+                if desiredIsSavedRecord {
+                    return candidate == desired || candidate.matchesSavedSelection(desired)
+                }
+                return candidate.matchesExactPhysicalDevice(desired)
             }) {
                 devices.select(item)
-                lastExplicitSelection = item.representedObject as? USBDeviceIdentity
+                currentDisplayedSelection = item.representedObject as? USBDeviceIdentity
+                displayedSelectionIsDisconnectedSavedRecord = item.title.hasPrefix("Not connected:")
             } else {
                 addDevice(nil, title: "Disconnected: \(desired.selectionName)", enabled: false)
                 if let placeholder = devices.itemArray.last {
@@ -148,10 +173,11 @@ final class USBDeviceEditor: NSObject {
             if let placeholder = devices.itemArray.last {
                 devices.select(placeholder)
             }
-        } else if allowAutoSelect || lastExplicitSelection == nil,
+        } else if allowAutoSelect || currentDisplayedSelection == nil,
                   let firstEnabled = devices.itemArray.first(where: { $0.isEnabled }) {
             devices.select(firstEnabled)
-            lastExplicitSelection = firstEnabled.representedObject as? USBDeviceIdentity
+            currentDisplayedSelection = firstEnabled.representedObject as? USBDeviceIdentity
+            displayedSelectionIsDisconnectedSavedRecord = firstEnabled.title.hasPrefix("Not connected:")
         }
 
         devices.isEnabled = !serviceBusy && devices.numberOfItems > 0
@@ -176,7 +202,7 @@ final class USBDeviceEditor: NSObject {
                 lines.append("This looks like a USB security key. For on-demand sharing without losing Mac access, use Security Key instead.")
             }
             lines.append("Omarchy takes this device while attached, and returns it to macOS automatically when you turn it off, quit, or sleep your Mac.")
-            lines.append("Mounted USB drives unmount on macOS before attaching and remount when returned. Eject drives inside Omarchy before turning passthrough off, switching, quitting, or sleeping your Mac so Linux flushes pending writes.")
+            lines.append("Mounted USB drives unmount on macOS before attaching and flush and unmount inside Omarchy before disconnecting. If files are open inside Omarchy, close them or eject the drive there before disconnecting.")
             detail.stringValue = lines.joined(separator: "\n\n")
         } else if devices.numberOfItems == 0 {
             detail.stringValue = "No external USB devices are connected to this Mac. Plug one in — it will appear here automatically."
@@ -254,7 +280,7 @@ final class USBDeviceEditor: NSObject {
             stopServiceObserver = nil
             var saveError: String?
             if response == .alertFirstButtonReturn, let chosen = selectedDevice {
-                let toSave = lastConnected.contains(where: { $0.matchesSelection(chosen) })
+                let toSave = lastConnected.contains(where: { $0.matchesExactPhysicalDevice(chosen) })
                     ? chosen.savedSelection(among: lastConnected)
                     : chosen
                 saveError = save(USBDevicePreference(

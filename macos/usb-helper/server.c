@@ -23,6 +23,7 @@ enum {
     EXIT_NEEDS_HELPER = 75,
     EXIT_VOLUME_BUSY = 76,
     EXIT_BUSY = 77,
+    EXIT_REQUIRES_STORAGE_EJECT = 78,
 };
 
 struct pid_identity {
@@ -70,6 +71,54 @@ static void emit_status(int fd, const char *line) {
         if (n <= 0) break;
         off += (size_t)n;
     }
+}
+
+static void unmount_progress_cb(void *ctx) {
+    emit_status(*(int *)ctx, "STATUS:UNMOUNTING\n");
+}
+
+static void rollback_progress_cb(void *ctx) {
+    emit_status(*(int *)ctx, "STATUS:ROLLING_BACK\n");
+}
+
+static void rollback_mounted_volumes(
+    const struct usb_mounted_volumes *snapshot,
+    int status_fd,
+    char *note,
+    size_t note_len
+) {
+    if (note && note_len > 0) note[0] = '\0';
+    if (!usb_mounted_volumes_any_unmounted(snapshot)) return;
+    char remount_err[256] = {0};
+    if (!usb_remount_device_volumes(snapshot, rollback_progress_cb, &status_fd, remount_err, sizeof(remount_err))) {
+        if (note && note_len > 0) {
+            snprintf(note, note_len, "%s",
+                     remount_err[0]
+                         ? remount_err
+                         : "Could not remount one or more Mac volumes; reconnect the drive or mount it in Disk Utility.");
+        }
+    }
+}
+
+static void emit_status_with_rollback(
+    int status_fd,
+    const char *prefix,
+    const char *detail,
+    const char *rollback_note
+) {
+    char line[640];
+    if (rollback_note && rollback_note[0]) {
+        if (detail && detail[0]) {
+            snprintf(line, sizeof(line), "%s%s (%s)\n", prefix, detail, rollback_note);
+        } else {
+            snprintf(line, sizeof(line), "STATUS:ERROR:%s\n", rollback_note);
+        }
+    } else if (detail && detail[0]) {
+        snprintf(line, sizeof(line), "%s%s\n", prefix, detail);
+    } else {
+        snprintf(line, sizeof(line), "%s\n", prefix);
+    }
+    emit_status(status_fd, line);
 }
 
 static struct pid_identity capture_pid(pid_t pid) {
@@ -201,6 +250,31 @@ static bool any_kernel_driver_active(libusb_device *dev, libusb_device_handle *h
     return active;
 }
 
+// Inspect the opened device's actual USB descriptors for any Mass Storage
+// interface (class 0x08). Fails closed (returns true) if descriptors cannot be read.
+static bool device_may_have_mass_storage(libusb_device *dev) {
+    struct libusb_device_descriptor desc;
+    if (libusb_get_device_descriptor(dev, &desc) != 0) return true;
+    if (desc.bDeviceClass == LIBUSB_CLASS_MASS_STORAGE) return true;
+    for (uint8_t c = 0; c < desc.bNumConfigurations; ++c) {
+        struct libusb_config_descriptor *config = NULL;
+        if (libusb_get_config_descriptor(dev, c, &config) != 0 || !config) return true;
+        bool found = false;
+        for (uint8_t i = 0; i < config->bNumInterfaces && !found; ++i) {
+            const struct libusb_interface *iface = &config->interface[i];
+            for (int a = 0; a < iface->num_altsetting; ++a) {
+                if (iface->altsetting[a].bInterfaceClass == LIBUSB_CLASS_MASS_STORAGE) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        libusb_free_config_descriptor(config);
+        if (found) return true;
+    }
+    return false;
+}
+
 static int read_usb_serial_utf8(libusb_device_handle *handle, uint8_t index, char *out, size_t out_len) {
     if (!out || out_len == 0) return LIBUSB_ERROR_INVALID_PARAM;
     out[0] = '\0';
@@ -267,6 +341,7 @@ int main(int argc, char **argv) {
     bool have_vid = false, have_pid = false, have_loc = false;
     int owner_pid = 0, qemu_pid = 0;
     int allow_detach = 0;
+    int allow_storage = 1;
     const char *vm_root = NULL;
     const char *serial_spec = NULL;
 
@@ -291,6 +366,8 @@ int main(int argc, char **argv) {
             serial_spec = argv[++i];
         } else if (strcmp(argv[i], "--detach") == 0 && i + 1 < argc) {
             if (!parse_int(argv[++i], &allow_detach) || (allow_detach != 0 && allow_detach != 1)) return 64;
+        } else if (strcmp(argv[i], "--allow-storage") == 0 && i + 1 < argc) {
+            if (!parse_int(argv[++i], &allow_storage) || (allow_storage != 0 && allow_storage != 1)) return 64;
         } else {
             return 64;
         }
@@ -362,25 +439,42 @@ int main(int argc, char **argv) {
         return EXIT_BLOCKED;
     }
 
-    bool unmounted_volumes = false;
+    struct usb_mounted_volumes mounted_snapshot;
+    memset(&mounted_snapshot, 0, sizeof(mounted_snapshot));
+    char rollback_note[320] = {0};
     if (allow_detach) {
         char unmount_err[256] = {0};
-        int um = usb_unmount_device_volumes(location, &g_stop_requested, &unmounted_volumes, unmount_err, sizeof(unmount_err));
+        int um = usb_unmount_device_volumes(
+            location,
+            &g_stop_requested,
+            &mounted_snapshot,
+            unmount_progress_cb,
+            &status_fd,
+            unmount_err,
+            sizeof(unmount_err)
+        );
         if (um != USB_UNMOUNT_OK) {
-            if (unmounted_volumes) usb_remount_device_volumes(location);
-            if (g_stop_requested) return 0;
-            char line[320];
-            snprintf(line, sizeof(line), "STATUS:VOLUME_BUSY:%s\n",
-                     unmount_err[0] ? unmount_err : "Close files or apps using this drive on your Mac, then try again.");
-            emit_status(status_fd, line);
+            rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+            if (g_stop_requested) {
+                if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
+                return 0;
+            }
+            const char *msg = unmount_err[0]
+                ? unmount_err
+                : "Close files or apps using this drive on your Mac, then try again.";
+            emit_status_with_rollback(status_fd, "STATUS:VOLUME_BUSY:", msg, rollback_note);
             return EXIT_VOLUME_BUSY;
+        }
+        if (mounted_snapshot.count > 0) {
+            emit_status(status_fd, "STATUS:UNMOUNTING\n");
         }
     }
 
     struct pid_identity owner_id = capture_pid((pid_t)owner_pid);
     struct pid_identity qemu_id = capture_pid((pid_t)qemu_pid);
     if (g_stop_requested || (owner_pid > 1 && !owner_id.valid) || (qemu_pid > 1 && !qemu_id.valid)) {
-        if (unmounted_volumes) usb_remount_device_volumes(location);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
         return 0;
     }
 
@@ -389,7 +483,8 @@ int main(int argc, char **argv) {
     (void)setsockopt(qemu_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
     int flags = fcntl(qemu_fd, F_GETFL, 0);
     if (flags < 0 || fcntl(qemu_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        if (unmounted_volumes) usb_remount_device_volumes(location);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
         return 1;
     }
 
@@ -399,7 +494,8 @@ int main(int argc, char **argv) {
     state.status_fd = status_fd;
     state.wake_pipe[0] = state.wake_pipe[1] = -1;
     if (pipe(state.wake_pipe) != 0) {
-        if (unmounted_volumes) usb_remount_device_volumes(location);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
         return 1;
     }
     for (int i = 0; i < 2; ++i) {
@@ -409,16 +505,17 @@ int main(int argc, char **argv) {
     }
 
     if (libusb_init(&state.usb_ctx) != 0) {
-        if (unmounted_volumes) usb_remount_device_volumes(location);
-        emit_status(status_fd, "STATUS:ERROR:Could not initialize USB subsystem.\n");
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        emit_status_with_rollback(status_fd, "STATUS:ERROR:", "Could not initialize USB subsystem.", rollback_note);
         return 1;
     }
 
     libusb_device *device = find_exact_device(state.usb_ctx, (uint16_t)vid, (uint16_t)pid,
                                               target_bus, target_ports, target_port_count);
     if (!device) {
-        if (unmounted_volumes) usb_remount_device_volumes(location);
-        emit_status(status_fd, "STATUS:ABSENT\n");
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
+        else emit_status(status_fd, "STATUS:ABSENT\n");
         libusb_exit(state.usb_ctx);
         return EXIT_ABSENT;
     }
@@ -428,10 +525,14 @@ int main(int argc, char **argv) {
     if (open_rc != 0 || !handle) {
         libusb_unref_device(device);
         libusb_exit(state.usb_ctx);
-        if (unmounted_volumes) usb_remount_device_volumes(location);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
         if (open_rc == LIBUSB_ERROR_ACCESS && !allow_detach) {
             emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
             return EXIT_NEEDS_HELPER;
+        }
+        if (rollback_note[0]) {
+            emit_status_with_rollback(status_fd, "STATUS:ERROR:", "Could not open USB device.", rollback_note);
+            return 1;
         }
         if (open_rc == LIBUSB_ERROR_NO_DEVICE) {
             emit_status(status_fd, "STATUS:ABSENT\n");
@@ -441,9 +542,9 @@ int main(int argc, char **argv) {
             emit_status(status_fd, "STATUS:BUSY\n");
             return EXIT_BUSY;
         }
-        char line[256];
-        snprintf(line, sizeof(line), "STATUS:ERROR:Could not open USB device (%s).\n", libusb_error_name(open_rc));
-        emit_status(status_fd, line);
+        char detail[256];
+        snprintf(detail, sizeof(detail), "Could not open USB device (%s).", libusb_error_name(open_rc));
+        emit_status_with_rollback(status_fd, "STATUS:ERROR:", detail, rollback_note);
         return 1;
     }
 
@@ -456,8 +557,9 @@ int main(int argc, char **argv) {
             libusb_close(handle);
             libusb_unref_device(device);
             libusb_exit(state.usb_ctx);
-            if (unmounted_volumes) usb_remount_device_volumes(location);
-            emit_status(status_fd, "STATUS:ABSENT\n");
+            rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+            if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
+            else emit_status(status_fd, "STATUS:ABSENT\n");
             return EXIT_ABSENT;
         }
         if (desc.iSerialNumber != 0) {
@@ -466,12 +568,13 @@ int main(int argc, char **argv) {
                 libusb_close(handle);
                 libusb_unref_device(device);
                 libusb_exit(state.usb_ctx);
-                if (unmounted_volumes) usb_remount_device_volumes(location);
+                rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
                 if (slen == LIBUSB_ERROR_ACCESS && !allow_detach) {
                     emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
                     return EXIT_NEEDS_HELPER;
                 }
-                emit_status(status_fd, "STATUS:ABSENT\n");
+                if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
+                else emit_status(status_fd, "STATUS:ABSENT\n");
                 return EXIT_ABSENT;
             }
         }
@@ -479,10 +582,21 @@ int main(int argc, char **argv) {
             libusb_close(handle);
             libusb_unref_device(device);
             libusb_exit(state.usb_ctx);
-            if (unmounted_volumes) usb_remount_device_volumes(location);
-            emit_status(status_fd, "STATUS:ABSENT\n");
+            rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+            if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
+            else emit_status(status_fd, "STATUS:ABSENT\n");
             return EXIT_ABSENT;
         }
+    }
+
+    if (!allow_storage && device_may_have_mass_storage(device)) {
+        libusb_close(handle);
+        libusb_unref_device(device);
+        libusb_exit(state.usb_ctx);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
+        else emit_status(status_fd, "STATUS:REQUIRES_STORAGE_EJECT\n");
+        return EXIT_REQUIRES_STORAGE_EJECT;
     }
 
     if (!allow_detach && any_kernel_driver_active(device, handle)) {
@@ -497,7 +611,8 @@ int main(int argc, char **argv) {
     if (g_stop_requested) {
         libusb_close(handle);
         libusb_exit(state.usb_ctx);
-        if (unmounted_volumes) usb_remount_device_volumes(location);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
         return 0;
     }
     state.stop_requested = g_stop_requested;
@@ -522,10 +637,14 @@ int main(int argc, char **argv) {
     if (!state.host) {
         // usbredirhost_open_full closes handle on failure.
         libusb_exit(state.usb_ctx);
-        if (unmounted_volumes) usb_remount_device_volumes(location);
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
         if (!allow_detach) {
             emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
             return EXIT_NEEDS_HELPER;
+        }
+        if (rollback_note[0]) {
+            emit_status_with_rollback(status_fd, "STATUS:ERROR:", "The USB device is in use by another Mac app.", rollback_note);
+            return 1;
         }
         emit_status(status_fd, "STATUS:BUSY\n");
         return EXIT_BUSY;
@@ -535,8 +654,8 @@ int main(int argc, char **argv) {
     if (pthread_create(&usb_thread, NULL, libusb_event_thread, &state) != 0) {
         usbredirhost_close(state.host);
         libusb_exit(state.usb_ctx);
-        if (unmounted_volumes) usb_remount_device_volumes(location);
-        emit_status(status_fd, "STATUS:ERROR:Could not start USB event thread.\n");
+        rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+        emit_status_with_rollback(status_fd, "STATUS:ERROR:", "Could not start USB event thread.", rollback_note);
         return 1;
     }
 

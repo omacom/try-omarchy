@@ -60,6 +60,26 @@ int main(void) {
     assert(usb_serial_matches_spec("00000000", "none"));
     assert(!usb_serial_matches_spec("ABC12345", "none"));
 
+    struct usb_mounted_volumes vols;
+    memset(&vols, 0, sizeof(vols));
+    assert(!usb_mounted_volumes_any_unmounted(&vols));
+    assert(usb_mounted_volumes_add(&vols, "disk5s1", "Data", 1001, 0x01100000, 4));
+    assert(usb_mounted_volumes_add(&vols, "disk6s1", "APFS Vol", 1002, 0x01100000, 7));
+    assert(usb_mounted_volumes_add(&vols, "disk5s1", "", 1001, 0x01100000, 4));
+    assert(!usb_mounted_volumes_add(&vols, "disk5s1", "Replaced", 9999, 0x01100000, 4));
+    assert(vols.count == 2);
+    usb_mounted_volumes_sort_deepest_first(&vols);
+    assert(strcmp(vols.items[0].bsd, "disk6s1") == 0);
+    assert(strcmp(vols.items[1].bsd, "disk5s1") == 0);
+    vols.items[0].unmounted = true;
+    assert(usb_mounted_volumes_any_unmounted(&vols));
+
+    char remount_err[256] = {0};
+    usb_append_remount_failure(remount_err, sizeof(remount_err), "APFS Vol", "timed out");
+    usb_append_remount_failure(remount_err, sizeof(remount_err), "Data", "mount refused");
+    assert(strstr(remount_err, "Could not remount APFS Vol on macOS (timed out)") != NULL);
+    assert(strstr(remount_err, "; Data (mount refused)") != NULL);
+
     char dir[] = "/private/tmp/omarchy-usb-safety.XXXXXX";
     assert(mkdtemp(dir) != NULL);
     char usbdir[PATH_MAX], payload[PATH_MAX];

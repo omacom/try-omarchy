@@ -199,19 +199,22 @@ struct USBServiceControls {
     let repair: (@MainActor () async throws -> Void)?
     let remove: (@MainActor () async throws -> Void)?
     let observe: (@MainActor (@escaping @MainActor () -> Void) -> () -> Void)?
+    let refresh: (@MainActor () -> Void)?
 
     init(
         status: @escaping @MainActor () -> String,
         isReady: @escaping @MainActor () -> Bool,
         repair: (@MainActor () async throws -> Void)?,
         remove: (@MainActor () async throws -> Void)?,
-        observe: (@MainActor (@escaping @MainActor () -> Void) -> () -> Void)? = nil
+        observe: (@MainActor (@escaping @MainActor () -> Void) -> () -> Void)? = nil,
+        refresh: (@MainActor () -> Void)? = nil
     ) {
         self.status = status
         self.isReady = isReady
         self.repair = repair
         self.remove = remove
         self.observe = observe
+        self.refresh = refresh
     }
 
     static var thisApp: Self {
@@ -223,14 +226,21 @@ struct USBServiceControls {
         )
     }
 
-    static func forRunMode(layout: USBServiceLayout, productName: String) -> Self {
-        if layout.registration == .thisApp { return .thisApp }
-        guard layout.registration == .embeddingApp else {
+    static func forRunMode(
+        layout: USBServiceLayout,
+        productName: String,
+        checkAvailability: (@Sendable () -> USBHelperAvailability)? = nil
+    ) -> Self {
+        if checkAvailability == nil, layout.registration == .thisApp { return .thisApp }
+        if checkAvailability == nil, layout.registration != .embeddingApp {
             let text = "Only driverless USB devices are available in \(productName)."
             return Self(status: { text }, isReady: { false }, repair: nil, remove: nil)
         }
-        // Cache helper status off the main actor and notify open pickers once
-        // the check completes so status never stays stuck on "Checking…".
+        let probe: @Sendable () -> USBHelperAvailability = checkAvailability ?? {
+            layout.availability(productName: productName)
+        }
+        // Cache helper status off the main actor. Reading `status` returns the
+        // cached snapshot without spawning another check, preventing notification loops.
         final class CachedStatus: @unchecked Sendable {
             private let lock = NSLock()
             private var text = "Checking USB helper…"
@@ -256,13 +266,13 @@ struct USBServiceControls {
                 }
             }
 
-            func refresh(layout: USBServiceLayout, productName: String) {
+            func refresh(probe: @escaping @Sendable () -> USBHelperAvailability) {
                 lock.lock()
                 if checking { lock.unlock(); return }
                 checking = true
                 lock.unlock()
                 DispatchQueue.global(qos: .utility).async { [weak self] in
-                    let availability = layout.availability(productName: productName)
+                    let availability = probe()
                     guard let self else { return }
                     self.lock.lock()
                     switch availability {
@@ -284,19 +294,19 @@ struct USBServiceControls {
             }
         }
         let cache = CachedStatus()
-        cache.refresh(layout: layout, productName: productName)
+        cache.refresh(probe: probe)
         return Self(
-            status: {
-                cache.refresh(layout: layout, productName: productName)
-                return cache.snapshot().0
-            },
+            status: { cache.snapshot().0 },
             isReady: { cache.snapshot().1 },
             repair: nil,
             remove: nil,
             observe: { handler in
                 let cancel = cache.addObserver(handler)
-                cache.refresh(layout: layout, productName: productName)
+                cache.refresh(probe: probe)
                 return cancel
+            },
+            refresh: {
+                cache.refresh(probe: probe)
             }
         )
     }

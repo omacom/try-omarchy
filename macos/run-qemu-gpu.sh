@@ -889,6 +889,7 @@ settings_socket="$socket_dir/settings.sock"
 guest_socket="$socket_dir/guest.sock"
 stay_awake_socket="$socket_dir/stay-awake.sock"
 usb_redir_socket="$socket_dir/usb-redir.sock"
+usb_eject_socket="$socket_dir/usb-eject.sock"
 usb_control_file="$socket_dir/usb-control.json"
 usb_status_file="$socket_dir/usb-status.json"
 audio_routes="$socket_dir/audio-routes"
@@ -1028,6 +1029,8 @@ elif [[ -z $fido_device ]]; then
   qemu_args+=(
     -chardev "socket,id=omarchy-usb-redir,path=$usb_redir_socket,server=on,wait=off"
     -device 'usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev'
+    -chardev "socket,id=omarchy-usb-eject,path=$usb_eject_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=12,chardev=omarchy-usb-eject,name=dev.tryomarchy.usb'
   )
 fi
 if [[ -n $hvf_trace_log ]]; then
@@ -1079,7 +1082,7 @@ printf '%s\n' "$qemu_pid" >"$work_dir/.qemu.pid"
 for ((attempt = 0; attempt < 200; attempt++)); do
   [[ -S $qmp_socket && -S $guest_socket ]] &&
     { ! bridge_enabled settings || [[ -S $settings_socket ]]; } &&
-    { [[ -n $usb_host_properties || -n $fido_device || -S $usb_redir_socket ]]; } && break
+    { [[ -n $usb_host_properties || -n $fido_device ]] || [[ -S $usb_redir_socket && -S $usb_eject_socket ]]; } && break
   kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before it was ready"
   sleep 0.05
 done
@@ -1115,9 +1118,9 @@ start_bridge() { # index
     usb)
       local usb_app_pid=${OMARCHY_NETWORK_OWNER_PID:-$PPID}
       if [[ $storage_mode == persistent ]]; then
-        "$native_bridge" --bridge-native-usb "$qemu_pid" "$usb_redir_socket" "$usb_control_file" "$usb_status_file" "$usb_app_pid" "$state_root" 9>&- &
+        "$native_bridge" --bridge-native-usb "$qemu_pid" "$usb_redir_socket" "$usb_eject_socket" "$usb_control_file" "$usb_status_file" "$usb_app_pid" "$state_root" 9>&- &
       else
-        "$native_bridge" --bridge-native-usb "$qemu_pid" "$usb_redir_socket" "$usb_control_file" "$usb_status_file" "$usb_app_pid" 9>&- &
+        "$native_bridge" --bridge-native-usb "$qemu_pid" "$usb_redir_socket" "$usb_eject_socket" "$usb_control_file" "$usb_status_file" "$usb_app_pid" 9>&- &
       fi
       ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;

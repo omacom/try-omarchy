@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -18,6 +19,12 @@
 #define USB_SERVICE_NAME "dev.tryomarchy.usb"
 #endif
 #include "usb-safety.h"
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_wake_pipe[2] = {-1, -1};
@@ -123,7 +130,7 @@ int main(int argc, char **argv) {
         xpc_release(connection);
         return result;
     }
-    if ((argc < 8 || argc > 10) || strcmp(argv[1], "run") != 0) return 64;
+    if ((argc < 8 || argc > 11) || strcmp(argv[1], "run") != 0) return 64;
 
     const char *socket_path = argv[2];
     const char *vid_text = argv[3];
@@ -134,7 +141,9 @@ int main(int argc, char **argv) {
     if (!*argv[6] || *end || qemu_pid <= 1 || qemu_pid > INT_MAX) return 64;
     const char *app_pid_text = argv[7];
     const char *serial_spec = argc >= 9 ? argv[8] : "";
-    const char *vm_root = argc == 10 ? argv[9] : "";
+    const char *vm_root = argc >= 10 ? argv[9] : "";
+    const char *allow_storage = argc == 11 ? argv[10] : "1";
+    if (strcmp(allow_storage, "0") != 0 && strcmp(allow_storage, "1") != 0) return 64;
 
     int qemu_fd = connect_qemu_socket(socket_path, (pid_t)qemu_pid);
     if (qemu_fd < 0) {
@@ -189,6 +198,7 @@ int main(int argc, char **argv) {
     xpc_dictionary_set_string(request, "app", app_pid_text);
     if (*serial_spec) xpc_dictionary_set_string(request, "serial", serial_spec);
     if (*vm_root) xpc_dictionary_set_string(request, "vm_root", vm_root);
+    xpc_dictionary_set_string(request, "allow_storage", allow_storage);
     xpc_dictionary_set_fd(request, "socket", qemu_fd);
     xpc_dictionary_set_fd(request, "status", status_pipe[1]);
     close(qemu_fd);
@@ -217,20 +227,42 @@ int main(int argc, char **argv) {
     }
 
     char buf[512];
-    while (!g_stop) {
+    bool stop_sent = false;
+    int64_t stop_deadline_ms = 0;
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    while (true) {
+        int timeout_ms = 250;
+        if (stop_sent) {
+            int64_t remaining = stop_deadline_ms - monotonic_ms();
+            if (remaining <= 0) break;
+            if (remaining < timeout_ms) timeout_ms = (int)remaining;
+        }
         struct pollfd fds[2];
         fds[0].fd = status_pipe[0];
         fds[0].events = POLLIN;
         fds[0].revents = 0;
-        fds[1].fd = g_wake_pipe[0];
+        fds[1].fd = stop_sent ? -1 : g_wake_pipe[0];
         fds[1].events = POLLIN;
         fds[1].revents = 0;
-        int ready = poll(fds, 2, 250);
+        int ready = poll(fds, stop_sent ? 1 : 2, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (g_stop || (fds[1].revents & POLLIN)) break;
+        if (!stop_sent && (g_stop || (fds[1].revents & POLLIN))) {
+            // Request daemon shutdown FIRST while keeping status_pipe open so
+            // rollback progress and any remount error lines flush within one
+            // shared 19 s deadline.
+            xpc_object_t stop_req = xpc_dictionary_create(NULL, NULL, 0);
+            xpc_dictionary_set_string(stop_req, "operation", "stop");
+            xpc_connection_send_message_with_reply(connection, stop_req, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
+                (void)reply;
+                dispatch_semaphore_signal(stopped);
+            });
+            xpc_release(stop_req);
+            stop_sent = true;
+            stop_deadline_ms = monotonic_ms() + 19000;
+        }
         if (fds[0].revents & POLLIN) {
             ssize_t n = read(status_pipe[0], buf, sizeof(buf));
             if (n > 0) {
@@ -248,15 +280,20 @@ int main(int argc, char **argv) {
     close(g_wake_pipe[1]);
     g_wake_pipe[0] = g_wake_pipe[1] = -1;
 
-    xpc_object_t stop_req = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_string(stop_req, "operation", "stop");
-    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
-    xpc_connection_send_message_with_reply(connection, stop_req, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
-        (void)reply;
-        dispatch_semaphore_signal(stopped);
-    });
-    xpc_release(stop_req);
-    (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC));
+    if (!stop_sent) {
+        xpc_object_t stop_req = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(stop_req, "operation", "stop");
+        xpc_connection_send_message_with_reply(connection, stop_req, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
+            (void)reply;
+            dispatch_semaphore_signal(stopped);
+        });
+        xpc_release(stop_req);
+        stop_deadline_ms = monotonic_ms() + 19000;
+    }
+    int64_t wait_ms = stop_deadline_ms - monotonic_ms();
+    if (wait_ms > 0) {
+        (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC));
+    }
     xpc_connection_cancel(connection);
     xpc_release(connection);
     return 0;

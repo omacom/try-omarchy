@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import struct
 import sys
@@ -22,9 +23,29 @@ def recv_exact(sock: socket.socket, count: int) -> bytes:
     return bytes(buf)
 
 
+def check_eject_socket(eject_sock_path: str) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5.0)
+        sock.connect(eject_sock_path)
+        sock.sendall(b'{"id":1,"op":"ping"}\n')
+        buf = bytearray()
+        while len(buf) < 4096:
+            chunk = sock.recv(256)
+            if not chunk:
+                raise RuntimeError("unexpected EOF on usb-eject socket")
+            buf.extend(chunk)
+            if b"\n" in buf:
+                break
+        line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace")
+        reply = json.loads(line)
+        if reply != {"id": 1, "status": "ready", "version": 1}:
+            raise RuntimeError(f"unexpected usb-eject reply: {reply!r}")
+        print("usb-eject handshake ok: ready v1")
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: usb-redir-check.py SOCKET_PATH", file=sys.stderr)
+    if len(sys.argv) not in (2, 3):
+        print("usage: usb-redir-check.py SOCKET_PATH [EJECT_SOCKET_PATH]", file=sys.stderr)
         return 64
     sock_path = sys.argv[1]
     version = b"omarchy-e2e-usb-redir".ljust(64, b"\x00")
@@ -47,6 +68,9 @@ def main() -> int:
         if "qemu" not in peer_version.lower():
             raise RuntimeError(f"unexpected peer version: {peer_version!r}")
         print(f"usb-redir handshake ok: {peer_version}")
+
+    if len(sys.argv) == 3:
+        check_eject_socket(sys.argv[2])
     return 0
 
 
