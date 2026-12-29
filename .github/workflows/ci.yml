@@ -100,6 +100,14 @@ jobs:
           command -v lua5.4 >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq lua5.4; }
           make test-guest
 
+      - name: Benchmark worker on Linux
+        run: |
+          pkg-config --exists egl gl sqlite3 zlib || {
+            sudo apt-get update -q
+            sudo apt-get install -yq libegl-dev libgl-dev libsqlite3-dev zlib1g-dev
+          }
+          make test-benchmark
+
       - name: Guest shell scripts (bash -n, ShellCheck errors)
         run: |
           git ls-files guest | while read -r f; do

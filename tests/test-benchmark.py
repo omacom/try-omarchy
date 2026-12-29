@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Exercise the actual worker, measurement boundaries and report math without a VM."""
+
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "benchmarks"))
+import measure
+import report
+import vm
+
+DESKTOP = {
+    "cpus": 8, "display": [1920, 1080, 1, 60.0], "kernel": "7.3.8-37-omarchy",
+    "ticks": [10, 0, 2, 88, 0, 0, 0, 0], "total_mib": 7905, "used_mib": 1234, "swap_mib": 0,
+    "omarchy": "4.6.0.r9882-1", "package": "0.1.0-58", "compiler": "16.1.1", "mesa": "1:26.3.3-2",
+}
+
+
+class WorkerTests(unittest.TestCase):
+    def test_driver_loads_and_shell_parses(self):
+        subprocess.run(["bash", "-n", ROOT / "tests/e2e/run.sh"], check=True)
+        subprocess.run([sys.executable, vm.HERE / "run.py", "--help"], check=True, stdout=subprocess.PIPE)
+        compile((vm.HERE / "guest.py").read_text(), "guest.py", "exec")
+
+    @unittest.skipUnless(platform.machine() in ("arm64", "aarch64"), "the CPU kernel uses AArch64")
+    def test_workloads(self):
+        expected = {
+            "cpu": 20397177137931417, "parallel": 498224669599865573, "archive": 16 * 2**20,
+            "copy": 1375731729, "chase": 18688187, "sqlite": 16250325000, "files": 31316,
+            "write": 64 * 2**20, "read": 146395, "tcp": 16000, "bulk": 32 * 2**20,
+        }
+        self.assertEqual(set(expected) | measure.GRAPHICS | {"shared"}, set(measure.CASES))
+        with tempfile.TemporaryDirectory() as scratch, measure.echo_server() as port:
+            directory = Path(scratch)
+            worker = directory / "worker"
+            if sys.platform == "darwin":
+                measure.compile_native(directory)
+                host = measure.Host(directory)
+                self.assertIn(host.locked(), (-1, 0, 1))
+                before = host.snapshot({"launcher": os.getpid()})
+            else:
+                subprocess.run([*vm.CFLAGS, "-lEGL", "-lGL", "-o", worker], cwd=vm.HERE, check=True)
+            for case, check in expected.items():
+                with self.subTest(case=case):
+                    args = ["127.0.0.1", str(port)] if case in ("tcp", "bulk") else []
+                    output = subprocess.check_output([worker, case, *args], input="\n", text=True,
+                                                     cwd=directory, timeout=60)
+                    header, line = output.splitlines()
+                    self.assertTrue(header.startswith("ready "))
+                    self.assertEqual(measure.parse_trial(case, line)["check"], check)
+            if sys.platform == "darwin":
+                interval = host.interval(before, host.snapshot({"launcher": os.getpid()}))
+                self.assertGreater(interval["cpu_seconds_by_process"]["launcher_children"], 0)
+                self.assertGreater(interval["footprint_mib_by_process"]["launcher"], 0)
+
+    def test_rejects_bad_timings_and_incomplete_frames(self):
+        valid = "120 40 3" + " 1" * 120
+        self.assertEqual(len(measure.parse_trial("draw", valid)["frames_ns"]), 120)
+        for case, line in (("draw", "1 2 3"), ("upload", valid.replace("120", "119")),
+                           ("cpu", valid), ("cpu", "0 1 1"), ("cpu", "nan 1 1"), ("cpu", "1 -1 1"),
+                           ("cpu", "1 1 18446744073709551616"), ("cpu", "1 2 3\n4 5 6")):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                measure.parse_trial(case, line)
+
+    def test_worker_must_reply_within_limits(self):
+        for message in (b"x" * 129 + b"\n", b"incomplete", b""):
+            read, write = os.pipe()
+            with os.fdopen(read, "rb") as stream, os.fdopen(write, "wb", buffering=0) as writer:
+                writer.write(message)
+                with self.assertRaises(RuntimeError):
+                    vm.reply(stream, limit=128, timeout=0.01)
+
+    def test_guest_report_is_a_fixed_schema(self):
+        self.assertEqual(vm.check_desktop(DESKTOP), DESKTOP)
+        for change in ({"cpus": True}, {"ticks": [1]}, {"compiler": "16\nhello"}, {"unknown": 1},
+                       {"display": [1, 1, 1, float("nan")]}, {"used_mib": 9000}, {"swap_mib": -1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                vm.check_desktop({**DESKTOP, **change})
+
+    def test_only_the_test_launcher_and_its_bridges_are_sampled(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            (directory / ".qemu.pid").write_text("90")
+            (directory / ".run-qemu-gpu.owner").write_text("run-qemu-gpu:v2:89")
+            rows = [f"{i} /App Name/omarchy-vm-helper --bridge-{name} 90 /tmp/socket"
+                    for i, name in enumerate(vm.BRIDGES + ["native-audio", "guest-status"], 91)]
+            rows.append("111 /App Name/omarchy-vm-helper --bridge-camera 900 /tmp/other")
+            with patch("vm.subprocess.check_output", side_effect=["89", "90 91", "\n".join(rows)]):
+                pids = vm.processes(88, directory / "qmp.sock")
+            self.assertEqual((pids["helper"], pids["launcher"], pids["qemu"]), (88, 89, 90))
+            self.assertNotIn(111, pids.values())
+            with patch("vm.subprocess.check_output", return_value="42"), self.assertRaises(RuntimeError):
+                vm.processes(88, directory / "qmp.sock")
+
+    def test_failed_measurement_still_closes_the_disposable_session(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            helper = root / "Contents/MacOS/omarchy-vm-helper"
+            helper.parent.mkdir(parents=True)
+            helper.write_text("""#!/bin/sh
+read config
+printf '%s' "$config" > "$OMARCHY_QEMU_GPU_STATE_ROOT/config"
+echo '[qemu-gpu] Ready. QMP: /tmp/omarchy-qemu-gpu.abc123/qmp.sock' >&2
+cat >/dev/null
+touch "$OMARCHY_QEMU_GPU_STATE_ROOT/closed"
+echo '{"event":"exited","status":0}'
+""")
+            helper.chmod(0o700)
+            with patch.dict(os.environ, OMARCHY_QEMU_GPU_STATE_ROOT="/unused", OMARCHY_QEMU_GPU_USB_HOST="other"):
+                with patch("vm.subprocess.run") as prepare:
+                    session = vm.VM(root, root, False)
+                    self.assertIn("--prepare-in", prepare.call_args.args[0])
+            state = session.work / "state"
+            state.mkdir(parents=True)
+            self.assertNotIn("OMARCHY_QEMU_GPU_USB_HOST", session.env)
+            session.ssh = ["sh", "-c", 'test -s "$1"', "probe", str(state / "config")]
+            with self.assertRaisesRegex(RuntimeError, "measurement aborted"):
+                with session.boot():
+                    self.assertEqual(json.loads((state / "config").read_text())["storageRoot"], str(state))
+                    raise RuntimeError("measurement aborted")
+            self.assertTrue((state / "closed").is_file())
+
+
+def trial(ms):
+    return {"check": 42, "wall_ns": ms * 1000000, "cpu_ns": ms * 500000, "frames_ns": [],
+            "host": {"cpu_ms": ms, "gpu_ms": None, "footprint_mib_by_process": {"worker": 12}}}
+
+
+def run_fixture():
+    run = {"trials": 3}
+    for key, times in (("before", [8, 10, 60]), ("after", [9, 12, 100]), ("try", [21, 22, 23])):
+        run[key] = {}
+        for case in measure.CASES:
+            if key != "try" and case == "shared":
+                continue
+            trials = [trial(ms) for ms in times]
+            if case in measure.GRAPHICS:
+                for t in trials:
+                    t["frames_ns"] = [1000] * 110 + [9000] * 10
+            run[key][case] = {"detail": "GPU", "trials": trials}
+    return run
+
+
+class ReportTests(unittest.TestCase):
+    def test_pools_bracketing_runs_and_compares_durations(self):
+        result = report.summarize(run_fixture())["work"]
+        self.assertEqual(result["cpu"]["native"]["median_ms"], 11)
+        self.assertEqual(result["cpu"]["try"]["median_ms"], 22)
+        self.assertEqual(result["cpu"]["time_ratio"], 2)
+        self.assertEqual(result["cpu"]["extra_time_percent"], 100)
+        self.assertEqual(result["cpu"]["throughput_percent_of_native"], 50)
+        self.assertAlmostEqual(result["cpu"]["drift_percent"], 20)
+        self.assertEqual(result["shared"], result["files"])
+        self.assertEqual(result["draw"]["native"]["frame_p95_ms"], 0.009)
+        self.assertIsNone(result["cpu"]["native"]["host_gpu_ms"])
+        json.dumps(result, allow_nan=False)
+
+    def test_incomplete_or_different_work_cannot_be_compared(self):
+        for key in ("before", "after", "try"):
+            run = run_fixture()
+            run[key]["cpu"]["trials"][0]["check"] = 43
+            with self.assertRaises(ValueError):
+                report.summarize(run)
+            run[key]["cpu"]["trials"].pop(0)
+            with self.assertRaises(ValueError):
+                report.summarize(run)
+
+    def test_native_report_can_stand_alone(self):
+        run = run_fixture()
+        del run["try"], run["after"]
+        run.update(host={"cpus": 8, "chip": "Test", "macos": "15", "memory_mib": 16384},
+                   idle_seconds=5, mac_idle={"intervals": [{"seconds": 1, "system_cpu_percent": 7,
+                                                           "system_gpu_percent": None}]})
+        run["summary"] = report.summarize(run)
+        text = report.markdown(run)
+        self.assertIn("Short run", text)
+        self.assertIn("7.00%", text)
+        self.assertNotIn("Extra time", text)
+        self.assertNotIn("shared", run["summary"]["work"])
+
+    def test_idle_uses_deltas_and_keeps_guest_and_host_separate(self):
+        process = {"identity": 7, "cpu_seconds": 1, "reaped_cpu_seconds": 2, "physical_footprint_mib": 500,
+                   "disk_read_bytes": 4, "disk_written_bytes": 0, "interrupt_wakeups": 0,
+                   "package_idle_wakeups": 0, "pageins": 1}
+        first = {"time": 0, "processes": {"launcher": process, "qemu": process.copy()},
+                 "system": ([0, 0, 0, 0], 0), "gpu_ns": 10, "device_percent": 30}
+        last = deepcopy(first)
+        last.update(time=2, system=([0, 1, 3, 0], 3), gpu_ns=4000010)
+        last["processes"]["launcher"].update(cpu_seconds=1.125, reaped_cpu_seconds=2.25)
+        last["processes"]["qemu"].update(cpu_seconds=1.125, disk_read_bytes=14, reaped_cpu_seconds=10)
+        host = measure.Host.__new__(measure.Host)
+        host.modulus = 2**32
+        interval = host.interval(first, last)
+        end = dict(DESKTOP, ticks=[11, 0, 2, 97, 0, 0, 0, 0])
+        summary = report.idle_summary({"intervals": [interval], "guest_start": DESKTOP, "guest_end": end})
+        self.assertEqual(summary["cpu_one_core_percent"], 25)
+        self.assertEqual(summary["system_cpu_percent"], 25)
+        self.assertEqual(summary["system_gpu_percent"], 30)
+        self.assertEqual(summary["gpu_ms_per_s"], 2)
+        self.assertEqual(summary["footprint_mib"], 1000)
+        self.assertEqual(summary["disk_read_bytes_per_s"], 5)
+        self.assertAlmostEqual(summary["guest_cpu_percent"], 10)
+        self.assertEqual(summary["guest_used_mib"], 1234)
+        last["gpu_ns"] = 9
+        self.assertIsNone(host.interval(first, last)["gpu_ms"])
+        last["processes"]["qemu"]["identity"] = 8
+        with self.assertRaises(RuntimeError):
+            host.interval(first, last)
+
+
+if __name__ == "__main__":
+    unittest.main()

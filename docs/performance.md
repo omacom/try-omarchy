@@ -6,6 +6,47 @@ graphics therefore still have command translation, synchronization, upload, and
 presentation costs. See [architecture](architecture.md) and QEMU's
 [virtio-gpu documentation](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html).
 
+## Benchmark Try against this Mac
+
+Use an Apple Silicon Mac with Docker running and a development app from `make app`. Leave the Mac on power, with a quiet desktop and the same display settings between runs. A Try window opens twice. Close other test VMs first.
+
+```sh
+make benchmark
+make benchmark BENCHMARK_ARGS="--quick"
+make benchmark BENCHMARK_ARGS="--fullscreen --trials 20 --seconds 120"
+make benchmark BENCHMARK_ARGS="--native-only"
+```
+
+The default run takes about ten minutes. Read `results.md` in the new `dist/benchmarks/<UTC>/` directory. `results.json` keeps every timed trial, frame, one-second sample, version and workload digest. Use `--out DIR` for a new directory or `--app PATH` for another development build. `--quick` checks the setup with three trials and five-second windows. Use the full run for decisions.
+
+The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loopback SSH port. The app's run mode starts QEMU and the Mac bridges with default resources and a single window. The first boot provisions the desktop and builds the worker with tools in the image. No package install is needed. The VM and its test key are removed on exit.
+
+1. With Try shut down, sample the Mac and run the native workloads.
+2. Boot the provisioned VM. Leave it alone for 60 seconds (`--settle`), then sample the empty desktop for 60 seconds (`--seconds`).
+3. Run the same work in Try. Settle and sample again to see what memory and activity remain.
+4. Shut Try down, repeat the Mac sample and rerun the native workloads.
+
+### Reading the numbers
+
+The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run.
+
+**Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. Check the spread and drift between native runs before drawing conclusions. Repeat small differences on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
+
+| Work | What the comparison includes |
+| --- | --- |
+| Compute and memory | One and four threads, a zlib round trip, 32 copies of 128 MiB and dependent loads over a shuffled 128 MiB array |
+| SQLite | 50,000 indexed inserts in 100 WAL transactions with full synchronization and a checked aggregate |
+| Files | Create, write 4 KiB, rename, read, verify and unlink. Compare the guest disk and the Mac share separately with native APFS on the same volume |
+| Streaming I/O | Buffered writes with one `fsync` and repeated cached reads. Filesystem caches and durability semantics differ. Neither measures raw SSD speed |
+| TCP | The same Mac loopback echo server, directly or through Try's NAT. Small requests measure latency. Larger requests move 32 MiB each way |
+| Graphics | Accelerated native OpenGL and guest VirGL. Each offscreen 1920×1080 frame draws 576 tiles or uploads and draws a new RGBA texture. Timings include the wait for GPU completion and exclude presentation and input latency |
+
+**Idle CPU** counts QEMU, the run-mode helper, launcher, its short-lived children and bridge processes. 100% is one logical core. The whole-Mac percentage includes all cores and other apps. Mac CPU time during a trial covers the native worker or Try's processes, including the cost of the guest's start and result messages. The echo server is outside both groups.
+
+**Memory** sums macOS physical footprint charges, including compressed memory. It excludes other processes such as WindowServer. Linux's estimate uses `MemTotal - MemAvailable`. Guest usage is already inside the VM's footprint. Do not add the two or interpret their difference as wasted RAM.
+
+**GPU time** is the change in the Mac driver's [per-client counters](https://github.com/adammikulis/metal-smi#how-it-works) for QEMU or the native graphics worker. Queues can overlap. Whole-device utilization includes every app. Missing or decreasing GPU counters are unavailable. Disk bytes, page-ins and wakeups in the JSON are host process counters.
+
 ## App Nap
 
 macOS naps an app none of whose windows can be seen: the screen locked, the

@@ -1,0 +1,210 @@
+"""Sample the whole Mac and only the processes belonging to this run."""
+
+from contextlib import contextmanager
+import ctypes
+import importlib
+import re
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+
+from vm import CFLAGS, HERE, HOME, ROOT, reply
+
+sys.path.insert(0, str(ROOT / "scripts"))
+profile = importlib.import_module("profile-process")
+CASES = ("cpu", "parallel", "archive", "copy", "chase", "sqlite", "files", "shared", "write", "read",
+         "tcp", "bulk", "draw", "upload")
+GRAPHICS = {"draw", "upload"}
+
+
+def compile_native(directory):
+    subprocess.run([*CFLAGS, "-framework", "OpenGL", "-o", directory / "worker"], cwd=HERE, check=True)
+    subprocess.run(["cc", "-O2", "-fobjc-arc", "-dynamiclib", "gpu.m", "-framework", "Foundation",
+                    "-framework", "IOKit", "-o", directory / "gpu.dylib"], cwd=HERE, check=True)
+
+
+def difference(before, after):
+    if before is None or after is None or after < before:
+        return None
+    return after - before
+
+
+class Host:
+    def __init__(self, directory):
+        self.read = profile.darwin_reader()
+        self.system, self.modulus = profile.system_reader("Darwin")
+        sensors = ctypes.CDLL(str(directory / "gpu.dylib"))
+        self.locked = sensors.screen_locked
+        self.gpu = sensors.sample_gpu
+        self.gpu.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        self.gpu.restype = ctypes.c_int64
+        self.identities = {}
+
+    def snapshot(self, pids):
+        device = ctypes.c_int()
+        gpu = self.gpu(pids.get("qemu", pids.get("native", 0)), ctypes.byref(device))
+        processes = {name: self.read(pid) for name, pid in pids.items()}
+        for name, record in processes.items():
+            if name != "native" and self.identities.setdefault(name, record["identity"]) != record["identity"]:
+                raise RuntimeError(f"{name} restarted during the benchmark")
+        return {
+            "time": time.monotonic(),
+            "system": self.system(),
+            "gpu_ns": gpu if gpu >= 0 else None,
+            "device_percent": device.value if 0 <= device.value <= 100 else None,
+            "processes": processes,
+        }
+
+    def interval(self, before, after):
+        seconds = after["time"] - before["time"]
+        if seconds <= 0 or before["processes"].keys() != after["processes"].keys():
+            raise RuntimeError("Invalid process interval")
+        cpu = {}
+        footprint = {}
+        counters = ("disk_read_bytes", "disk_written_bytes", "interrupt_wakeups", "package_idle_wakeups", "pageins")
+        totals = dict.fromkeys(counters, 0)
+        for name, end in after["processes"].items():
+            start = before["processes"][name]
+            if start["identity"] != end["identity"]:
+                raise RuntimeError(f"{name} restarted during the benchmark")
+            cpu[name] = end["cpu_seconds"] - start["cpu_seconds"]
+            if name == "launcher":
+                cpu["launcher_children"] = end["reaped_cpu_seconds"] - start["reaped_cpu_seconds"]
+            footprint[name] = end["physical_footprint_mib"]
+            for key in counters:
+                totals[key] += end[key] - start[key]
+        if any(value < 0 for value in (*cpu.values(), *totals.values())):
+            raise RuntimeError("Host accounting counter went backwards")
+        gpu_ns = difference(before["gpu_ns"], after["gpu_ns"])
+        return {
+            "seconds": seconds,
+            "system_cpu_percent": profile.system_percent(before["system"], after["system"], self.modulus),
+            "system_gpu_percent": after["device_percent"],
+            "gpu_ms": gpu_ns / 1e6 if gpu_ns is not None else None,
+            "cpu_ms": sum(cpu.values()) * 1000,
+            "cpu_seconds_by_process": cpu,
+            "footprint_mib_by_process": footprint,
+            **totals,
+        }
+
+
+def idle(host, seconds, pids, monitor=None, vm=None):
+    if vm:
+        first = vm.desktop()
+    intervals = []
+    locked = host.locked()
+    previous = host.snapshot(pids)
+    started = previous["time"]
+    for i in range(1, seconds + 1):
+        time.sleep(max(0, started + i - time.monotonic()))
+        if monitor:
+            monitor.check()
+        current = host.snapshot(pids)
+        interval = host.interval(previous, current)
+        if not 0.5 < interval["seconds"] < 1.5:
+            raise RuntimeError("Interrupted idle sample")
+        intervals.append(interval)
+        previous = current
+    if locked != host.locked():
+        raise RuntimeError("Mac lock state changed during idle sampling")
+    result = {"intervals": intervals, "mac_locked": bool(locked) if locked >= 0 else None}
+    if vm:
+        last = vm.desktop()
+        if any(first[k] != last[k] for k in ("display", "cpus", "total_mib", "kernel", "omarchy", "package")):
+            raise RuntimeError("The guest configuration changed during sampling")
+        result["guest_start"] = first
+        result["guest_end"] = last
+    return result
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(10)
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        while True:
+            data = self.request.recv(65536)
+            if not data:
+                return
+            self.request.sendall(data)
+
+
+@contextmanager
+def echo_server():
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as server:
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def parse_trial(case, line):
+    fields = line.split(" ")
+    if (len(fields) != (123 if case in GRAPHICS else 3) or
+            any(not re.fullmatch(r"[0-9]{1,20}", field) for field in fields)):
+        raise ValueError(f"Malformed {case} trial")
+    wall, cpu, check, *frames = map(int, fields)
+    if not (0 < wall <= 30e9 and 0 <= cpu <= 30e9 * 128 and check < 2**64 and
+            all(n > 0 for n in frames) and (not frames or sum(frames) == wall)):
+        raise ValueError(f"Invalid {case} timing")
+    return {"wall_ns": wall, "cpu_ns": cpu, "check": check, "frames_ns": frames}
+
+
+def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
+    args = ["files" if case == "shared" else case]
+    if case in ("tcp", "bulk"):
+        args += ["10.0.2.2" if vm else "127.0.0.1", str(port)]
+    if vm:
+        cwd = "/mnt/mac" if case == "shared" else HOME
+        command = vm.user(f"cd {cwd} && exec {HOME}/worker " + " ".join(args))
+    else:
+        command = [directory / "worker", *args]
+    with subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          bufsize=0) as worker:
+        try:
+            selected = pids if vm else {"native": worker.pid}
+            header = reply(worker.stdout)
+            if not re.fullmatch(r"ready [a-zA-Z0-9+:.(),_ /-]{1,160}", header):
+                raise ValueError(f"Invalid {case} worker header")
+            trials = []
+            expected = None
+            for n in range(repeats + 2):
+                if monitor:
+                    monitor.check()
+                before = host.snapshot(selected)
+                worker.stdin.write(b"\n")
+                trial = parse_trial(case, reply(worker.stdout))
+                interval = host.interval(before, host.snapshot(selected))
+                if expected is not None and trial["check"] != expected:
+                    raise ValueError(f"{case} changed its result between trials")
+                expected = trial["check"]
+                if n >= 2:
+                    trials.append({**trial, "host": interval})
+            worker.stdin.close()
+            if worker.wait(timeout=30):
+                raise RuntimeError(f"{case} verification failed")
+            if monitor:
+                monitor.check()
+            return {"detail": header[6:], "trials": trials}
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+
+def run_suite(host, label, repeats, directory, pids=None, vm=None, monitor=None):
+    results = {}
+    print(label, end="", flush=True)
+    with echo_server() as port:
+        for case in CASES:
+            if case == "shared" and not vm:
+                continue
+            print(f"  {case}", end="", flush=True)
+            results[case] = workload(host, case, repeats, directory, port, pids, vm, monitor)
+    print(flush=True)
+    return results
