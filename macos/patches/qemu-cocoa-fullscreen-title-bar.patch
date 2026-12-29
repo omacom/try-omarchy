@@ -10,12 +10,18 @@ guest's own bar is in that strip, so AppKit's title bar comes down blank over
 the guest right below it.
 
 While a head's window covers the camera strip, hide that title bar's content,
-let the mouse through it and hold its alpha at 0. The title bar is found
-through public AppKit only: it is the close button's window, when that is a
-child of the VM's window. Otherwise nothing changes. AppKit gets it back when
-the window stops covering the strip and before the way out of full screen, so
-a windowed VM keeps its title bar. The menu bar that non-immersive full screen
-reveals is unaffected.
+let the mouse through it and hold its alpha at 0. That includes the menu bar
+reveal of non-immersive full screen: the menu bar comes out, the title bar and
+its window buttons do not. The title bar is found through public AppKit only:
+it is the close button's window, when that is a child of the VM's window.
+Otherwise nothing changes.
+
+AppKit gets the title bar back when the window stops covering the strip,
+before the way out of full screen, and when AppKit detaches or replaces it.
+While the window stays in full screen, the title bar gets the alpha AppKit last
+set, so one that AppKit had faded out stays out of sight. On the way out and
+out of full screen its alpha is 1, so a windowed VM keeps its title bar and
+window buttons.
 
 AppKit can attach the title bar after the notification that the window entered
 full screen or changed geometry, so it is looked up again on the next turn of
@@ -25,16 +31,18 @@ the strip, so the title bar is hidden and the window raised again.
 diff --git a/ui/cocoa.m b/ui/cocoa.m
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
-@@ -834,6 +834,8 @@
+@@ -834,6 +834,10 @@
      bool notchLeaving;
      bool notchBoundsWarned;
      bool menuTracking;
 +    NSWindow *notchTitleBar;
 +    BOOL notchTitleBarIgnoredMouse;
++    CGFloat notchTitleBarAlpha;
++    bool notchTitleBarHiding;
      /* Host Command keys currently held down in the guest. */
      BOOL leftCommandGuestDown;
      BOOL rightCommandGuestDown;
-@@ -842,6 +844,9 @@
+@@ -842,6 +846,9 @@
  - (bool) coversNotch;
  - (void) updateNotchLevel;
  - (void) updateNotchReveal;
@@ -44,7 +52,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  - (bool) usesImmersivePointerTracking;
  - (void) updatePointerTracking;
  - (bool) vmHasTheKeyboard;
-@@ -1847,6 +1852,7 @@
+@@ -1847,6 +1854,7 @@
  {
      COCOA_DEBUG("QemuCocoaView: dealloc\n");
  
@@ -52,7 +60,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      if (eventsTap) {
          CFRelease(eventsTap);
      }
-@@ -2181,7 +2187,83 @@
+@@ -2181,7 +2189,105 @@
          }
      } else if (!covered || notchLeaving) {
          notchBoundsWarned = false;
@@ -76,9 +84,10 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +/*
 + * AppKit reveals the full-screen title bar below the menu bar's strip, which
 + * is over the guest once the window covers the camera strip. Keep it hidden
-+ * there. AppKit owns the window and fades it in by its alpha, so its alpha is
-+ * watched; detaching it or changing the style mask would disturb AppKit's
-+ * full-screen layout.
++ * there, also while non-immersive full screen has the menu bar out. AppKit
++ * owns the window and fades it in by its alpha, so its alpha is watched;
++ * detaching it or changing the style mask would disturb AppKit's full-screen
++ * layout.
 + */
 +- (void) updateNotchTitleBar
 +{
@@ -90,45 +99,66 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +    }
 +    titleBar = cocoa_full_screen_title_bar([self window]);
 +    if (!titleBar) {
++        /* AppKit detached it or is replacing it. */
++        [self restoreNotchTitleBar];
 +        return;
 +    }
 +    if (titleBar != notchTitleBar) {
 +        [self restoreNotchTitleBar];
 +        notchTitleBar = [titleBar retain];
 +        notchTitleBarIgnoredMouse = [titleBar ignoresMouseEvents];
++        notchTitleBarAlpha = [titleBar alphaValue];
 +        [titleBar addObserver:self forKeyPath:@"alphaValue" options:0
 +                      context:&cocoa_title_bar_alpha_context];
 +    }
 +    [self hideNotchTitleBar];
 +}
 +
++/* Setting the alpha here notifies the observer, which calls this again. */
 +- (void) hideNotchTitleBar
 +{
++    if (notchTitleBarHiding) {
++        return;
++    }
++    notchTitleBarHiding = true;
 +    [[notchTitleBar contentView] setHidden:YES];
 +    [notchTitleBar setIgnoresMouseEvents:YES];
 +    if ([notchTitleBar alphaValue] > 0) {
 +        [notchTitleBar setAlphaValue:0];
 +    }
++    notchTitleBarHiding = false;
 +}
 +
-+/* The alpha stays AppKit's to set again. */
++/*
++ * In full screen AppKit gets back the alpha it last set: it may have faded the
++ * title bar out. It may not set the alpha again on the way out, so the title
++ * bar leaves full screen visible.
++ */
 +- (void) restoreNotchTitleBar
 +{
-+    if (!notchTitleBar) {
++    NSWindow *titleBar = notchTitleBar;
++    bool staysFullScreen = !notchLeaving &&
++                           ([[self window] styleMask] & NSWindowStyleMaskFullScreen);
++
++    if (!titleBar) {
 +        return;
 +    }
-+    [notchTitleBar removeObserver:self forKeyPath:@"alphaValue"
-+                          context:&cocoa_title_bar_alpha_context];
-+    [notchTitleBar setIgnoresMouseEvents:notchTitleBarIgnoredMouse];
-+    [[notchTitleBar contentView] setHidden:NO];
-+    [notchTitleBar release];
 +    notchTitleBar = nil;
++    [titleBar removeObserver:self forKeyPath:@"alphaValue"
++                     context:&cocoa_title_bar_alpha_context];
++    [titleBar setIgnoresMouseEvents:notchTitleBarIgnoredMouse];
++    [[titleBar contentView] setHidden:NO];
++    [titleBar setAlphaValue:staysFullScreen ? notchTitleBarAlpha : 1];
++    [titleBar release];
 +}
 +
 +- (void) observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
 +                         change:(NSDictionary *)change context:(void *)context
 +{
 +    if (context == &cocoa_title_bar_alpha_context) {
++        if (!notchTitleBarHiding) {
++            notchTitleBarAlpha = [notchTitleBar alphaValue];
++        }
 +        [self hideNotchTitleBar];
 +        return;
      }
@@ -136,7 +166,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  }
  
  /*
-@@ -2213,6 +2295,8 @@
+@@ -2213,6 +2319,8 @@
      if (reveal != notchReveal) {
          notchReveal = reveal;
          [self updateNotchLevel];
@@ -145,7 +175,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      }
  }
  
-@@ -3701,6 +3785,10 @@
+@@ -3713,6 +3821,10 @@
      [view updateScale];
      [view updateUIInfo];
      [view updateNotchLevel];
@@ -156,16 +186,16 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
  }
  
  /* Every window is a head's; the notification says which. */
-@@ -3767,6 +3855,12 @@
- - (void)windowWillExitFullScreen:(NSNotification *)notification
- {
+@@ -3781,6 +3893,12 @@
      [cocoa_view_of_window([notification object]) setNotchLeaving:true];
-+}
-+
+ }
+ 
 +/* Still in full screen: the level and the title bar follow the strip again. */
 +- (void)windowDidFailToExitFullScreen:(NSWindow *)window
 +{
 +    [cocoa_view_of_window(window) setNotchLeaving:false];
- }
- 
++}
++
  - (void)windowDidExitFullScreen:(NSNotification *)notification
+ {
+     QemuCocoaView *view = cocoa_view_of_window([notification object]);

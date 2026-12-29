@@ -68,8 +68,9 @@ class CocoaFullscreenTitleBarTests(unittest.TestCase):
                         "dlsym", "SLS", "CGS"):
             self.assertNotIn(private, text)
         for change in ("orderOut", "removeChildWindow", "setParentWindow", "setStyleMask",
-                       "styleMask", "setFrame", "close]"):
+                       "setFrame", "close]"):
             self.assertNotIn(change, text)
+        self.assertNotRegex(text, r"styleMask\s*[|&^]?=(?!=)")
 
     def test_title_bar_is_the_close_buttons_window_only_as_a_child(self) -> None:
         lookup = block(patched(), LOOKUP)
@@ -81,7 +82,39 @@ class CocoaFullscreenTitleBarTests(unittest.TestCase):
         update = block(patched(), UPDATE)
         self.assertIn("if (![self coversNotch] || head->full_screen_entering || notchLeaving) {\n"
                       "        [self restoreNotchTitleBar];\n        return;", update)
-        self.assertNotIn("setAlphaValue", block(patched(), RESTORE))
+
+    def test_a_menu_bar_reveal_does_not_bring_it_back(self) -> None:
+        update = block(patched(), UPDATE)
+        for state in ("notchReveal", "immersive_mode_enabled", "menuTracking"):
+            self.assertNotIn(state, update)
+
+    def test_a_missing_title_bar_lets_go_of_the_old_one(self) -> None:
+        update = block(patched(), UPDATE)
+        missing = update[update.index("    if (!titleBar) {"):]
+        self.assertIn("[self restoreNotchTitleBar];", missing[:missing.index("return;")])
+
+    def test_restore_undoes_everything_once_it_stops_watching(self) -> None:
+        restore = block(patched(), RESTORE)
+        stopped = restore.index("removeObserver:self")
+        self.assertLess(restore.index("notchTitleBar = nil;"), stopped)
+        for undo in ("setIgnoresMouseEvents:notchTitleBarIgnoredMouse]", "setHidden:NO]",
+                     "setAlphaValue:staysFullScreen ? notchTitleBarAlpha : 1]", "[titleBar release];"):
+            self.assertLess(stopped, restore.index(undo))
+
+    def test_appkits_alpha_is_remembered_but_not_our_own(self) -> None:
+        update = block(patched(), UPDATE)
+        self.assertLess(update.index("notchTitleBarAlpha = [titleBar alphaValue];"),
+                        update.index("[self hideNotchTitleBar];"))
+        observe = block(patched(), OBSERVE)
+        self.assertLess(observe.index("        if (!notchTitleBarHiding) {\n"
+                                      "            notchTitleBarAlpha = [notchTitleBar alphaValue];"),
+                        observe.index("[self hideNotchTitleBar];"))
+
+    def test_hiding_does_not_recurse_through_the_observer(self) -> None:
+        hide = block(patched(), HIDE)
+        self.assertIn("    if (notchTitleBarHiding) {\n        return;", hide)
+        self.assertLess(hide.index("notchTitleBarHiding = true;"), hide.index("setAlphaValue:0"))
+        self.assertLess(hide.index("setAlphaValue:0"), hide.index("notchTitleBarHiding = false;"))
 
     def test_level_and_reveal_updates_keep_it_hidden(self) -> None:
         text = patched()
@@ -126,6 +159,35 @@ class CocoaFullscreenTitleBarTests(unittest.TestCase):
 
 typedef struct {{ bool full_screen_entering; }} QemuCocoaHead;
 
+/* Mid-fade the window can still report the old alpha after it is set. */
+@interface FadingWindow : NSWindow
+{{
+@public
+    bool fading;
+    bool fullScreen;
+    int alphaChanges;
+}}
+@end
+
+@implementation FadingWindow
+- (CGFloat) alphaValue
+{{
+    return fading ? 1 : [super alphaValue];
+}}
+
+- (void) setAlphaValue:(CGFloat)alpha
+{{
+    alphaChanges++;
+    CHECK(alphaChanges < 100);
+    [super setAlphaValue:alpha];
+}}
+
+- (NSWindowStyleMask) styleMask
+{{
+    return [super styleMask] | (fullScreen ? NSWindowStyleMaskFullScreen : 0);
+}}
+@end
+
 @interface TestView : NSView
 {{
 @public
@@ -134,6 +196,8 @@ typedef struct {{ bool full_screen_entering; }} QemuCocoaHead;
     bool notchLeaving;
     NSWindow *notchTitleBar;
     BOOL notchTitleBarIgnoredMouse;
+    CGFloat notchTitleBarAlpha;
+    bool notchTitleBarHiding;
     void (^gone)(void);
 }}
 - (void) updateNotchTitleBar;
@@ -197,10 +261,10 @@ static void run_main_queue(void)
 
 static NSWindow *make_window(NSWindowStyleMask style)
 {{
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 360)
-                                                   styleMask:style
-                                                     backing:NSBackingStoreBuffered
-                                                       defer:YES];
+    NSWindow *window = [[FadingWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 360)
+                                                       styleMask:style
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:YES];
     [window setReleasedWhenClosed:NO];
     return window;
 }}
@@ -210,9 +274,14 @@ static bool hidden(NSWindow *bar)
     return [bar alphaValue] == 0 && [bar ignoresMouseEvents] && [[bar contentView] isHidden];
 }}
 
+static bool faded_out(NSWindow *bar)
+{{
+    return [bar alphaValue] == 0 && ![bar ignoresMouseEvents] && ![[bar contentView] isHidden];
+}}
+
 static bool usable(NSWindow *bar)
 {{
-    return ![bar ignoresMouseEvents] && ![[bar contentView] isHidden];
+    return [bar alphaValue] == 1 && ![bar ignoresMouseEvents] && ![[bar contentView] isHidden];
 }}
 
 int main(void)
@@ -232,6 +301,7 @@ int main(void)
             view->head = &head;
             view->gone = [^{{ view_gone = true; }} copy];
             [window setContentView:view];
+            ((FadingWindow *)window)->fullScreen = true;
 
             /* The title bar is still in the VM's window: nothing to hide. */
             view->covers = true;
@@ -257,9 +327,9 @@ int main(void)
             /* A turn that runs once the way out has begun leaves it alone. */
             look_again(view);
             [view setNotchLeaving:true];
-            [bar setAlphaValue:1];
+            CHECK(view->notchTitleBar == nil && usable(bar));
             run_main_queue();
-            CHECK(view->notchTitleBar == nil && [bar alphaValue] == 1 && usable(bar));
+            CHECK(view->notchTitleBar == nil && usable(bar));
             view->notchLeaving = false;
 
             /* Below the strip and while entering, AppKit keeps its title bar. */
@@ -279,6 +349,17 @@ int main(void)
             [view updateNotchTitleBar];
             CHECK(hidden(bar));
 
+            /* Holding the alpha at 0 answers AppKit once, without recursing. */
+            FadingWindow *fader = (FadingWindow *)bar;
+            fader->fading = true;
+            fader->alphaChanges = 0;
+            [bar setAlphaValue:1];
+            CHECK(fader->alphaChanges == 2);
+            fader->fading = false;
+            CHECK(hidden(bar) && !view->notchTitleBarHiding);
+            [bar setAlphaValue:0.5];
+            CHECK(hidden(bar));
+
             /* Leaving gives it back, and AppKit's fade runs undisturbed. */
             view->notchLeaving = true;
             [view updateNotchTitleBar];
@@ -292,10 +373,36 @@ int main(void)
             [delegate windowDidFailToExitFullScreen:window];
             [delegate release];
             CHECK(!view->notchLeaving && view->notchTitleBar == bar && hidden(bar));
+            CHECK(view->notchTitleBarAlpha == 0.5);
+            [bar setAlphaValue:1];
+            CHECK(view->notchTitleBarAlpha == 1 && hidden(bar));
+
+            /* AppKit detaches it, with no replacement yet: it is let go at once. */
+            [bar setParentWindow:nil];
+            CHECK(cocoa_full_screen_title_bar(window) == nil);
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && usable(bar));
+            [bar setAlphaValue:0.5];
+            CHECK([bar alphaValue] == 0.5 && ![bar ignoresMouseEvents]);
+            [bar setAlphaValue:1];
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && usable(bar));
+
+            /* The same window can come back. */
+            [bar setParentWindow:window];
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == bar && hidden(bar));
+
+            /* So is one whose close button has moved to a window not attached yet. */
+            [[next contentView] addSubview:button];
+            CHECK(cocoa_full_screen_title_bar(window) == nil);
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && usable(bar) && usable(next));
+            [[bar contentView] addSubview:button];
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == bar && hidden(bar));
 
             /* A new title bar window takes over; the old one is let go. */
-            [view updateNotchTitleBar];
-            CHECK(hidden(bar));
             [[next contentView] addSubview:button];
             [next setParentWindow:window];
             [view updateNotchTitleBar];
@@ -305,10 +412,57 @@ int main(void)
             view->covers = false;
             [view updateNotchTitleBar];
             CHECK(view->notchTitleBar == nil && usable(next));
+
+            /* One that AppKit had faded out stays out while still in full screen. */
+            [next setAlphaValue:0];
+            view->covers = true;
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == next && hidden(next));
+            [view updateNotchTitleBar];
+            view->covers = false;
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && faded_out(next));
+
+            /* So does one that AppKit fades in and out while it is held. */
+            view->covers = true;
+            [view updateNotchTitleBar];
             [next setAlphaValue:1];
-            CHECK([next alphaValue] == 1);
+            CHECK(view->notchTitleBarAlpha == 1 && hidden(next));
+            [next setAlphaValue:0];
+            CHECK(view->notchTitleBarAlpha == 0 && hidden(next));
+            view->covers = false;
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && faded_out(next));
+
+            /* One that AppKit fades in while it is held comes back visible. */
+            view->covers = true;
+            [view updateNotchTitleBar];
+            [next setAlphaValue:1];
+            view->covers = false;
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && usable(next));
+
+            /* The way out of full screen brings a faded-out one back. */
+            [next setAlphaValue:0];
+            view->covers = true;
+            [view updateNotchTitleBar];
+            CHECK(hidden(next));
+            [view setNotchLeaving:true];
+            CHECK(view->notchTitleBar == nil && usable(next));
+            view->notchLeaving = false;
+
+            /* So does a window that is no longer in full screen. */
+            [next setAlphaValue:0];
+            [view updateNotchTitleBar];
+            CHECK(hidden(next));
+            ((FadingWindow *)window)->fullScreen = false;
+            view->covers = false;
+            [view updateNotchTitleBar];
+            CHECK(view->notchTitleBar == nil && usable(next));
+            ((FadingWindow *)window)->fullScreen = true;
 
             /* The view can go first. */
+            [next setAlphaValue:0];
             view->covers = true;
             [view updateNotchTitleBar];
             CHECK(hidden(next));
@@ -316,8 +470,7 @@ int main(void)
             [view release];
         }}
         CHECK(view_gone);
-        [next setAlphaValue:1];
-        CHECK([next alphaValue] == 1 && usable(next));
+        CHECK(usable(next));
 
         CHECK(![window isVisible] && ![bar isVisible] && ![next isVisible]);
         [next setParentWindow:nil];
