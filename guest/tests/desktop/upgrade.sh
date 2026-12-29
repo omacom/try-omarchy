@@ -54,7 +54,7 @@ case $mode in
 esac
 
 here=$(cd "$(dirname "$0")" && pwd)
-machine=omarchy-ci-upg
+machine=omarchy-upg
 user=omarchy-ci
 mac_timezone=Asia/Tokyo
 for tool in systemd-nspawn zstd jq losetup; do
