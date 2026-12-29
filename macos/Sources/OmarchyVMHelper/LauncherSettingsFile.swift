@@ -43,6 +43,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         VMNetworkPreferenceStore.key,
         PortForwardingPreferenceStore.key,
         SharedFolderPreferenceStore.key,
+        SecurityKeyPreferenceStore.key,
         USBDevicePreferenceStore.key,
         FullscreenPreferenceStore.key,
         KeyboardRoutingPreferenceStore.key,

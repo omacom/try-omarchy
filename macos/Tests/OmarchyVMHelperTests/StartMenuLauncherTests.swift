@@ -488,6 +488,42 @@ struct StartMenuLauncherTests {
         #expect(result.actionTitle == (allowed ? nil : "Open Settings"))
     }
 
+    @Test("the security key shows on-demand status, connects automatically when unplugged, and warns only on USB conflict")
+    func securityKey() {
+        _ = NSApplication.shared
+        let saved = SavedSecurityKey(
+            name: "YubiKey 5C",
+            selector: .serial(vendorId: 0x1050, productId: 0x0407, serial: "12345678")
+        )
+        var connected = true
+        var conflict = false
+        let menu = makeMenu(securityKeyState: {
+            SecurityKeyMenuState(
+                key: saved,
+                isEnabled: true,
+                isConnected: connected,
+                hasConflictWithUSB: conflict,
+                environmentOverride: nil
+            )
+        })
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.securityKey.compactDetailLines?.first?.contains("YubiKey 5C") == true)
+        #expect(menu.state.securityKey.toggleActionTitle == "Turn Off")
+        #expect(menu.state.attentionCount(for: .sharing) == 0)
+
+        connected = false
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.securityKey.compactDetailLines?.last?.contains("connects automatically") == true)
+        #expect(menu.state.attentionCount(for: .sharing) == 0)
+
+        conflict = true
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.securityKey.warning != nil)
+        #expect(menu.state.attentionItems.map(\.kind) == [.securityKey])
+        #expect(menu.state.attentionCount(for: .sharing) == 1)
+    }
+
     @Test("the USB device names the chosen device and asks for attention when unplugged")
     func usbDevice() {
         _ = NSApplication.shared
@@ -662,6 +698,7 @@ struct StartMenuLauncherTests {
         microphoneStatus: @escaping () -> MicrophoneAuthorizationState = { .authorized },
         cameraStatus: @escaping () -> CameraAuthorizationState = { .authorized },
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
+        securityKeyState: @escaping () -> SecurityKeyMenuState = { .disabled },
         usbState: @escaping () -> USBDeviceMenuState = { .disabled },
         resetSettings: @escaping () -> Void = {},
         videoAcceleration: @escaping () -> Bool = { false },
@@ -711,6 +748,9 @@ struct StartMenuLauncherTests {
             sharedFolderStatus: { .disabled },
             chooseSharedFolder: { _ in nil },
             setSharedFolderEnabled: { _ in },
+            securityKeyStatus: securityKeyState,
+            connectedSecurityKeys: { [] },
+            saveSecurityKey: { _ in nil },
             usbDeviceStatus: usbState,
             connectedUSBDevices: { [] },
             saveUSBDevice: { _ in },

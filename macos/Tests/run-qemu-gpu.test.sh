@@ -600,11 +600,39 @@ duplicate_ports=$(grep -oE 'bus=omarchy-serial[.]0,nr=[0-9]+' <<<"$output" | sor
 [[ -z $duplicate_ports ]] || fail "duplicate serial port assignment: $duplicate_ports"
 assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
 assert_contains "$output" "socket,id=omarchy-fido-bridge,path="
+assert_contains "$output" "tryomarchy.fido_fast_reacquire=1"
 assert_not_contains "$output" "usb-host"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+assert_contains "$output" "tryomarchy.fido_fast_reacquire=1"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x01100000)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x0bda,productid=0x2838,hostbus=1,hostport=2)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+assert_contains "$output" "usb-host,bus=omarchy-usb.0,id=omarchy-usb-host,vendorid=0x0bda,productid=0x2838,hostbus=1,hostport=2"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050,productid=0x0407,hostbus=1,hostport=1)
+output=$(launch) && fail "same-device FIDO and USB passthrough were enabled together"
+assert_contains "$output" "choose FIDO forwarding"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=4176,productid=1031)
+output=$(launch) && fail "decimal same-device FIDO and USB passthrough were enabled together"
+assert_contains "$output" "choose FIDO forwarding"
+
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050)
 output=$(launch) && fail "FIDO and whole-device capture were enabled together"
 assert_contains "$output" "choose FIDO forwarding"
-for selection in 0x0 42 '0x2a --anything' 0x10000000000000000; do
+for selection in 0x0 42 '0x2a --anything' 0x10000000000000000 \
+  vid=1050,pid=0407,serial=abc vid=1050,pid=0407,location=0x01000000 vid=105,pid=0407,serial=3132; do
   launch_env=("OMARCHY_QEMU_GPU_FIDO_DEVICE=$selection")
   output=$(launch) && fail "invalid FIDO selection was accepted"
   assert_contains "$output" "must be one ID"

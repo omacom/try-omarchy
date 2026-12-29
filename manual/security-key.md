@@ -1,44 +1,44 @@
-# A USB security key connected to the Mac
+# USB security keys
 
-This experimental command-line feature forwards one USB FIDO security key to the Omarchy guest. It is off by default. The selected FIDO interface belongs to the VM while forwarding runs, so the Mac cannot use it for FIDO authentication at the same time. Other key interfaces are not forwarded.
+Try Omarchy can share a Mac-connected USB FIDO security key with Omarchy on demand. Only the key's FIDO interface is forwarded, and Omarchy acquires it only while a Linux app is actively using it. While Omarchy is idle, your Mac can still use the same key for SSH, passkeys and browsers.
 
-Use a guest you trust with the key's FIDO interface. The bridge forwards reports without logging them. It does not limit the guest to browser authentication.
+Use a guest you trust with the key's FIDO interface. The bridge forwards HID reports without logging them and does not restrict the guest to browser authentication.
 
-## Select and enable
+## Enable in the launcher
 
-Quit an already-running Try Omarchy VM first. List the keys with the helper in your app, adjusting the app path if needed:
+1. Open Try Omarchy and go to **Sharing**.
+2. Next to **Security Key**, click **Choose…**.
+3. Plug in your USB security key (the list updates automatically), select it, and click **Save**.
+4. Start Omarchy (or restart it if it is already running).
+
+Once enabled, the selection is saved for that VM:
+
+- **Keys with a serial number** work on any USB port and reconnect automatically when unplugged and plugged back in.
+- **Keys without a serial number** stay tied to their physical USB port so an identical twin on another port is never substituted.
+- You can launch Omarchy without the key plugged in and plug it in later; the virtual key appears in Omarchy within a couple of seconds and disappears as soon as you unplug it.
+- Other interfaces on a composite key (such as OTP or smart-card CCID) stay on macOS and are not forwarded.
+- You cannot select the exact same physical key for both **Security Key** and **USB Device** passthrough at the same time; unrelated USB devices can be used alongside a security key.
+
+Only USB FIDO interfaces using unnumbered 64-byte reports are supported. Keys with another HID report layout are shown as unsupported in the picker and are never opened.
+
+## Sharing between macOS and Omarchy
+
+Omarchy acquires the physical FIDO interface when a Linux program writes a FIDO request (for example a browser passkey prompt, `ssh`, or `fido2-token`) and releases it as soon as that program closes the device or is cancelled. If macOS is already using the key at the exact same moment, the guest request fails and forwarding resumes once macOS finishes.
+
+When the Mac sleeps, any active guest lease is released before sleep and re-acquired on demand after wake.
+
+## Command-line override
+
+For scripted or development launches, list connected FIDO interfaces and pass either a stable `selector` or an exact one-session `id` in `OMARCHY_QEMU_GPU_FIDO_DEVICE`:
 
 ```sh
 app="/Applications/Try Omarchy.app"
 "$app/Contents/MacOS/omarchy-vm-helper" --list-fido-devices
+open -n --env "OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=..." "$app"
 ```
 
-Choose the `id` of one entry whose `supported` field is `true`. The listing does not take ownership of the key. Start the app with that exact ID:
+When `OMARCHY_QEMU_GPU_FIDO_DEVICE` is set in the environment, it overrides the launcher's saved key for that session. A raw `0x...` IORegistry ID applies only to that single attachment and will not reconnect after unplugging.
 
-```sh
-open -n --env "OMARCHY_QEMU_GPU_FIDO_DEVICE=0xYOUR_SELECTED_ID" "$app"
-```
+## Compatibility
 
-For a development build, pass the same variable to `make run`. Do not enable experimental whole-device USB passthrough for the same session. This first version supports USB FIDO interfaces with unnumbered 64-byte reports, regardless of vendor.
-
-The guest's integration package must include FIDO support. The app offers its bundled package at boot as usual. After the guest connects, use the key from the guest browser and touch it when prompted.
-
-## Stop and reconnect
-
-Quitting the VM releases the interface. To stop forwarding while the VM stays open, run this inside the guest:
-
-```sh
-sudo systemctl stop omarchy-native-fido-bridge.service
-```
-
-The guest's virtual device closes immediately. The Mac may retain the interface until its ten-second lease expires after the last guest activity. Allow for release before trying host authentication again; physical-key recovery still needs validation on the target builds.
-
-For a later session without forwarding, launch Try Omarchy normally without the environment variable. The selection is not saved as a preference. After unplugging a key, list devices again and explicitly choose its new ID before launching another session. The app never substitutes another key for a missing selection.
-
-See [FIDO bridge design and remaining hardware acceptance](../docs/fido.md) for current limits. Physical registration, authentication, recovery and cross-vendor compatibility must be validated on the target app and guest builds.
-
-Forwarding requires matching protocol-2 app and guest helpers (guest package `0.1.0-51` or newer). Older experimental protocol-1 helpers use a different port and cannot connect to a protocol-2 peer. Stop any already-running legacy forwarding session before updating. Update both components and restart the VM; a mismatch leaves the VM usable but FIDO forwarding unavailable.
-
-The bridge keeps the virtual key connected during temporary transport delays. When the Mac sleeps or the guest helper restarts, the Mac releases the key, and the guest takes it again a few seconds later. The package upgrade replaces an enabled helper without enabling a disabled or masked service.
-
-Package `0.1.0-51` also installs the FIDO integration when updating a VM that already has upstream package `0.1.0-49` or `0.1.0-50`. Existing FIDO service choices remain unchanged.
+Security key forwarding uses protocol 2 (`dev.tryomarchy.fido.v2`), introduced in guest package `0.1.0-51`, with on-demand leasing added in `0.1.0-59`. The app offers its bundled package at boot as usual, and newer and older versions of the app and package remain interoperable. See [FIDO bridge design](../docs/fido.md) for protocol details and hardware notes.

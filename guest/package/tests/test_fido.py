@@ -37,6 +37,14 @@ def output_event(report):
     return struct.pack('<I', 6) + report.ljust(4096, b'\0') + struct.pack('<HB', len(report), 1)
 
 
+def open_event():
+    return struct.pack('<I', 4)
+
+
+def close_event():
+    return struct.pack('<I', 5)
+
+
 class FIDOFrames(unittest.TestCase):
     def test_greeting_and_every_transport_split(self):
         self.assertEqual(bridge.message(bridge.HELLO, NONCE), b'\x7eTOFD\x02\x01\0\x10' + NONCE + b'\x7f')
@@ -72,7 +80,7 @@ class FIDOFrames(unittest.TestCase):
 
 
 class FIDORelay(unittest.TestCase):
-    def test_real_socket_transport_negotiates_before_kernel_reports(self):
+    def test_real_socket_transport_acquires_on_first_write_and_releases_on_close(self):
         host, port = socket.socketpair()
         kernel, uhid = socket.socketpair()
         host.settimeout(2)
@@ -84,30 +92,51 @@ class FIDORelay(unittest.TestCase):
 
         def read_device(fd, count):
             if fd == uhid.fileno():
-                return read_exact(uhid, 4103)
+                header = read_exact(uhid, 4)
+                kind, = struct.unpack('<I', header)
+                if kind == 6:
+                    return header + read_exact(uhid, 4099)
+                return header
             return original_read(fd, count)
 
         def run():
             try:
                 with patch.object(bridge.os, "read", side_effect=read_device):
-                    bridge.relay(port.fileno(), uhid.fileno(), nonce=NONCE)
+                    bridge.relay(port.fileno(), uhid.fileno(), nonce=NONCE, reacquire_cooldown=0.0)
             except BaseException as error:
                 failures.append(error)
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         try:
-            self.assertEqual(read_exact(host, len(bridge.message(bridge.HELLO, NONCE))), bridge.message(bridge.HELLO, NONCE))
+            # Opening without writing never acquires the physical key.
+            kernel.send(open_event())
+            kernel.send(close_event())
             packet = bytes(range(64))
+            kernel.send(open_event())
             kernel.send(output_event(b'\0' + packet))
+            self.assertEqual(read_exact(host, len(bridge.message(bridge.HELLO, NONCE))),
+                             bridge.message(bridge.HELLO, NONCE))
             host.sendall(bridge.message(bridge.READY, NONCE)[:3])
             host.sendall(bridge.message(bridge.READY, NONCE)[3:])
-            self.assertEqual(read_exact(host, len(bridge.message(bridge.REPORT, packet))), bridge.message(bridge.REPORT, packet))
+            self.assertEqual(read_exact(host, len(bridge.message(bridge.REPORT, packet))),
+                             bridge.message(bridge.REPORT, packet))
             frame = bridge.message(bridge.REPORT, packet)
             host.sendall(frame[:13])
             host.sendall(frame[13:] + frame)
             for _ in range(2):
                 self.assertEqual(read_exact(kernel, 70), struct.pack('<IH', 12, 64) + packet)
+            # Closing UHID releases the lease back to the Mac while keeping the virtual device.
+            kernel.send(close_event())
+            self.assertEqual(read_exact(host, len(bridge.message(bridge.BYE))),
+                             bridge.message(bridge.BYE))
+            # A second guest request immediately re-acquires on the same connection.
+            kernel.send(output_event(packet))
+            self.assertEqual(read_exact(host, len(bridge.message(bridge.HELLO, NONCE))),
+                             bridge.message(bridge.HELLO, NONCE))
+            host.sendall(bridge.message(bridge.READY, NONCE))
+            self.assertEqual(read_exact(host, len(bridge.message(bridge.REPORT, packet))),
+                             bridge.message(bridge.REPORT, packet))
             host.sendall(bridge.message(bridge.BYE))
             worker.join(2)
             self.assertFalse(worker.is_alive())
@@ -120,67 +149,157 @@ class FIDORelay(unittest.TestCase):
             kernel.close()
             uhid.close()
 
+    def test_open_without_output_never_acquires_the_key(self):
+        events = iter([open_event(), close_event(), b''])
+        steps = iter([([11], [], []), ([11], [], []), ([10], [], [])])
+        writes = []
+        with patch.object(bridge.os, 'read', side_effect=lambda *_: next(events)), \
+                patch.object(bridge.os, 'write', side_effect=lambda _, data: writes.append(bytes(data)) or len(data)):
+            with self.assertRaisesRegex(ConnectionError, 'disconnected'):
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
+        self.assertEqual(writes, [])
+
+    def test_close_while_acquiring_releases_immediately_once_ready_arrives(self):
+        packet = bytes(range(64))
+        reads = iter([output_event(packet), close_event(), bridge.message(bridge.READY, NONCE), b''])
+        steps = iter([([11], [], []), ([11], [10], []), ([10], [10], []), ([10], [], [])])
+        writes = []
+        with patch.object(bridge.os, 'read', side_effect=lambda *_: next(reads)), \
+                patch.object(bridge.os, 'write', side_effect=lambda _, data: writes.append(bytes(data)) or len(data)):
+            with self.assertRaisesRegex(ConnectionError, 'disconnected'):
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
+        self.assertEqual(b''.join(writes), bridge.message(bridge.HELLO, NONCE) + bridge.message(bridge.BYE))
+
+    def test_legacy_host_cooldown_holds_second_hello_until_elapsed(self):
+        packet = bytes(range(64))
+        now = [0.0]
+        reads = iter([output_event(packet), bridge.message(bridge.READY, NONCE),
+                      close_event(), output_event(packet), bridge.message(bridge.READY, NONCE),
+                      bridge.message(bridge.BYE)])
+        writes = []
+        step = [0]
+
+        def wait(*_):
+            step[0] += 1
+            if step[0] == 1:
+                return [11], [], []
+            if step[0] == 2:
+                return [10], [10], []
+            if step[0] == 3:
+                now[0] = 0.2
+                return [11], [10], []
+            if step[0] == 4:
+                now[0] = 0.3
+                return [11], [10], []
+            if step[0] == 5:
+                now[0] = 0.8
+                return [], [], []
+            if step[0] == 6:
+                now[0] = 1.1
+                return [], [10], []
+            if step[0] == 7:
+                return [10], [10], []
+            return [10], [10], []
+
+        with patch.object(bridge.os, 'read', side_effect=lambda *_: next(reads)), \
+                patch.object(bridge.os, 'write', side_effect=lambda _, data: writes.append((now[0], bytes(data))) or len(data)):
+            with self.assertRaisesRegex(ConnectionError, 'released'):
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: now[0], wait=wait,
+                             reacquire_cooldown=bridge.LEGACY_REACQUIRE_COOLDOWN)
+        hello_times = [t for t, chunk in writes if bridge.message(bridge.HELLO, NONCE) in chunk]
+        self.assertEqual(len(hello_times), 2)
+        self.assertGreaterEqual(hello_times[1] - hello_times[0], 1.05)
+
+    def test_fast_reacquire_token_detection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cmdline = Path(directory) / 'cmdline'
+            self.assertFalse(bridge.host_supports_fast_reacquire(str(cmdline)))
+            cmdline.write_text('omarchy.qemu_virgl=1 tryomarchy.keyboard=ansi\n')
+            self.assertFalse(bridge.host_supports_fast_reacquire(str(cmdline)))
+            cmdline.write_text('omarchy.qemu_virgl=1 tryomarchy.fido_fast_reacquire=1\n')
+            self.assertTrue(bridge.host_supports_fast_reacquire(str(cmdline)))
+
     def test_reports_before_ready_are_not_injected_into_the_kernel(self):
-        with patch.object(bridge.os, 'read', return_value=bridge.message(bridge.REPORT, bytes(64))), \
+        reads = iter([output_event(bytes(64)), bridge.message(bridge.REPORT, bytes(64))])
+        steps = iter([([11], [], []), ([10], [], []), ([10], [], [])])
+        with patch.object(bridge.os, 'read', side_effect=lambda *_: next(reads)), \
                 patch.object(bridge, 'emit') as emit:
             with self.assertRaisesRegex(TimeoutError, 'lease'):
                 bridge.relay(10, 11, nonce=NONCE, clock=iter([0, 0, 0, 31]).__next__,
-                             wait=lambda *args: ([10], [], []))
+                             wait=lambda *_: next(steps), reacquire_cooldown=0.0)
             emit.assert_not_called()
 
     def test_stale_ready_and_reports_cannot_activate_a_restarted_guest(self):
         stale = bytes(reversed(NONCE))
         old_report, fresh_report = bytes([0x7e]) * 64, bytes([0x7f]) * 64
-        chunks = [bridge.message(bridge.READY, stale), bridge.message(bridge.REPORT, old_report),
-                  bridge.message(bridge.PONG), bridge.message(bridge.BYE),
-                  bridge.message(bridge.READY, NONCE), bridge.message(bridge.REPORT, fresh_report),
-                  bridge.message(bridge.BYE)]
-        with patch.object(bridge.os, "read", side_effect=chunks), patch.object(bridge, "emit") as emit:
+        reads = iter([output_event(bytes(64)),
+                      bridge.message(bridge.READY, stale), bridge.message(bridge.REPORT, old_report),
+                      bridge.message(bridge.PONG), bridge.message(bridge.BYE),
+                      bridge.message(bridge.READY, NONCE), bridge.message(bridge.REPORT, fresh_report),
+                      bridge.message(bridge.BYE)])
+        steps = iter([([11], [], [])] + [([10], [], [])] * 7)
+        with patch.object(bridge.os, "read", side_effect=lambda *_: next(reads)), patch.object(bridge, "emit") as emit:
             with self.assertRaisesRegex(ConnectionError, "released"):
-                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: ([10], [], []))
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
             self.assertEqual(emit.call_args_list, [call(11, 12, struct.pack("<H", 64) + fresh_report)])
 
     def test_duplicate_ready_ends_a_negotiated_guest_without_injecting_reports(self):
-        chunks = [bridge.message(bridge.READY, NONCE)] * 2
-        with patch.object(bridge.os, "read", side_effect=chunks), patch.object(bridge, "emit") as emit:
+        reads = iter([output_event(bytes(64)), bridge.message(bridge.READY, NONCE), bridge.message(bridge.READY, NONCE)])
+        steps = iter([([11], [], []), ([10], [], []), ([10], [], [])])
+        with patch.object(bridge.os, "read", side_effect=lambda *_: next(reads)), patch.object(bridge, "emit") as emit:
             with self.assertRaisesRegex(ValueError, "Unexpected"):
-                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: ([10], [], []))
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
             emit.assert_not_called()
 
     def test_guest_heartbeats_and_expires_a_silent_host(self):
         now = [0.0]
         iterations = [0]
         writes = []
+        packet = bytes(range(64))
 
         def wait(*_):
             iterations[0] += 1
             if iterations[0] == 1:
-                return [10], [], []
-            now[0] = 2.1 if iterations[0] == 2 else 11.0
+                return [11], [], []
+            if iterations[0] == 2:
+                return [10], [10], []
+            if iterations[0] == 3:
+                return [], [10], []
+            now[0] = 2.1 if iterations[0] == 4 else 11.0
             return [], [10], []
+
+        def read(fd, _):
+            return output_event(packet) if fd == 11 else bridge.message(bridge.READY, NONCE)
 
         def write(fd, data):
             writes.append(bytes(data))
             return len(data)
 
-        with patch.object(bridge.os, 'read', return_value=bridge.message(bridge.READY, NONCE)), \
+        with patch.object(bridge.os, 'read', side_effect=read), \
                 patch.object(bridge.os, 'write', side_effect=write):
             with self.assertRaisesRegex(TimeoutError, 'lease'):
-                bridge.relay(10, 11, nonce=NONCE, clock=lambda: now[0], wait=wait)
-        self.assertEqual(writes, [bridge.message(bridge.HELLO, NONCE), bridge.message(bridge.PING)])
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: now[0], wait=wait, reacquire_cooldown=0.0)
+        self.assertEqual(b''.join(writes),
+                         bridge.message(bridge.HELLO, NONCE) + bridge.message(bridge.REPORT, packet)
+                         + bridge.message(bridge.PING))
 
     def test_host_backpressure_is_bounded(self):
         event = output_event(bytes(64))
-        with patch.object(bridge.os, 'read', side_effect=[bridge.message(bridge.READY, NONCE)] + [event] * 240), \
+        reads = iter([event, bridge.message(bridge.READY, NONCE)] + [event] * 240)
+        with patch.object(bridge.os, 'read', side_effect=lambda *_: next(reads)), \
                 patch.object(bridge.os, 'write', side_effect=BlockingIOError(errno.EAGAIN, 'retry')):
-            reads = [0]
+            reads_count = [0]
 
             def wait(*_):
-                reads[0] += 1
-                return ([10] if reads[0] == 1 else [11]), [10], []
+                reads_count[0] += 1
+                if reads_count[0] == 1:
+                    return [11], [], []
+                if reads_count[0] == 2:
+                    return [10], [10], []
+                return [11], [10], []
 
             with self.assertRaises(BufferError):
-                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=wait)
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=wait, reacquire_cooldown=0.0)
 
 
 class FIDOSetup(unittest.TestCase):
@@ -228,8 +347,8 @@ class FIDOSetup(unittest.TestCase):
                 "#!/bin/bash\nprintf \"%s\\n\" \"$*\" >>\"$FIDO_TEST_CALLS\"\n"
                 "if [[ $1 == preset ]]; then\n"
                 "  [[ $(cat \"$FIDO_TEST_STATE_FILE\") == masked ]] || echo enabled >\"$FIDO_TEST_STATE_FILE\"\n"
-                "elif [[ $1 == restart ]]; then cp \"$FIDO_TEST_INSTALLED_HELPER\" \"$FIDO_TEST_RUNNING_HELPER\";\n"
-                "elif [[ $1 == stop ]]; then : >\"$FIDO_TEST_RUNNING_HELPER\";\n"
+                "elif [[ ($1 == restart || $1 == try-restart) && $* == *omarchy-native-fido-bridge.service* ]]; then cp \"$FIDO_TEST_INSTALLED_HELPER\" \"$FIDO_TEST_RUNNING_HELPER\";\n"
+                "elif [[ $1 == stop && $* == *omarchy-native-fido-bridge.service* ]]; then : >\"$FIDO_TEST_RUNNING_HELPER\";\n"
                 "elif [[ $1 == is-enabled ]]; then cat \"$FIDO_TEST_STATE_FILE\";\n"
                 "elif [[ $1 == --global && $2 == is-enabled ]]; then echo disabled; fi\nexit 0\n")
             (root / "vercmp").write_text(
@@ -246,7 +365,7 @@ class FIDOSetup(unittest.TestCase):
                    "FIDO_TEST_CALLS": str(calls), "FIDO_TEST_STATE_FILE": str(state_file),
                    "FIDO_TEST_INSTALLED_HELPER": str(installed_helper),
                    "FIDO_TEST_RUNNING_HELPER": str(running_helper)}
-            upgrades = [(51, old) for old in (30, 36, 37, 38, 47, 48, 49, 50, 51)] + [(52, 51)]
+            upgrades = ([(59, old) for old in (30, 49, 50, 51, 58)] + [(60, 59)])
             for new_release, old_release in upgrades:
                 new, old = f"0.1.0-{new_release}", f"0.1.0-{old_release}"
                 for present in (False, True):
@@ -283,11 +402,16 @@ class FIDOSetup(unittest.TestCase):
                                 else:
                                     expected.append("stop --no-block omarchy-native-fido-bridge.service")
                                     final_helper = ""
+                            elif old_release < 59:
+                                expected.append("is-enabled omarchy-native-fido-bridge.service")
+                                if final_state == "enabled":
+                                    expected.append("try-restart --no-block omarchy-native-fido-bridge.service")
+                                    final_helper = new
                             self.assertEqual(state_file.read_text().strip(), final_state)
                             self.assertEqual(running_helper.read_text(), final_helper)
                             self.assertEqual(fido_calls, expected)
                             operations = calls.read_text().splitlines()
-                            if old_release < 51:
+                            if old_release < 59:
                                 self.assertLess(operations.index("daemon-reload"),
                                                 operations.index(fido_calls[0]))
                             else:
@@ -296,7 +420,9 @@ class FIDOSetup(unittest.TestCase):
 
     def test_fido_service_requires_its_optional_port_before_loading_uhid_or_starting(self):
         service = HELPER.parents[1] / 'systemd/system/omarchy-native-fido-bridge.service'
-        self.assertIn('ConditionPathExists=' + bridge.PORT, service.read_text().splitlines())
+        lines = service.read_text().splitlines()
+        self.assertIn('ConditionPathExists=' + bridge.PORT, lines)
+        self.assertIn('After=try-omarchy-host-config.service', lines)
         rules = HELPER.parents[1] / 'udev/rules.d/70-try-omarchy-fido.rules'
         self.assertEqual(bridge.PORT, '/dev/virtio-ports/dev.tryomarchy.fido.v2')
         self.assertIn('ATTR{name}=="dev.tryomarchy.fido.v2", OWNER="root", GROUP="root", MODE="0600"',
@@ -312,8 +438,8 @@ class FIDOSetup(unittest.TestCase):
             self.assertEqual([call.args[0] for call in opened.call_args_list], [bridge.PORT])
             written.assert_not_called()
 
-    def test_absent_host_is_awaited_with_backoff_before_the_device_exists(self):
-        reads = iter([b'', b'', b'', b'', b'', b'', bridge.message(bridge.BYE)])
+    def test_absent_host_is_awaited_with_bounded_backoff_before_the_device_exists(self):
+        reads = iter([b'', b'', b'', b'', bridge.message(bridge.BYE)])
 
         def read(fd, _):
             self.assertEqual(fd, 11)
@@ -325,10 +451,10 @@ class FIDOSetup(unittest.TestCase):
         sleeps = []
         with patch.object(bridge.os, 'read', side_effect=read):
             bridge.wait_for_host(11, sleep=sleeps.append)
-        self.assertEqual(sleeps, [1, 2, 4, 8, 16, 30])
+        self.assertEqual(sleeps, [1, 2, 2, 2])
         with patch.object(bridge.os, 'read', side_effect=BlockingIOError(errno.EAGAIN, 'connected')):
             bridge.wait_for_host(11, sleep=sleeps.append)
-        self.assertEqual(len(sleeps), 6)
+        self.assertEqual(len(sleeps), 4)
 
     def test_unprivileged_invocation_does_not_open_a_device(self):
         with patch.object(bridge.os, 'geteuid', return_value=1000), patch.object(bridge.os, 'open') as opened:
@@ -354,7 +480,7 @@ class FIDOTransientIO(unittest.TestCase):
                 return wait(*args)
 
             with patch.object(bridge, 'relay', side_effect=lambda p, u: original_relay(
-                    p, u, clock=clock, wait=wait_while_open, nonce=NONCE)):
+                    p, u, clock=clock, wait=wait_while_open, nonce=NONCE, reacquire_cooldown=0.0)):
                 with self.assertRaisesRegex(failure, reason):
                     bridge.main()
             self.assertEqual(opened.call_count, 2)
@@ -366,26 +492,26 @@ class FIDOTransientIO(unittest.TestCase):
         frame = bridge.message(bridge.REPORT, packet)
         for error in (BlockingIOError(errno.EAGAIN, 'retry'), InterruptedError(errno.EINTR, 'retry')):
             with self.subTest(error=type(error).__name__):
-                reads = iter([bridge.message(bridge.READY, NONCE), frame[:10], error,
+                reads = iter([output_event(packet), bridge.message(bridge.READY, NONCE), frame[:10], error,
                               frame[10:], bridge.message(bridge.BYE)])
+                steps = iter([([12], [], [])] + [([11], [11], [])] * 6)
 
                 def read(fd, _):
-                    self.assertEqual(fd, 11)
                     value = next(reads)
                     if isinstance(value, BaseException):
                         raise value
                     return value
 
                 emitted = self.run_session(read, lambda _, data: len(data),
-                                           lambda readable, writable, *rest: ([11], writable, []))
+                                           lambda *_: next(steps))
                 self.assertEqual(emitted, [call(12, 12, struct.pack('<H', 64) + packet)])
 
     def test_partial_writes_retry_the_same_bytes_without_recreating_the_device(self):
         packet = bytes([0x7e, 0x7f, 0x7d, 1]) * 16
         frame = bridge.message(bridge.REPORT, packet)
-        reads = iter([bridge.message(bridge.READY, NONCE), output_event(packet),
+        reads = iter([output_event(packet), bridge.message(bridge.READY, NONCE),
                       bridge.message(bridge.REPORT, packet), bridge.message(bridge.BYE)])
-        steps = iter([([11], [11], []), ([12], [], [])] + [([], [11], [])] * 4
+        steps = iter([([12], [], []), ([], [11], []), ([11], [], [])] + [([], [11], [])] * 4
                      + [([11], [], []), ([11], [], [])])
         results = iter([len(bridge.message(bridge.HELLO, NONCE)), 5,
                         BlockingIOError(errno.EAGAIN, 'retry'), InterruptedError(errno.EINTR, 'retry'),
@@ -417,27 +543,40 @@ class FIDOTransientIO(unittest.TestCase):
                 def wait(readable, writable, *rest):
                     iterations[0] += 1
                     self.assertLess(iterations[0], 20)
-                    now[0] += 1
-                    return ([11] if iterations[0] == 1 or operation == 'read' else []), writable, []
-
-                def read(*_):
                     if iterations[0] == 1:
+                        return [12], [], []
+                    if iterations[0] == 2:
+                        return [11], writable, []
+                    now[0] += 1
+                    return ([11] if operation == 'read' else []), writable, []
+
+                def read(fd, _):
+                    if fd == 12:
+                        return output_event(bytes(64))
+                    if iterations[0] == 2:
                         return bridge.message(bridge.READY, NONCE)
                     raise BlockingIOError(errno.EAGAIN, 'retry')
 
                 def write(_, data):
-                    if iterations[0] == 1 or operation == 'read':
+                    if iterations[0] == 2 or operation == 'read':
                         return len(data)
                     raise BlockingIOError(errno.EAGAIN, 'retry')
 
                 self.run_session(read, write, wait, clock=lambda: now[0], failure=TimeoutError, reason='lease')
-                self.assertEqual(now[0], 11)
+                self.assertEqual(now[0], 10)
 
     def test_terminal_port_errors_close_the_device(self):
         for terminal in ('eof', 'malformed', 'broken-pipe', 'zero-write'):
             with self.subTest(terminal=terminal):
-                reads = iter([bridge.message(bridge.READY, NONCE),
+                reads = iter([output_event(bytes(64)), bridge.message(bridge.READY, NONCE),
                               b'\x7ebad\x7f' if terminal == 'malformed' else b''])
+                step = [0]
+
+                def wait(readable, writable, *rest):
+                    step[0] += 1
+                    if step[0] == 1:
+                        return [12], [], []
+                    return [11], writable, []
 
                 def write(_, data):
                     if terminal == 'broken-pipe':
@@ -445,9 +584,7 @@ class FIDOTransientIO(unittest.TestCase):
                     return 0 if terminal == 'zero-write' else len(data)
 
                 failure = ValueError if terminal == 'malformed' else OSError
-                self.run_session(lambda *_: next(reads), write,
-                                 lambda readable, writable, *rest: ([11], writable, []),
-                                 failure=failure, reason='')
+                self.run_session(lambda *_: next(reads), write, wait, failure=failure, reason='')
 
 
 class FIDOShutdown(unittest.TestCase):
@@ -468,10 +605,12 @@ class FIDOShutdown(unittest.TestCase):
             nonlocal iterations
             iterations += 1
             if iterations == 1:
-                return [11], [11], []
-            if iterations == 2:
                 return [12], [], []
-            if iterations == 3 or stop == 'broken-pipe':
+            if iterations == 2:
+                return [], [11], []
+            if iterations == 3:
+                return [11], [], []
+            if iterations == 4 or stop == 'broken-pipe':
                 return [], [11], []
             if stop == 'backpressure':
                 self.assertLess(iterations, 300)
@@ -503,7 +642,7 @@ class FIDOShutdown(unittest.TestCase):
                 patch.object(bridge.os, 'write', side_effect=write), \
                 patch.object(bridge.os, 'close', side_effect=close) as closed, \
                 patch.object(bridge, 'relay', side_effect=lambda p, u: original_relay(
-                    p, u, clock=lambda: 0, wait=wait, nonce=NONCE)):
+                    p, u, clock=lambda: 0, wait=wait, nonce=NONCE, reacquire_cooldown=0.0)):
             with self.assertRaises(failure):
                 bridge.main()
             self.assertEqual([call.args[0] for call in closed.call_args_list], [12, 11])

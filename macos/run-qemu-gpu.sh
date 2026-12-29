@@ -378,17 +378,70 @@ credential() { # name value
 }
 
 fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
+usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
 if [[ -n $fido_device ]]; then
-  [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]] ||
-    fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID from --list-fido-devices"
-  [[ -z ${OMARCHY_QEMU_GPU_USB_HOST:-} ]] ||
-    fail "choose FIDO forwarding or experimental whole-device USB passthrough"
+  fido_valid=0
+  if [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]]; then
+    fido_valid=1
+  elif [[ $fido_device =~ ^vid=[0-9A-Fa-f]{4},pid=[0-9A-Fa-f]{4},serial=([0-9A-Fa-f]{2}){1,128}$ ]]; then
+    fido_valid=1
+  elif [[ $fido_device =~ ^vid=[0-9A-Fa-f]{4},pid=[0-9A-Fa-f]{4},location=0x[0-9A-Fa-f]{1,8}$ ]]; then
+    loc_val=$((16#${fido_device##*location=0x}))
+    (((loc_val & 0x00F00000) != 0)) && fido_valid=1
+  fi
+  ((fido_valid)) ||
+    fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID or selector from --list-fido-devices"
+  if [[ -n $usb_host_properties ]]; then
+    if [[ $fido_device == 0x* ]]; then
+      fail "choose FIDO forwarding or whole-device USB passthrough when using a raw FIDO registry ID"
+    fi
+    fido_vid=$(tr '[:upper:]' '[:lower:]' <<<"${fido_device#vid=}")
+    fido_vid=${fido_vid%%,*}
+    fido_pid=$(tr '[:upper:]' '[:lower:]' <<<"${fido_device#*pid=}")
+    fido_pid=${fido_pid%%,*}
+    usb_vid=""
+    usb_pid=""
+    usb_bus=""
+    usb_port=""
+    IFS=, read -r -a usb_props <<<"$usb_host_properties"
+    for usb_prop in "${usb_props[@]}"; do
+      case $usb_prop in
+        vendorid=0x*) usb_vid=$(printf '%04x' $((16#${usb_prop#vendorid=0x})) 2>/dev/null || true) ;;
+        vendorid=*) [[ ${usb_prop#vendorid=} =~ ^[0-9]+$ ]] && usb_vid=$(printf '%04x' $((10#${usb_prop#vendorid=})) 2>/dev/null || true) ;;
+        productid=0x*) usb_pid=$(printf '%04x' $((16#${usb_prop#productid=0x})) 2>/dev/null || true) ;;
+        productid=*) [[ ${usb_prop#productid=} =~ ^[0-9]+$ ]] && usb_pid=$(printf '%04x' $((10#${usb_prop#productid=})) 2>/dev/null || true) ;;
+        hostbus=*) usb_bus=${usb_prop#hostbus=} ;;
+        hostport=*) usb_port=${usb_prop#hostport=} ;;
+      esac
+    done
+    same_usb_device=1
+    if [[ -n $usb_vid && $usb_vid != "$fido_vid" ]]; then
+      same_usb_device=0
+    elif [[ -n $usb_vid && -n $usb_pid && $usb_pid != "$fido_pid" ]]; then
+      same_usb_device=0
+    elif [[ $fido_device == *,location=0x* && -n $usb_bus && -n $usb_port ]]; then
+      loc_hex=${fido_device##*location=0x}
+      loc_val=$((16#$loc_hex))
+      fido_bus=$(((loc_val >> 24) & 0xFF))
+      fido_port=""
+      for shift in 20 16 12 8 4 0; do
+        nibble=$(((loc_val >> shift) & 0xF))
+        ((nibble != 0)) || break
+        fido_port+="${fido_port:+.}$nibble"
+      done
+      if [[ $usb_bus != "$fido_bus" || $usb_port != "$fido_port" ]]; then
+        same_usb_device=0
+      fi
+    fi
+    ((same_usb_device == 0)) ||
+      fail "choose FIDO forwarding or whole-device USB passthrough for the same device"
+  fi
+  host_options+=" tryomarchy.fido_fast_reacquire=1"
 fi
 
 # Experimental host USB passthrough: usb-host properties, either a device
 # class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
 # than reinterpreted as further QEMU options.
-usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
 if [[ -n $usb_host_properties ]]; then
   [[ $usb_host_properties =~ ^[a-z]+=[0-9A-Fa-fx.]+(,[a-z]+=[0-9A-Fa-fx.]+)*$ ]] ||
     fail "OMARCHY_QEMU_GPU_USB_HOST must be usb-host properties, for example vendorid=0x05ac"

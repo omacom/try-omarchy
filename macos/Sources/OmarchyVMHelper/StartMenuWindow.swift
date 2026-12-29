@@ -37,6 +37,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let sharedFolderStatus: () -> SharedFolderMenuState
     private let chooseSharedFolder: (String) -> String?
     private let setSharedFolderEnabled: (Bool) -> Void
+    private let securityKeyStatus: () -> SecurityKeyMenuState
+    private let connectedSecurityKeys: () -> [FIDODeviceIdentity]
+    private let saveSecurityKey: (SecurityKeyPreference) -> String?
+    private let startSecurityKeyWatcher: (@escaping @Sendable () -> Void) -> () -> Void
     private let usbDeviceStatus: () -> USBDeviceMenuState
     private let connectedUSBDevices: () -> [USBDeviceIdentity]
     private let saveUSBDevice: (USBDevicePreference) -> Void
@@ -99,7 +103,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             && !state.permissionRequestInFlight && !state.permissionPromptPresented && !state.whatsNewPresented
             && window.attachedSheet == nil && networkEditor == nil
             && portForwardingEditor == nil && resourceEditor == nil && usbDeviceEditor == nil
-            && keyboardRoutingEditor == nil
+            && securityKeyEditor == nil && keyboardRoutingEditor == nil
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -118,7 +122,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private var separateSpacesGuide: NSAlert?
     private(set) var portForwardingEditor: PortForwardingEditor?
     private(set) var resourceEditor: VMResourceEditor?
+    private(set) var securityKeyEditor: SecurityKeyEditor?
     private(set) var usbDeviceEditor: USBDeviceEditor?
+    private var stopSecurityKeyWatcher: (() -> Void)?
     private(set) var storageEditor: VMStorageEditor? {
         didSet { state.storageEditorOpen = storageEditor != nil }
     }
@@ -148,6 +154,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         sharedFolderStatus: @escaping () -> SharedFolderMenuState,
         chooseSharedFolder: @escaping (String) -> String?,
         setSharedFolderEnabled: @escaping (Bool) -> Void,
+        securityKeyStatus: @escaping () -> SecurityKeyMenuState = { .disabled },
+        connectedSecurityKeys: @escaping () -> [FIDODeviceIdentity] = { [] },
+        saveSecurityKey: @escaping (SecurityKeyPreference) -> String? = { _ in nil },
+        startSecurityKeyWatcher: @escaping (@escaping @Sendable () -> Void) -> () -> Void = { _ in {} },
         usbDeviceStatus: @escaping () -> USBDeviceMenuState = { .disabled },
         connectedUSBDevices: @escaping () -> [USBDeviceIdentity] = { [] },
         saveUSBDevice: @escaping (USBDevicePreference) -> Void = { _ in },
@@ -222,6 +232,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.sharedFolderStatus = sharedFolderStatus
         self.chooseSharedFolder = chooseSharedFolder
         self.setSharedFolderEnabled = setSharedFolderEnabled
+        self.securityKeyStatus = securityKeyStatus
+        self.connectedSecurityKeys = connectedSecurityKeys
+        self.saveSecurityKey = saveSecurityKey
+        self.startSecurityKeyWatcher = startSecurityKeyWatcher
         self.usbDeviceStatus = usbDeviceStatus
         self.connectedUSBDevices = connectedUSBDevices
         self.saveUSBDevice = saveUSBDevice
@@ -322,6 +336,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             },
             chooseSharedFolder: { [weak self] in self?.beginSharedFolderSelection() },
             setSharedFolderEnabled: { [weak self] in self?.changeSharedFolderEnabled($0) },
+            chooseSecurityKey: { [weak self] in self?.beginSecurityKeySelection() },
+            setSecurityKeyEnabled: { [weak self] in self?.changeSecurityKeyEnabled($0) },
             chooseUSBDevice: { [weak self] in self?.beginUSBDeviceSelection() },
             setUSBDeviceEnabled: { [weak self] in self?.changeUSBDeviceEnabled($0) },
             configureNetwork: { [weak self] in self?.beginNetworkConfiguration() },
@@ -396,6 +412,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        ensureSecurityKeyWatcher()
         prepareForPresentation(
             visibleFrame: (window.screen ?? NSScreen.main)?.visibleFrame
         )
@@ -474,6 +491,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     func dismiss() {
+        stopSecurityKeyWatcher?()
+        stopSecurityKeyWatcher = nil
         if let sheet = settingsResetConfirmation?.window, sheet.sheetParent != nil {
             window.endSheet(sheet, returnCode: .cancel)
         }
@@ -588,6 +607,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         let sharedFolder = sharedFolderStatus()
         state.sharedFolderState = sharedFolder
         state.sharedFolder = StartMenuPresentation.sharedFolder(state: sharedFolder)
+        let securityKey = securityKeyStatus()
+        state.securityKeyState = securityKey
+        state.securityKey = StartMenuPresentation.securityKey(state: securityKey)
         let usbDevice = usbDeviceStatus()
         state.usbDeviceState = usbDevice
         state.usbDevice = StartMenuPresentation.usbDevice(state: usbDevice)
@@ -795,6 +817,53 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         refresh()
     }
 
+    private func ensureSecurityKeyWatcher() {
+        guard stopSecurityKeyWatcher == nil else { return }
+        stopSecurityKeyWatcher = startSecurityKeyWatcher { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleSecurityKeyDevicesChanged()
+            }
+        }
+    }
+
+    private func handleSecurityKeyDevicesChanged() {
+        let securityKey = securityKeyStatus()
+        state.securityKeyState = securityKey
+        state.securityKey = StartMenuPresentation.securityKey(state: securityKey)
+        securityKeyEditor?.reload(connected: connectedSecurityKeys())
+    }
+
+    private func beginSecurityKeySelection() {
+        guard !controlsBusy, !state.permissionRequestInFlight,
+              securityKeyEditor == nil, window.attachedSheet == nil else { return }
+        ensureSecurityKeyWatcher()
+        let keyState = securityKeyStatus()
+        let editor = SecurityKeyEditor(
+            preference: SecurityKeyPreference(key: keyState.key, isEnabled: keyState.isEnabled),
+            connected: connectedSecurityKeys(),
+            save: { [weak self] preference in self?.saveSecurityKey(preference) },
+            didClose: { [weak self] in
+                self?.securityKeyEditor = nil
+                self?.refresh()
+            }
+        )
+        securityKeyEditor = editor
+        editor.beginSheet(for: window)
+    }
+
+    private func changeSecurityKeyEnabled(_ isEnabled: Bool) {
+        guard !controlsBusy, let key = securityKeyStatus().key else { return }
+        if let error = saveSecurityKey(SecurityKeyPreference(key: key, isEnabled: isEnabled)) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Security key couldn’t be saved"
+            alert.informativeText = error
+            alert.addButton(withTitle: "OK")
+            alert.beginSheetModal(for: window)
+        }
+        refresh()
+    }
+
     private func beginUSBDeviceSelection() {
         guard !controlsBusy, !state.permissionRequestInFlight,
               usbDeviceEditor == nil, window.attachedSheet == nil else { return }
@@ -990,8 +1059,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Reset all settings?"
         alert.informativeText = state.runsInAnotherApp
-            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
-            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
+            ? "Resources, Video Acceleration, networking, port forwarding, the shared folder, security key, USB device, Immersive Mode, Camera Notch, and Keyboard return to their defaults. Your VM and its files are not changed."
+            : "Resources, Video Acceleration, networking, port forwarding, the shared folder, security key, USB device, audio devices, Immersive Mode, Camera Notch, Keyboard, and Skip Launcher return to their defaults. Your VM and its files are not changed."
         let reset = alert.addButton(withTitle: "Reset Settings")
         reset.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")

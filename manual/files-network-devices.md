@@ -40,6 +40,10 @@ By default, Omarchy shares the Mac's connection (NAT). **Bridged** gives Omarchy
 - If you copy a VM to run beside the original, generate a new MAC address for the copy first.
 - Only one bridged VM can run at a time.
 
+## Security key
+
+Choose a Mac USB FIDO security key in the launcher's **Sharing** pane to share its FIDO interface with Omarchy on demand. Your Mac keeps using the key whenever Omarchy isn't actively requesting it, and replugging works automatically. See [USB security keys](security-key.md).
+
 ## USB devices (experimental)
 
 Choose one USB device in the launcher's **Sharing** pane, and Omarchy gets it at the next launch.

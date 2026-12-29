@@ -51,6 +51,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let preferenceStore: AudioRoutingPreferenceStore
     private let vmSettings: LauncherSettingsFile
     private let sharedFolderStore: SharedFolderPreferenceStore
+    private let securityKeyStore: SecurityKeyPreferenceStore
     private let usbDeviceStore: USBDevicePreferenceStore
     private let portForwardingStore: PortForwardingPreferenceStore
     private let networkStore: VMNetworkPreferenceStore
@@ -124,6 +125,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         }
         self.vmSettings = vmSettings
         self.sharedFolderStore = SharedFolderPreferenceStore(storage: vmSettings)
+        self.securityKeyStore = SecurityKeyPreferenceStore(storage: vmSettings)
         self.usbDeviceStore = USBDevicePreferenceStore(storage: vmSettings)
         self.portForwardingStore = PortForwardingPreferenceStore(storage: vmSettings)
         self.networkStore = VMNetworkPreferenceStore(storage: vmSettings)
@@ -285,6 +287,17 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             },
             setSharedFolderEnabled: { [weak self] enabled in
                 self?.setSharedFolderEnabled(enabled)
+            },
+            securityKeyStatus: { [weak self] in
+                self?.securityKeyMenuState() ?? .disabled
+            },
+            connectedSecurityKeys: { HostFIDODevices.connected() },
+            saveSecurityKey: { [weak self] preference in
+                self?.saveSecurityKey(preference)
+            },
+            startSecurityKeyWatcher: { onChange in
+                let watcher = HostFIDODeviceWatcher(onChange: onChange)
+                return { watcher.stop() }
             },
             usbDeviceStatus: { [weak self] in
                 self?.usbDeviceMenuState() ?? .disabled
@@ -519,6 +532,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private func resetSettings() {
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
+        try? securityKeyStore.save(.disabled)
         usbDeviceStore.save(.disabled)
         try? portForwardingStore.save([])
         try? networkStore.save(VMNetworkPreferences())
@@ -638,8 +652,14 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             preference: usbDeviceStore.load(),
             connected: HostUSBDevices.connected()
         )
-        let forwarding = PortForwardLaunchConfiguration.make(
+        let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
+            preference: securityKeyStore.load(),
+            connected: HostFIDODevices.connected(),
+            usbDevice: usb.device
+        )
+        let forwarding = PortForwardLaunchConfiguration.make(
+            baseEnvironment: securityKey.environment,
             mappings: networkStore.load().mode == .nat ? portForwardingStore.load() : []
         )
         let fullscreen = FullscreenLaunchConfiguration.make(
@@ -774,6 +794,24 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         do {
             let canonical = try SharedFolderPolicy.validate(path, homeDirectory: Self.homeDirectory)
             sharedFolderStore.save(SharedFolderPreference(path: canonical, isEnabled: true))
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func securityKeyMenuState() -> SecurityKeyMenuState {
+        SecurityKeyMenuState.make(
+            preference: securityKeyStore.load(),
+            connected: HostFIDODevices.connected(),
+            usbDevice: usbDeviceStore.load().activeDevice,
+            environment: baseEnvironment
+        )
+    }
+
+    private func saveSecurityKey(_ preference: SecurityKeyPreference) -> String? {
+        do {
+            try securityKeyStore.save(preference)
             return nil
         } catch {
             return error.localizedDescription

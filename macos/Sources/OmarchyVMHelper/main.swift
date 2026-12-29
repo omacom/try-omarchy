@@ -205,8 +205,19 @@ do {
 
     if arguments.first == "--list-fido-devices" {
         guard arguments.count == 1 else { usage() }
-        let devices: [[String: Any]] = HostFIDODevices.connected().map {
-            ["id": $0.selector, "name": $0.name, "supported": $0.isSupported]
+        let connected = HostFIDODevices.connected()
+        let devices: [[String: Any]] = connected.map { device in
+            var entry: [String: Any] = [
+                "id": device.selector,
+                "name": device.name,
+                "supported": device.isSupported,
+            ]
+            if let vendorId = device.vendorId { entry["vendorId"] = String(format: "0x%04x", vendorId) }
+            if let productId = device.productId { entry["productId"] = String(format: "0x%04x", productId) }
+            if let locationId = device.locationId { entry["locationId"] = String(format: "0x%08x", UInt32(truncatingIfNeeded: locationId)) }
+            if let serial = device.serialNumber { entry["serial"] = serial }
+            if let stable = device.stableSelector(among: connected) { entry["selector"] = stable.wireValue }
+            return entry
         }
         let data = try JSONSerialization.data(withJSONObject: devices, options: [.sortedKeys])
         print(String(decoding: data, as: UTF8.self))
@@ -215,16 +226,16 @@ do {
 
     if arguments.first == "--bridge-native-fido" {
         guard arguments.count == 4, let pid = Int32(arguments[1]), pid > 1,
-              let id = FIDODevicePolicy.registryID(arguments[3]) else { usage() }
-        let bridge = try NativeFIDOBridge(targetPID: pid, socketPath: arguments[2], registryID: id)
+              let selector = FIDODevicePolicy.selector(arguments[3]) else { usage() }
+        let supervisor = try NativeFIDOSupervisor(targetPID: pid, socketPath: arguments[2], selector: selector)
         for signalNumber in [SIGINT, SIGTERM] {
             Darwin.signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global(qos: .userInitiated))
-            source.setEventHandler { bridge.stop() }
+            source.setEventHandler { supervisor.stop() }
             source.resume()
             terminationSignalSources.append(source)
         }
-        try bridge.run()
+        try supervisor.run()
         exit(0)
     }
 

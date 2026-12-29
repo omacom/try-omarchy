@@ -24,7 +24,7 @@ enum LauncherPermission: String, CaseIterable, Identifiable {
 /// badges the pane that fixes each one.
 struct LauncherAttentionItem: Identifiable, Equatable {
     enum Kind: String {
-        case storage, network, usb, sharedFolder
+        case storage, network, securityKey, usb, sharedFolder
     }
 
     let kind: Kind
@@ -37,7 +37,7 @@ struct LauncherAttentionItem: Identifiable, Equatable {
         switch kind {
         case .storage: .virtualMachine
         case .network: .network
-        case .usb, .sharedFolder: .sharing
+        case .securityKey, .usb, .sharedFolder: .sharing
         }
     }
 }
@@ -84,6 +84,8 @@ final class LauncherState {
 
     var sharedFolder = StartMenuPresentation.sharedFolder(state: .disabled)
     var sharedFolderState = SharedFolderMenuState.disabled
+    var securityKey = StartMenuPresentation.securityKey(state: .disabled)
+    var securityKeyState = SecurityKeyMenuState.disabled
     var usbDevice = StartMenuPresentation.usbDevice(state: .disabled)
     var usbDeviceState = USBDeviceMenuState.disabled
 
@@ -195,6 +197,13 @@ final class LauncherState {
         }
         if let problem = sharedFolderState.problem {
             items.append(LauncherAttentionItem(kind: .sharedFolder, title: "Shared folder", detail: problem))
+        }
+        if securityKeyState.hasConflictWithUSB {
+            items.append(LauncherAttentionItem(
+                kind: .securityKey,
+                title: "Security key",
+                detail: "Also selected as a USB device. Turn off one to use the other."
+            ))
         }
         if usbDeviceState.device != nil, usbDeviceState.isEnabled,
            !usbDeviceState.isConnected || usbDeviceState.hasUnsafeLocation {
