@@ -519,10 +519,11 @@ class CocoaKoreanCapsLockTests(unittest.TestCase):
             "                                               cocoa_caps_lock_boundary_key(event)) &&\n"
             "            cocoa_input_source_is_input_method(),",
             "        follow_mode && cocoa_caps_lock_boundary_key(event),",
-            "    if (cocoa_caps_lock_mode() != COCOA_CAPS_LOCK_MODE_HANGUL ||\n        [event type] != NSEventTypeKeyDown) {",
+            "    if (cocoa_caps_lock_mode() != COCOA_CAPS_LOCK_MODE_HANGUL ||\n        [event type] != NSEventTypeKeyDown || [event isARepeat]) {",
             "input_method = type && CFEqual(type, kTISTypeKeyboardInputMode) &&\n"
             "                       ascii && !CFBooleanGetValue(ascii);",
             "    case kVK_Space:",
+            "    case kVK_RightArrow:",
             "qkbd_state_key_event(kbd, KEY_HENKAN, true);",
             "qkbd_state_key_event(kbd, KEY_MUHENKAN, true);",
             "cocoa_caps_lock_send_input_source(caps_lock_action);",

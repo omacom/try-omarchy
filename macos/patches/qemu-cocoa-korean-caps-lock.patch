@@ -29,7 +29,7 @@ only non-Latin input method) or input-method (others are enabled):
   activate and deactivate the input method. They are sent at the selected
   input source notification while the VM window is key and at the next
   key after it becomes key. In hangul mode they are sent again before a
-  space, return, tab, escape or arrow key every two seconds. Fcitx passes
+  fresh space, return, tab, escape or arrow press at most every two seconds. Fcitx passes
   a redundant Henkan on to the engine, so the repeat waits for a key that
   ends a Hangul syllable anyway. A toggle could not be kept right: Fcitx
   keeps a state per window, a lone Shift also toggles it, and a switch
@@ -278,11 +278,11 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
 +           [event keyCode] == 0xb3;
 +}
 +
-+/* A key before which hangul mode repeats the Mac's side. */
++/* Sending a switch key during autorepeat stops the guest repeating the held key. */
 +static bool cocoa_caps_lock_boundary_key(NSEvent *event)
 +{
 +    if (cocoa_caps_lock_mode() != COCOA_CAPS_LOCK_MODE_HANGUL ||
-+        [event type] != NSEventTypeKeyDown) {
++        [event type] != NSEventTypeKeyDown || [event isARepeat]) {
 +        return false;
 +    }
 +    switch ([event keyCode]) {
