@@ -537,6 +537,7 @@ struct SecurityKeyPreference: Equatable {
     var key: SavedSecurityKey?
     var isEnabled: Bool
     var requiresReselection: Bool = false
+    var selectionID: UUID?
 
     static let disabled = Self(key: nil, isEnabled: false, requiresReselection: false)
 
@@ -548,6 +549,7 @@ struct SecurityKeyPreference: Equatable {
 
 struct SecurityKeyPreferenceStore {
     static let key = "securityKeyPreferences"
+    static let selectionEnvironmentKey = "OMARCHY_QEMU_GPU_FIDO_SELECTION_ID"
     static let schemaVersion = 1
 
     private let storage: any LauncherSettingsStorage
@@ -561,7 +563,11 @@ struct SecurityKeyPreferenceStore {
     }
 
     func load() -> SecurityKeyPreference {
-        guard let data = storage.settingData(forKey: Self.key),
+        decode(storage.settingData(forKey: Self.key))
+    }
+
+    private func decode(_ data: Data?) -> SecurityKeyPreference {
+        guard let data,
               let payload = try? JSONDecoder().decode(Payload.self, from: data),
               payload.schemaVersion == Self.schemaVersion,
               let key = payload.key, key.selector.isPersistable else {
@@ -570,35 +576,39 @@ struct SecurityKeyPreferenceStore {
         return SecurityKeyPreference(
             key: key,
             isEnabled: payload.isEnabled,
-            requiresReselection: payload.requiresReselection ?? false
+            requiresReselection: payload.requiresReselection ?? false,
+            selectionID: payload.selectionID
         )
     }
 
     func save(_ preference: SecurityKeyPreference) throws {
+        let data = try encode(preference, selectionID: preference.key?.selector.isSerialSelector == true ? UUID() : nil)
+        try storage.setSettingData(data, forKey: Self.key)
+    }
+
+    private func encode(_ preference: SecurityKeyPreference, selectionID: UUID?) throws -> Data {
         let savedKey = preference.key.flatMap { $0.selector.isPersistable ? $0 : nil }
         let payload = Payload(
             schemaVersion: Self.schemaVersion,
             key: savedKey,
             isEnabled: preference.isEnabled && savedKey != nil,
-            requiresReselection: preference.requiresReselection && savedKey != nil
+            requiresReselection: preference.requiresReselection && savedKey != nil,
+            selectionID: selectionID
         )
-        let data = try JSONEncoder().encode(payload)
-        try storage.setSettingData(data, forKey: Self.key)
+        return try JSONEncoder().encode(payload)
     }
 
     @discardableResult
-    func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector) -> Bool {
+    func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector, selectionID: UUID?) -> Bool {
         guard selector.isSerialSelector else { return true }
-        guard storage.isReadable else {
-            fputs("[fido-bridge] Settings are temporarily unreadable; will retry persisting duplicate-serial lockout.\n", stderr)
-            return false
-        }
-        var preference = load()
-        guard preference.key?.selector == selector else { return true }
-        guard !preference.requiresReselection else { return true }
-        preference.requiresReselection = true
         do {
-            try save(preference)
+            try storage.updateSettingData(forKey: Self.key) { current in
+                var preference = decode(current)
+                guard preference.key?.selector == selector, preference.selectionID == selectionID,
+                      !preference.requiresReselection else { return nil }
+                preference.requiresReselection = true
+                return try encode(preference, selectionID: selectionID)
+            }
             return true
         } catch {
             fputs("[fido-bridge] Could not persist duplicate-serial lockout: \(error.localizedDescription)\n", stderr)
@@ -608,16 +618,10 @@ struct SecurityKeyPreferenceStore {
 
     func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
         var preference = load()
-        if let key = preference.key,
-           key.selector.isSerialSelector,
-           !preference.requiresReselection,
+        if let key = preference.key, key.selector.isSerialSelector, !preference.requiresReselection,
            FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
             preference.requiresReselection = true
-            do {
-                try save(preference)
-            } catch {
-                fputs("[fido-bridge] Could not persist duplicate-serial lockout: \(error.localizedDescription)\n", stderr)
-            }
+            recordAmbiguousIfMatching(key.selector, selectionID: preference.selectionID)
         }
         return preference
     }
@@ -627,6 +631,7 @@ struct SecurityKeyPreferenceStore {
         let key: SavedSecurityKey?
         let isEnabled: Bool
         let requiresReselection: Bool?
+        let selectionID: UUID?
     }
 }
 
@@ -640,10 +645,11 @@ struct SecurityKeyLaunchConfiguration: Equatable {
         connected: [FIDODeviceIdentity] = [],
         usbDevice: USBDeviceIdentity? = nil
     ) -> Self {
-        if let override = baseEnvironment[FIDODevicePolicy.environmentKey], !override.isEmpty {
-            return Self(key: nil, environment: baseEnvironment)
-        }
         var environment = baseEnvironment
+        environment.removeValue(forKey: SecurityKeyPreferenceStore.selectionEnvironmentKey)
+        if let override = baseEnvironment[FIDODevicePolicy.environmentKey], !override.isEmpty {
+            return Self(key: nil, environment: environment)
+        }
         environment.removeValue(forKey: FIDODevicePolicy.environmentKey)
         let usbOverride = baseEnvironment[USBPassthroughPolicy.environmentKey]
         guard let key = preference.activeKey,
@@ -656,6 +662,7 @@ struct SecurityKeyLaunchConfiguration: Equatable {
             return Self(key: nil, environment: environment)
         }
         environment[FIDODevicePolicy.environmentKey] = key.selector.wireValue
+        environment[SecurityKeyPreferenceStore.selectionEnvironmentKey] = preference.selectionID?.uuidString
         return Self(key: key, environment: environment)
     }
 }

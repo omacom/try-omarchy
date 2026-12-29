@@ -8,11 +8,15 @@ protocol LauncherSettingsStorage: AnyObject {
     /// Set when values are stored but cannot be trusted, so their absence
     /// must not be read as the default.
     var untrustedReason: String? { get }
-    var isReadable: Bool { get }
+    func updateSettingData(forKey key: String, _ change: (Data?) throws -> Data?) throws
 }
 
 extension LauncherSettingsStorage {
-    var isReadable: Bool { true }
+    func updateSettingData(forKey key: String, _ change: (Data?) throws -> Data?) throws {
+        if let updated = try change(settingData(forKey: key)) {
+            try setSettingData(updated, forKey: key)
+        }
+    }
 }
 
 extension UserDefaults: LauncherSettingsStorage {
@@ -124,11 +128,29 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         UserDefaults(suiteName: fullAppPreferencesDomain) ?? .standard
     }
 
-    var isReadable: Bool {
-        guard let folder = readyFolder(creating: false) else { return legacy != nil }
-        switch try? contents(in: folder) {
-        case .settings?, .absent?: return true
-        case .unreadable?, nil: return false
+    func updateSettingData(forKey key: String, _ change: (Data?) throws -> Data?) throws {
+        guard let folder = readyFolder(creating: false) else {
+            guard legacy != nil, legacyIsWritable else { throw HelperError.io("The settings folder is unavailable.") }
+            if let updated = try change(legacyData(forKey: key)) {
+                try setSettingData(updated, forKey: key)
+            }
+            return
+        }
+        try withLock(folder) {
+            var object: [String: Any]
+            var settings: [String: Any]
+            switch try contents(in: folder) {
+            case .unreadable: throw HelperError.io("The settings file is unreadable.")
+            case .absent: (object, settings) = ([:], [:])
+            case .settings(let stored, let values): (object, settings) = (stored, values)
+            }
+            let current = try settings[key].map {
+                try JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed])
+            } ?? legacyData(forKey: key)
+            guard let updated = try change(current) else { return }
+            settings[key] = try JSONSerialization.jsonObject(with: updated, options: [.fragmentsAllowed])
+            object["settings"] = settings
+            try write(object, in: folder)
         }
     }
 

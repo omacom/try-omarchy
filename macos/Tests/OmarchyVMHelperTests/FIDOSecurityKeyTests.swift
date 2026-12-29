@@ -164,10 +164,34 @@ struct FIDOSecurityKeyTests {
         let saved = SavedSecurityKey(device: yubiKey, among: [yubiKey])!
 
         try store.save(SecurityKeyPreference(key: saved, isEnabled: true))
-        #expect(store.load() == SecurityKeyPreference(key: saved, isEnabled: true))
+        #expect(store.load().activeKey == saved)
 
         currentVM = vmB
         #expect(store.load() == .disabled)
+    }
+
+    @Test("first-boot bridge locks the folder selection before adoption and ignores retries after a new save")
+    func firstBootAmbiguity() throws {
+        let fixture = try LauncherSettingsFixture()
+        let launcher = SecurityKeyPreferenceStore(storage: fixture.vmSettings())
+        let bridge = SecurityKeyPreferenceStore(storage: fixture.vmSettings(writable: false, adopts: false))
+        let key = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        let selected = SecurityKeyPreference(key: key, isEnabled: true)
+        try launcher.save(selected)
+        let id = try #require(launcher.load().selectionID)
+        let launch = SecurityKeyLaunchConfiguration.make(baseEnvironment: [:], preference: launcher.load())
+        #expect(launch.environment[SecurityKeyPreferenceStore.selectionEnvironmentKey] == id.uuidString)
+        try fixture.markWorkspace()
+        #expect(bridge.recordAmbiguousIfMatching(key.selector, selectionID: id))
+        #expect(SecurityKeyPreferenceStore(storage: fixture.vmSettings(legacy: false)).load().requiresReselection)
+        #expect(launcher.load().requiresReselection)
+
+        for replacement in [selected, SecurityKeyPreference(key: key, isEnabled: false), .disabled] {
+            try launcher.save(replacement)
+            let current = launcher.load()
+            #expect(bridge.recordAmbiguousIfMatching(key.selector, selectionID: id))
+            #expect(launcher.load() == current)
+        }
     }
 
     @Test("hotplug removal keeps the user's choice disabled instead of silently switching to another key")
@@ -464,11 +488,11 @@ struct FIDOSecurityKeyTests {
         let otherSaved = try #require(SavedSecurityKey(device: portOnlyKey, among: [portOnlyKey]))
         try disposable.save(SecurityKeyPreference(key: otherSaved, isEnabled: true))
         #expect(disposable.load() == SecurityKeyPreference(key: otherSaved, isEnabled: true))
-        #expect(persistent.load() == SecurityKeyPreference(key: saved, isEnabled: true))
+        #expect(persistent.load().activeKey == saved)
 
         try disposable.reset()
         #expect(disposable.load() == .disabled)
-        #expect(persistent.load() == SecurityKeyPreference(key: saved, isEnabled: true))
+        #expect(persistent.load().activeKey == saved)
     }
 
     @Test("handshake arriving during host sleep disconnects cleanly without opening the key or stalling")
@@ -707,7 +731,7 @@ struct FIDOSecurityKeyTests {
         #expect(restored.environment[FIDODevicePolicy.environmentKey] == saved.selector.wireValue)
 
         // Supervisor runtime detection also persists the lockout via recordAmbiguousIfMatching.
-        store.recordAmbiguousIfMatching(saved.selector)
+        store.recordAmbiguousIfMatching(saved.selector, selectionID: store.load().selectionID)
         #expect(store.load().requiresReselection)
     }
 
@@ -946,6 +970,6 @@ struct FIDOSecurityKeyTests {
             root: { missingRoot }
         )
         let unreadableStore = SecurityKeyPreferenceStore(storage: unreadableSettings)
-        #expect(!unreadableStore.recordAmbiguousIfMatching(selector))
+        #expect(!unreadableStore.recordAmbiguousIfMatching(selector, selectionID: nil))
     }
 }

@@ -243,11 +243,13 @@ do {
         let sessionLockURL = URL(fileURLWithPath: socketPath)
             .deletingLastPathComponent()
             .appendingPathComponent("fido-ambiguous.lock", isDirectory: false)
+        let selectionID = ProcessInfo.processInfo.environment[SecurityKeyPreferenceStore.selectionEnvironmentKey]
+            .flatMap(UUID.init(uuidString:))
         let persistedStore: SecurityKeyPreferenceStore? = stateRootPath.flatMap { path in
             guard path.hasPrefix("/") else { return nil }
             let root = URL(fileURLWithPath: path, isDirectory: true)
             let settings = LauncherSettingsFile.vmSettings(
-                legacy: nil,
+                legacy: LauncherSettingsFile.fullAppPreferences(),
                 legacyIsWritable: false,
                 adoptsLegacy: { false },
                 root: { root }
@@ -275,7 +277,7 @@ do {
                     fputs("[fido-bridge] Could not write session ambiguity lock: \(String(cString: strerror(errno)))\n", stderr)
                     sessionOK = false
                 }
-                let persistedOK = persistedStore?.recordAmbiguousIfMatching(selector) ?? true
+                let persistedOK = persistedStore?.recordAmbiguousIfMatching(selector, selectionID: selectionID) ?? true
                 return sessionOK && persistedOK
             }
         )
