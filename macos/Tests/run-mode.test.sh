@@ -340,7 +340,8 @@ if lockdown_env.get("OMARCHY_QEMU_GPU_LOCKDOWN") != "1" or lockdown_env.get("OMA
     fail(f"stored Lockdown Mode did not reach the launcher: {lockdown_env}")
 if lockdown_env.get("OMARCHY_QEMU_GPU_BRIDGES") != "":
     fail(f"Lockdown Mode kept host bridges: {lockdown_env}")
-for forbidden in ("OMARCHY_NETWORK_MODE", "OMARCHY_QEMU_GPU_PORT_FORWARDS", "OMARCHY_QEMU_GPU_SHARED_FOLDER"):
+for forbidden in ("OMARCHY_NETWORK_MODE", "OMARCHY_QEMU_GPU_PORT_FORWARDS", "OMARCHY_QEMU_GPU_SHARED_FOLDER",
+                  "OMARCHY_QEMU_GPU_LOCALE", "OMARCHY_QEMU_GPU_MAC_LANGUAGE"):
     if forbidden in lockdown_env:
         fail(f"Lockdown Mode leaked {forbidden}: {lockdown_env}")
 

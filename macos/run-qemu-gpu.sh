@@ -363,20 +363,22 @@ if [[ ${TRYOMARCHY_NOTCH:-1} != 0 ]]; then
   fi
 fi
 
-if [[ -n ${OMARCHY_QEMU_GPU_MAC_LANGUAGE:-} ]]; then
-  [[ $OMARCHY_QEMU_GPU_MAC_LANGUAGE =~ ^[a-z]{2,3}$ ]] || fail "invalid Mac language"
-  host_options+=" tryomarchy.mac_language=$OMARCHY_QEMU_GPU_MAC_LANGUAGE"
+if ((!lockdown_mode)); then
+  if [[ -n ${OMARCHY_QEMU_GPU_MAC_LANGUAGE:-} ]]; then
+    [[ $OMARCHY_QEMU_GPU_MAC_LANGUAGE =~ ^[a-z]{2,3}$ ]] || fail "invalid Mac language"
+    host_options+=" tryomarchy.mac_language=$OMARCHY_QEMU_GPU_MAC_LANGUAGE"
+  fi
+  case ${OMARCHY_QEMU_GPU_LOCALE:-} in
+    '') ;;
+    en_US.UTF-8 | zh_TW.UTF-8 | zh_CN.UTF-8 | ko_KR.UTF-8 | ja_JP.UTF-8) host_options+=" tryomarchy.locale=$OMARCHY_QEMU_GPU_LOCALE" ;;
+    *) fail "unsupported guest locale: $OMARCHY_QEMU_GPU_LOCALE" ;;
+  esac
+  host_timezone=$("$native_bridge" --host-timezone) || fail "cannot read the Mac time zone"
+  case $host_timezone in
+    '' | *[!A-Za-z0-9_+/-]* | /* | */ | *//* | . | .. | ./* | ../* | */./* | */../*) fail "invalid Mac time zone" ;;
+  esac
+  host_options+=" tryomarchy.timezone=$host_timezone"
 fi
-case ${OMARCHY_QEMU_GPU_LOCALE:-} in
-  '') ;;
-  en_US.UTF-8 | zh_TW.UTF-8 | zh_CN.UTF-8 | ko_KR.UTF-8 | ja_JP.UTF-8) host_options+=" tryomarchy.locale=$OMARCHY_QEMU_GPU_LOCALE" ;;
-  *) fail "unsupported guest locale: $OMARCHY_QEMU_GPU_LOCALE" ;;
-esac
-host_timezone=$("$native_bridge" --host-timezone) || fail "cannot read the Mac time zone"
-case $host_timezone in
-  '' | *[!A-Za-z0-9_+/-]* | /* | */ | *//* | . | .. | ./* | ../* | */./* | */../*) fail "invalid Mac time zone" ;;
-esac
-host_options+=" tryomarchy.timezone=$host_timezone"
 
 # One optional Mac folder for the guest. The app validates the selection
 # first; re-check so a stray environment value can never export an unsafe tree.
@@ -1161,7 +1163,7 @@ if ((lockdown_mode)); then
     "HOME=$work_dir/home"
     "CFFIXED_USER_HOME=$work_dir/home"
     "TMPDIR=$work_dir/tmp"
-    "LANG=${LANG:-en_US.UTF-8}"
+    "LANG=en_US.UTF-8"
     "TRYOMARCHY_DISPLAY_SOCKET=$TRYOMARCHY_DISPLAY_SOCKET"
     "TRYOMARCHY_KEYBOARD=$TRYOMARCHY_KEYBOARD"
   )

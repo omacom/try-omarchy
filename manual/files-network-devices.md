@@ -55,7 +55,7 @@ Turn on **Lockdown Mode** in the launcher's **Security** pane before running unt
 
 If you switch to the default folder because a drive is disconnected, the VM in that folder uses its own Lockdown settings. If the VM settings file is damaged, launch stops. Saving your Lockdown choice in **Security** replaces the damaged file.
 
-- **Mac data and device integrations turn off:** shared folders, clipboard, camera, microphone, audio, Touch ID, FIDO, USB passthrough, port forwarding, bridged networking, and automatic integration-package sharing are disabled. Only local display/window sizing and basic boot metadata (keyboard geometry, locale, and initial time zone) remain.
+- **Mac data and device integrations turn off:** shared folders, clipboard, camera, microphone, audio, Touch ID, FIDO, USB passthrough, port forwarding, bridged networking, Mac language/locale/time zone sharing, and automatic integration-package sharing are disabled. Only local display/window sizing and basic display/keyboard boot metadata remain.
 - **QEMU runs in a macOS sandbox:** QEMU can read and write only the selected VM's disk and private run folder (plus read-only app bundle and required macOS graphics libraries), has no access to your home folder or other VMs, and cannot make direct network connections.
 - **Offline (Air-Gapped):** Omarchy starts with no network interface and zero network access.
 - **Isolated Internet:** Omarchy reaches the public internet through a separate sandboxed helper that blocks `127.0.0.1`, LAN networks, Tailscale/CGNAT addresses, local DNS names, and DNS rebinding.

@@ -50,7 +50,7 @@ case $1 in
   --host-display-layout) printf '%s\n' "${FAKE_DISPLAY_LAYOUT-Virtual-1:0x0}" ;;
   --host-display-panel) printf '%s\n' "${FAKE_DISPLAY_PANEL-Virtual-1}" ;;
   --host-display-pixels) printf '%s\n' "${FAKE_DISPLAY_PIXELS-3024x1964}" ;;
-  --host-timezone) echo America/Sao_Paulo ;;
+  --host-timezone) [[ -z ${FAKE_HOST_TIMEZONE_FORBIDDEN:-} ]] || exit 1; echo America/Sao_Paulo ;;
   --sparsify) exit 0 ;;
   *) exit 1 ;;
 esac
@@ -731,6 +731,9 @@ launch_env=(
   OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a
   OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x05ac,productid=0x12a8,hostbus=1,hostport=2.1
   OMARCHY_QEMU_GPU_BRIDGES='clipboard authentication camera battery timezone stay-awake settings'
+  OMARCHY_QEMU_GPU_MAC_LANGUAGE=ja
+  OMARCHY_QEMU_GPU_LOCALE=ja_JP.UTF-8
+  FAKE_HOST_TIMEZONE_FORBIDDEN=1
   OMARCHY_QEMU_GPU_HVF_TRACE_LOG="$test_root/hvf.log"
 )
 output=$(launch)
@@ -741,11 +744,18 @@ assert_contains "$output" "-nic none"
 assert_contains "$output" "[qemu-gpu] lockdown: offline"
 for forbidden in virtio-9p-pci mount_tag=mac tryomarchy-packages tryomarchy.package \
   omarchy.shared_folder_name virtio-net-pci hostfwd= tryomarchy.ssh_access \
+  tryomarchy.mac_language tryomarchy.locale tryomarchy.timezone ja_JP.UTF-8 America/Sao_Paulo \
   intel-hda hda-micro -audiodev dev.tryomarchy.audio dev.tryomarchy.clipboard \
   dev.tryomarchy.authentication dev.tryomarchy.camera dev.tryomarchy.guest \
   dev.tryomarchy.settings dev.tryomarchy.battery dev.tryomarchy.timezone \
   dev.tryomarchy.awake dev.tryomarchy.fido.v2 usb-host omarchy-previous -trace; do
   assert_not_contains "$output" "$forbidden"
+done
+encoded_host=$(printf '%s\n' "$output" | sed -n 's/.*io\.systemd\.credential\.binary:tryomarchy\.host=\([^ ]*\).*/\1/p')
+[[ -n $encoded_host ]] || fail "lockdown launch did not pass tryomarchy.host"
+decoded_host=$(python3 -c 'import base64, sys; print(base64.b64decode(sys.argv[1]).decode())' "$encoded_host")
+for forbidden in tryomarchy.mac_language= tryomarchy.locale= tryomarchy.timezone=; do
+  assert_not_contains "$decoded_host" "$forbidden"
 done
 # Isolated internet lockdown attaches only the Unix stream socket to omarchy-isolated-net.
 launch_env=(
@@ -753,6 +763,9 @@ launch_env=(
   OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=isolated
   OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/Secret Share"
   OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:2222:22
+  OMARCHY_QEMU_GPU_MAC_LANGUAGE=ja
+  OMARCHY_QEMU_GPU_LOCALE=ja_JP.UTF-8
+  FAKE_HOST_TIMEZONE_FORBIDDEN=1
 )
 output=$(launch)
 assert_contains "$output" "/usr/bin/sandbox-exec -f $resources/sandbox/qemu-lockdown.sb"
@@ -766,6 +779,9 @@ assert_not_contains "$output" "virtio-9p-pci"
 assert_not_contains "$output" "hostfwd="
 assert_not_contains "$output" "dev.tryomarchy.clipboard"
 assert_not_contains "$output" "hda-micro"
+assert_not_contains "$output" "tryomarchy.mac_language"
+assert_not_contains "$output" "tryomarchy.locale"
+assert_not_contains "$output" "tryomarchy.timezone"
 # Invalid lockdown settings fail before touching storage.
 for bad in OMARCHY_QEMU_GPU_LOCKDOWN=2 OMARCHY_QEMU_GPU_LOCKDOWN=yes \
   OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=nat OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK=bridged; do

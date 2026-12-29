@@ -168,6 +168,8 @@ struct LockdownLaunchConfiguration: Equatable {
             AudioLaunchConfiguration.inheritedSDLDeviceNameKey,
             AudioLaunchConfiguration.outputDeviceNameKey,
             AudioLaunchConfiguration.inputDeviceNameKey,
+            LanguageLaunchConfiguration.environmentKey,
+            LanguageLaunchConfiguration.macLanguageKey,
         ] {
             environment.removeValue(forKey: key)
         }

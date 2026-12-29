@@ -137,6 +137,8 @@ final class LockdownPreferencesTests: XCTestCase {
             AudioLaunchConfiguration.outputDeviceNameKey: "Speakers",
             AudioLaunchConfiguration.inputDeviceNameKey: "Mic",
             AudioLaunchConfiguration.inheritedSDLDeviceNameKey: "Legacy",
+            LanguageLaunchConfiguration.environmentKey: "ja_JP.UTF-8",
+            LanguageLaunchConfiguration.macLanguageKey: "ja",
             VMRunBridges.environmentKey: "clipboard authentication camera battery timezone stay-awake settings",
         ]
 
@@ -158,6 +160,8 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertNil(offline[AudioLaunchConfiguration.outputDeviceNameKey])
         XCTAssertNil(offline[AudioLaunchConfiguration.inputDeviceNameKey])
         XCTAssertNil(offline[AudioLaunchConfiguration.inheritedSDLDeviceNameKey])
+        XCTAssertNil(offline[LanguageLaunchConfiguration.environmentKey])
+        XCTAssertNil(offline[LanguageLaunchConfiguration.macLanguageKey])
 
         let isolated = LockdownLaunchConfiguration.make(
             baseEnvironment: base,
@@ -168,6 +172,8 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertEqual(isolated[VMRunBridges.environmentKey], "")
         XCTAssertNil(isolated[SharedFolderPolicy.environmentKey])
         XCTAssertNil(isolated[PortForwardPolicy.environmentKey])
+        XCTAssertNil(isolated[LanguageLaunchConfiguration.environmentKey])
+        XCTAssertNil(isolated[LanguageLaunchConfiguration.macLanguageKey])
 
         let disabled = LockdownLaunchConfiguration.make(
             baseEnvironment: base,
@@ -178,6 +184,8 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertEqual(disabled[SharedFolderPolicy.environmentKey], "/Users/example/Work")
         XCTAssertEqual(disabled[PortForwardPolicy.environmentKey], "tcp:2222:22")
         XCTAssertEqual(disabled[VMNetworkPolicy.modeKey], "bridged")
+        XCTAssertEqual(disabled[LanguageLaunchConfiguration.environmentKey], "ja_JP.UTF-8")
+        XCTAssertEqual(disabled[LanguageLaunchConfiguration.macLanguageKey], "ja")
     }
 
     func testKernelProcessIdentityRecognizesLockdownQEMUBinary() {

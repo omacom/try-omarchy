@@ -840,7 +840,7 @@ private struct SecuritySection: View {
             }
         } footer: {
             SectionNote(state.lockdown.isEnabled
-                ? "QEMU runs in a macOS Seatbelt sandbox with no access to your home folder, microphone, camera, clipboard, Touch ID, FIDO, USB passthrough, shared folders, port forwarding, bridged networking, or integration package shares. Your normal settings are kept and restored when Lockdown Mode is turned off. Changes apply on the next launch."
+                ? "QEMU runs in a macOS Seatbelt sandbox with no access to your home folder, microphone, camera, clipboard, Touch ID, FIDO, USB passthrough, shared folders, Mac language and time zone, port forwarding, bridged networking, or integration package shares. Your normal settings are kept and restored when Lockdown Mode is turned off. Changes apply on the next launch."
                 : "Turn on Lockdown Mode before running untrusted code or agents. Your normal Sharing and Network settings are preserved.")
         }
         .disabled(!state.settingsEnabled)

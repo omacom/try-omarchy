@@ -15,11 +15,12 @@ When Lockdown Mode is active, the launcher omits every personal data, device, an
 - **No USB passthrough or previous-VM disk attachment:** `usb-host` and read-only attachment of older VM disks are omitted.
 - **No audio capture or playback:** QEMU omits `intel-hda`, `hda-micro`, `-audiodev`, and `dev.tryomarchy.audio`. The lockdown QEMU binary (`Try Omarchy Lockdown`) carries only `com.apple.security.hypervisor` and does not carry `com.apple.security.device.audio-input`.
 - **No port forwarding or bridged networking:** `hostfwd`, SSH host rules, and bridged `socket_vmnet` are disabled.
+- **No Mac language, locale, or time zone sharing:** `tryomarchy.mac_language`, `tryomarchy.locale`, and `tryomarchy.timezone` are omitted from SMBIOS boot metadata (alongside omitting the live `dev.tryomarchy.timezone` bridge), and QEMU runs with a fixed `LANG=en_US.UTF-8` environment. Fresh VMs default to `en_US.UTF-8` and keep their own time zone inside Omarchy.
 
 To keep the local graphical window, keyboard, and clean shutdown working, Lockdown Mode intentionally retains only these non-credential surfaces:
 
 - **Display layout channel (`dev.tryomarchy.display`):** an in-process Unix socket inside the private run directory that QEMU's Cocoa display reads to map pointer coordinates to guest outputs.
-- **Boot configuration metadata:** non-sensitive SMBIOS parameters describing VirGL enablement, keyboard geometry (`ansi`/`iso`), Mac language/locale, initial time zone, and display arrangement. No credentials, file paths, or user secrets are passed.
+- **Boot configuration metadata:** non-sensitive SMBIOS parameters describing VirGL enablement, keyboard geometry (`ansi`/`iso`/`jis`), and display arrangement. No Mac language, locale, time zone, credentials, file paths, or user secrets are passed.
 - **Console log and local QMP socket:** `hvc0` writes guest console output to `console.log` inside the VM's folder, and QEMU listens on `qmp.sock` inside the private run directory for lifecycle control (such as graceful shutdown).
 
 ### Fail-closed preference handling
