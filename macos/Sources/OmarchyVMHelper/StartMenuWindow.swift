@@ -40,6 +40,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let securityKeyStatus: () -> SecurityKeyMenuState
     private let connectedSecurityKeys: () -> [FIDODeviceIdentity]
     private let saveSecurityKey: (SecurityKeyPreference) -> String?
+    private let setSecurityKeyEnabled: (Bool, FIDODeviceSelector?) -> String?
     private let startSecurityKeyWatcher: (@escaping @Sendable () -> Void) -> () -> Void
     private let usbDeviceStatus: () -> USBDeviceMenuState
     private let connectedUSBDevices: () -> [USBDeviceIdentity]
@@ -157,6 +158,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         securityKeyStatus: @escaping () -> SecurityKeyMenuState = { .disabled },
         connectedSecurityKeys: @escaping () -> [FIDODeviceIdentity] = { [] },
         saveSecurityKey: @escaping (SecurityKeyPreference) -> String? = { _ in nil },
+        setSecurityKeyEnabled: @escaping (Bool, FIDODeviceSelector?) -> String? = { _, _ in nil },
         startSecurityKeyWatcher: @escaping (@escaping @Sendable () -> Void) -> () -> Void = { _ in {} },
         usbDeviceStatus: @escaping () -> USBDeviceMenuState = { .disabled },
         connectedUSBDevices: @escaping () -> [USBDeviceIdentity] = { [] },
@@ -235,6 +237,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.securityKeyStatus = securityKeyStatus
         self.connectedSecurityKeys = connectedSecurityKeys
         self.saveSecurityKey = saveSecurityKey
+        self.setSecurityKeyEnabled = setSecurityKeyEnabled
         self.startSecurityKeyWatcher = startSecurityKeyWatcher
         self.usbDeviceStatus = usbDeviceStatus
         self.connectedUSBDevices = connectedUSBDevices
@@ -864,14 +867,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     private func changeSecurityKeyEnabled(_ isEnabled: Bool) {
-        guard !controlsBusy else { return }
-        let keyState = securityKeyStatus()
-        guard let key = keyState.key else { return }
-        if let error = saveSecurityKey(SecurityKeyPreference(
-            key: key,
-            isEnabled: isEnabled,
-            requiresReselection: keyState.requiresReselection
-        )) {
+        guard !controlsBusy, let expectedSelector = state.securityKeyState.key?.selector else { return }
+        if let error = setSecurityKeyEnabled(isEnabled, expectedSelector) {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Security key couldn’t be saved"

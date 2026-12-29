@@ -570,6 +570,7 @@ struct SecurityKeyPreferenceStore: @unchecked Sendable {
     static let key = "securityKeyPreferences"
     static let selectionEnvironmentKey = "OMARCHY_QEMU_GPU_FIDO_SELECTION_ID"
     static let schemaVersion = 1
+    private static let mutationLock = NSLock()
 
     private let storage: any LauncherSettingsStorage
 
@@ -605,10 +606,27 @@ struct SecurityKeyPreferenceStore: @unchecked Sendable {
     }
 
     func save(_ preference: SecurityKeyPreference) throws {
-        let previous = load().selectionID
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
+        let previous = decode(storage.settingData(forKey: Self.key)).selectionID
         let data = try encode(preference, selectionID: preference.key?.selector.isSerialSelector == true ? UUID() : nil)
         try storage.setSettingData(data, forKey: Self.key)
         PendingKeyLockout.clear(previous)
+    }
+
+    func setEnabled(_ enabled: Bool, expectedSelector: FIDODeviceSelector? = nil) throws {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
+        try storage.updateSettingData(forKey: Self.key) { current in
+            var preference = decode(current)
+            guard let key = preference.key else { return nil }
+            if let expectedSelector, key.selector != expectedSelector { return nil }
+            if PendingKeyLockout.contains(preference.selectionID) {
+                preference.requiresReselection = true
+            }
+            preference.isEnabled = enabled
+            return try encode(preference, selectionID: preference.selectionID)
+        }
     }
 
     private func encode(_ preference: SecurityKeyPreference, selectionID: UUID?) throws -> Data {
@@ -626,6 +644,8 @@ struct SecurityKeyPreferenceStore: @unchecked Sendable {
     @discardableResult
     func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector, selectionID: UUID?) -> Bool {
         guard selector.isSerialSelector else { return true }
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
         do {
             var missing = false
             try storage.updateSettingData(forKey: Self.key) { current in
@@ -641,8 +661,6 @@ struct SecurityKeyPreferenceStore: @unchecked Sendable {
             }
             if missing {
                 PendingKeyLockout.record(selectionID)
-            } else {
-                PendingKeyLockout.clear(selectionID)
             }
             return !missing
         } catch {
@@ -822,6 +840,21 @@ final class SecurityKeySessionStore: @unchecked Sendable {
             PendingKeyLockout.clear(previousID)
         } else {
             try persistent.save(preference)
+        }
+    }
+
+    func setEnabled(_ enabled: Bool, expectedSelector: FIDODeviceSelector? = nil) throws {
+        if isDisposable {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let key = ephemeralPreference.key else { return }
+            if let expectedSelector, key.selector != expectedSelector { return }
+            if PendingKeyLockout.contains(ephemeralPreference.selectionID) {
+                ephemeralPreference.requiresReselection = true
+            }
+            ephemeralPreference.isEnabled = enabled
+        } else {
+            try persistent.setEnabled(enabled, expectedSelector: expectedSelector)
         }
     }
 

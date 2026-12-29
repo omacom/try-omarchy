@@ -298,6 +298,9 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             saveSecurityKey: { [weak self] preference in
                 self?.saveSecurityKey(preference)
             },
+            setSecurityKeyEnabled: { [weak self] enabled, expectedSelector in
+                self?.setSecurityKeyEnabled(enabled, expectedSelector: expectedSelector)
+            },
             startSecurityKeyWatcher: { [securityKeyStore] onChange in
                 let watcher = HostFIDODeviceWatcher(
                     recordTracked: { tracked in
@@ -833,6 +836,15 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private func saveSecurityKey(_ preference: SecurityKeyPreference) -> String? {
         do {
             try securityKeyStore.save(preference)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func setSecurityKeyEnabled(_ enabled: Bool, expectedSelector: FIDODeviceSelector?) -> String? {
+        do {
+            try securityKeyStore.setEnabled(enabled, expectedSelector: expectedSelector)
             return nil
         } catch {
             return error.localizedDescription

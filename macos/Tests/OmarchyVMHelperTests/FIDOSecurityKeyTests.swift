@@ -1197,6 +1197,212 @@ struct FIDOSecurityKeyTests {
         #expect(launch.environment[FIDODevicePolicy.environmentKey] == nil)
     }
 
+    @Test("toggling the sharing switch across a duplicate-key overlap preserves selection ID and lockout in persistent and disposable stores")
+    func switchToggleAcrossOverlapPreservesLockoutInPersistentAndDisposableStores() throws {
+        let replacement = FIDODeviceIdentity(
+            registryID: 0x50a,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0240_0000
+        )
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+
+        _ = NSApplication.shared
+        for isDisposable in [false, true] {
+            let fixture = try LauncherSettingsFixture()
+            try fixture.markWorkspace()
+
+            let persistent = SecurityKeyPreferenceStore(storage: fixture.vmSettings(legacy: false))
+            let store = SecurityKeySessionStore(persistent: persistent, isDisposable: isDisposable)
+            try store.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+            let originalID = try #require(store.load().selectionID)
+
+            var connected = [yubiKey]
+            var saveCalls = 0
+            let window = StartMenuWindow(
+                accessibilityStatus: { .granted },
+                microphoneStatus: { .authorized },
+                requestAccessibility: {},
+                requestMicrophone: { $0(true) },
+                canResetStorage: false,
+                storageLocation: { nil },
+                storageLocationURL: { nil },
+                storageLocationStatus: { .defaultLocation },
+                validateStorageLocation: { _ in nil },
+                chooseStorageLocation: { _ in nil },
+                useDefaultStorageLocation: {},
+                sharedFolderStatus: { .disabled },
+                chooseSharedFolder: { _ in nil },
+                setSharedFolderEnabled: { _ in },
+                securityKeyStatus: {
+                    SecurityKeyMenuState.make(
+                        preference: store.loadAndRecordAmbiguity(connected: connected),
+                        connected: connected,
+                        environment: [:]
+                    )
+                },
+                connectedSecurityKeys: { connected },
+                saveSecurityKey: { preference in
+                    saveCalls += 1
+                    do { try store.save(preference); return nil } catch { return error.localizedDescription }
+                },
+                setSecurityKeyEnabled: { enabled, expectedSelector in
+                    do {
+                        try store.setEnabled(enabled, expectedSelector: expectedSelector)
+                        return nil
+                    } catch {
+                        return error.localizedDescription
+                    }
+                },
+                launch: {}
+            )
+            defer { window.dismiss() }
+            window.prepareForPresentation(visibleFrame: nil)
+            #expect(window.state.securityKeyState.isEnabled)
+            #expect(!window.state.securityKeyState.requiresReselection)
+
+            // Watcher observes the brief duplicate-key overlap and original unplugs before the UI refreshes.
+            let tracker = HostFIDODeviceTracker()
+            let deliver: (HostFIDODeviceEvent) -> Void = { event in
+                HostFIDODeviceWatcher.handleLauncherEvent(
+                    event,
+                    tracker: tracker,
+                    recordTracked: { tracked in
+                        _ = store.loadAndRecordAmbiguity(connected: tracked)
+                    },
+                    onChange: {}
+                )
+            }
+            deliver(.attached(yubiKey))
+            deliver(.attached(replacement))
+            deliver(.removed(registryID: yubiKey.registryID))
+            connected = [replacement]
+
+            // User flips the switch off (and even back on) from the pre-overlap UI state.
+            window.actions.setSecurityKeyEnabled(false)
+            #expect(saveCalls == 0)
+            #expect(store.load().selectionID == originalID)
+            #expect(store.load().requiresReselection)
+            #expect(!store.load().isEnabled)
+
+            window.actions.setSecurityKeyEnabled(true)
+            #expect(saveCalls == 0)
+            #expect(store.load().selectionID == originalID)
+            #expect(store.load().requiresReselection)
+            #expect(store.load().isEnabled)
+
+            // Next launch still refuses to forward `replacement` until explicitly chosen again.
+            let lockedPreference = store.loadAndRecordAmbiguity(connected: [replacement])
+            #expect(lockedPreference.requiresReselection)
+            #expect(lockedPreference.activeKey == nil)
+            let blockedLaunch = SecurityKeyLaunchConfiguration.make(
+                baseEnvironment: [:],
+                preference: lockedPreference,
+                connected: [replacement]
+            )
+            #expect(blockedLaunch.key == nil)
+            #expect(blockedLaunch.environment[FIDODevicePolicy.environmentKey] == nil)
+
+            // Explicit reselection creates a fresh selection ID and unlocks forwarding.
+            let reselected = try #require(SavedSecurityKey(device: replacement, among: [replacement]))
+            try store.save(SecurityKeyPreference(key: reselected, isEnabled: true))
+            let unlocked = store.load()
+            #expect(unlocked.selectionID != nil && unlocked.selectionID != originalID)
+            #expect(!unlocked.requiresReselection)
+            let allowedLaunch = SecurityKeyLaunchConfiguration.make(
+                baseEnvironment: [:],
+                preference: unlocked,
+                connected: [replacement]
+            )
+            #expect(allowedLaunch.key == reselected)
+            #expect(allowedLaunch.environment[FIDODevicePolicy.environmentKey] == reselected.selector.wireValue)
+        }
+    }
+
+    @Test("toggling sharing before a delayed ambiguity write still matches the saved selection ID")
+    func switchToggleBeforeDelayedAmbiguityWriteStillMatchesSelectionID() throws {
+        let suite = "omarchy-fido-toggle-order-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SecurityKeyPreferenceStore(defaults: defaults)
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try store.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+        let originalID = try #require(store.load().selectionID)
+
+        try store.setEnabled(false)
+        #expect(store.load().selectionID == originalID)
+        #expect(!store.load().isEnabled)
+
+        #expect(store.recordAmbiguousIfMatching(savedKey.selector, selectionID: originalID))
+        let locked = store.load()
+        #expect(locked.selectionID == originalID)
+        #expect(locked.requiresReselection)
+        #expect(!locked.isEnabled)
+    }
+
+    @Test("toggling fails on an offline workspace and does not enable a concurrently replaced key")
+    func switchToggleRejectsOfflineWorkspaceAndStaleSelector() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let store = SecurityKeyPreferenceStore(storage: fixture.vmSettings())
+        let firstKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        let secondKey = try #require(SavedSecurityKey(device: portOnlyKey, among: [portOnlyKey]))
+        try store.save(SecurityKeyPreference(key: firstKey, isEnabled: false))
+
+        // Another launcher switches the saved selection to `secondKey` (still disabled).
+        try store.save(SecurityKeyPreference(key: secondKey, isEnabled: false))
+        // A stale switch targeting `firstKey` must not enable `secondKey`.
+        try store.setEnabled(true, expectedSelector: firstKey.selector)
+        #expect(store.load().key == secondKey)
+        #expect(!store.load().isEnabled)
+
+        // When the workspace disappears offline, disabling must report an error instead of silently succeeding.
+        try store.save(SecurityKeyPreference(key: firstKey, isEnabled: true))
+        let offline = fixture.root.appendingPathExtension("offline")
+        try FileManager.default.moveItem(at: fixture.root, to: offline)
+        defer { try? FileManager.default.removeItem(at: offline) }
+        #expect(throws: (any Error).self) {
+            try store.setEnabled(false, expectedSelector: firstKey.selector)
+        }
+        try FileManager.default.moveItem(at: offline, to: fixture.root)
+        #expect(store.load().isEnabled)
+    }
+
+    @Test("pre-init toggle re-reads the initialized workspace instead of overwriting a bridge lockout")
+    func preInitToggleDoesNotOverwriteLockoutWhenWorkspaceInitializesConcurrently() throws {
+        let fixture = try LauncherSettingsFixture()
+        let launcherSettings = fixture.vmSettings()
+        let launcher = SecurityKeyPreferenceStore(storage: launcherSettings)
+        let bridge = SecurityKeyPreferenceStore(storage: fixture.vmSettings(writable: false, adopts: false))
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try launcher.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+        let originalID = try #require(launcher.load().selectionID)
+
+        // Simulate workspace initialization + bridge lockout occurring after pre-init read and before write.
+        var simulatedInit = false
+        try launcherSettings.updateSettingData(forKey: SecurityKeyPreferenceStore.key) { current in
+            if !simulatedInit {
+                simulatedInit = true
+                try fixture.markWorkspace()
+                #expect(bridge.recordAmbiguousIfMatching(savedKey.selector, selectionID: originalID))
+            }
+            guard let current,
+                  var object = try JSONSerialization.jsonObject(with: current) as? [String: Any] else {
+                return nil
+            }
+            object["isEnabled"] = false
+            return try JSONSerialization.data(withJSONObject: object)
+        }
+
+        let finalPreference = SecurityKeyPreferenceStore(storage: fixture.vmSettings(legacy: false)).load()
+        #expect(finalPreference.selectionID == originalID)
+        #expect(finalPreference.requiresReselection)
+        #expect(!finalPreference.isEnabled)
+    }
+
     @Test("clean unplug before replug does not falsely lock out even when a scan races removal")
     func cleanUnplugBeforeReplugNeverFalselyLocksOut() throws {
         let tracker = HostFIDODeviceTracker()

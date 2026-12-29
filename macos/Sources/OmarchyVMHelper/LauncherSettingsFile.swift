@@ -129,13 +129,41 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     }
 
     func updateSettingData(forKey key: String, _ change: (Data?) throws -> Data?) throws {
-        guard let folder = readyFolder(creating: false) else {
-            guard legacy != nil, legacyIsWritable else { throw HelperError.io("The settings folder is unavailable.") }
-            if let updated = try change(legacyData(forKey: key)) {
-                try setSettingData(updated, forKey: key)
+        if let folder = readyFolder(creating: false) {
+            try updateLocked(in: folder, key: key, change)
+            return
+        }
+        guard let legacy, legacyIsWritable else {
+            throw HelperError.io("The settings folder is unavailable.")
+        }
+        if Self.workspaceScopedOnlyKeys.contains(key) {
+            guard let scoped = scopedPreInitKey(for: key),
+                  let folder = directory()?.standardizedFileURL,
+                  StorageLocationPolicy.canStageSettings(in: folder) else {
+                throw HelperError.io("The settings folder is unavailable.")
+            }
+            let updated = try change(legacy.data(forKey: scoped))
+            if let updated {
+                legacy.set(updated, forKey: scoped)
+            }
+            if let folder = readyFolder(creating: false) {
+                try updateLocked(in: folder, key: key, change)
             }
             return
         }
+        guard adoptsLegacy() else {
+            throw HelperError.io("The settings folder is unavailable.")
+        }
+        let updated = try change(legacy.data(forKey: key))
+        if let updated {
+            legacy.set(updated, forKey: key)
+        }
+        if let folder = readyFolder(creating: false) {
+            try updateLocked(in: folder, key: key, change)
+        }
+    }
+
+    private func updateLocked(in folder: URL, key: String, _ change: (Data?) throws -> Data?) throws {
         try withLock(folder) {
             var object: [String: Any]
             var settings: [String: Any]

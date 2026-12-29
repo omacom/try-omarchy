@@ -318,6 +318,14 @@ final class VMRunSettingsWindow {
             saveSecurityKey: { preference in
                 do { try securityKeyStore.save(preference); return nil } catch { return error.localizedDescription }
             },
+            setSecurityKeyEnabled: { enabled, expectedSelector in
+                do {
+                    try securityKeyStore.setEnabled(enabled, expectedSelector: expectedSelector)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            },
             startSecurityKeyWatcher: { onChange in
                 let watcher = HostFIDODeviceWatcher(
                     recordTracked: { tracked in
