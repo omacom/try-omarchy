@@ -163,29 +163,57 @@ finally:
       av1_enc_opts=(-cpu-used 8)
     fi
     if [[ -n $av1_enc ]]; then
-      for av1_case in "8-bit:yuv420p:nv12" "10-bit:yuv420p10le:p010le"; do
+      for av1_case in "8-bit:yuv420p:yuv420p" "10-bit:yuv420p10le:p010le"; do
         IFS=: read -r av1_label av1_in_fmt av1_out_fmt <<<"$av1_case"
         av1_clip="/tmp/e2e-vaapi-av1-${av1_label}.ivf"
-        rm -f "$av1_clip"
-        if as_user env SVT_LOG=1 ffmpeg -hide_banner -loglevel error -y \
+        av1_sw="/tmp/e2e-vaapi-av1-${av1_label}-sw.yuv"
+        av1_hw="/tmp/e2e-vaapi-av1-${av1_label}-hw.yuv"
+        rm -f "$av1_clip" "$av1_sw" "$av1_hw"
+        if as_user env SVT_LOG=1 ffmpeg -nostdin -hide_banner -loglevel error -y \
           -f lavfi -i testsrc2=size=320x240:rate=30:duration=0.5 \
           -pix_fmt "$av1_in_fmt" -c:v "$av1_enc" "${av1_enc_opts[@]}" "$av1_clip" && [[ -s $av1_clip ]]; then
-          av1_out=$(as_user ffmpeg -hide_banner -loglevel info \
+          av1_out=$(as_user ffmpeg -nostdin -hide_banner -loglevel info -y \
             -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
             -hwaccel_output_format vaapi \
-            -i "$av1_clip" -vf "hwdownload,format=${av1_out_fmt},showinfo" -f null - 2>&1)
+            -i "$av1_clip" -vf "hwdownload,format=${av1_out_fmt},showinfo" -f rawvideo "$av1_hw" 2>&1)
           av1_status=$?
           means=$(grep -oE 'mean:\[[0-9 ]+\]' <<<"$av1_out" || true)
-          if ((av1_status == 0)) && [[ -n $means ]] && grep -qvE '^mean:\[0( [0-9]+)*\]$' <<<"$means"; then
-            ok "VA-API decodes ${av1_label} AV1 (${av1_out_fmt}) with non-zero frames"
+          frame_count=$(grep -c '^mean:\[' <<<"$means" || true)
+          blank_count=$(grep -cE '^mean:\[0( [0-9]+)*\]$' <<<"$means" || true)
+          distinct_checksums=$(grep -oE 'checksum:[0-9A-Fa-f]+' <<<"$av1_out" | sort -u | wc -l | tr -d ' ')
+          psnr_ok=0
+          psnr_note="software reference decode failed"
+          if ((av1_status == 0 && frame_count >= 15 && blank_count == 0 && distinct_checksums >= 10)); then
+            if as_user ffmpeg -nostdin -hide_banner -loglevel error -y \
+              -i "$av1_clip" -pix_fmt "$av1_out_fmt" -f rawvideo "$av1_sw" && [[ -s $av1_sw && -s $av1_hw ]]; then
+              sw_sz=$(stat -c%s "$av1_sw")
+              hw_sz=$(stat -c%s "$av1_hw")
+              if [[ $sw_sz != "$hw_sz" ]]; then
+                psnr_note="size mismatch sw=${sw_sz} hw=${hw_sz}"
+              else
+                psnr_val=$(as_user ffmpeg -nostdin -hide_banner -loglevel info \
+                  -f rawvideo -pix_fmt "$av1_out_fmt" -s 320x240 -r 30 -i "$av1_sw" \
+                  -f rawvideo -pix_fmt "$av1_out_fmt" -s 320x240 -r 30 -i "$av1_hw" \
+                  -lavfi psnr -f null - 2>&1 | grep -oE 'average:[^ ]+' | tail -1 | cut -d: -f2)
+                if python3 -c 'import sys; v=sys.argv[1]; sys.exit(0 if (v=="inf" or (v and float(v)>=40.0)) else 1)' "${psnr_val:-}"; then
+                  psnr_ok=1
+                  psnr_note="PSNR ${psnr_val} dB"
+                else
+                  psnr_note="PSNR ${psnr_val:-missing} dB < 40.0 dB"
+                fi
+              fi
+            fi
+          fi
+          if ((av1_status == 0 && frame_count >= 15 && blank_count == 0 && distinct_checksums >= 10 && psnr_ok == 1)); then
+            ok "VA-API decodes ${av1_label} AV1 (${av1_out_fmt}, ${frame_count} frames, ${distinct_checksums} unique, ${psnr_note})"
           else
-            bad "VA-API ${av1_label} AV1 decode failed or produced blank frames"
+            bad "VA-API ${av1_label} AV1 decode failed (status=${av1_status}, frames=${frame_count}, blank=${blank_count}, unique=${distinct_checksums}, ${psnr_note})"
             tail -5 <<<"$av1_out" | sed 's/^/     /'
           fi
         else
           bad "failed to generate ${av1_label} AV1 clip with ${av1_enc}"
         fi
-        rm -f "$av1_clip"
+        rm -f "$av1_clip" "$av1_sw" "$av1_hw"
       done
     else
       note "no AV1 software encoder in ffmpeg; skipping VA-API AV1 decode check"

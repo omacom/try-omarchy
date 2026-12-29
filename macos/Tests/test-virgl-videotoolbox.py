@@ -551,11 +551,43 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertIn("video_upload_seq", async_added)
         self.assertIn("vrend_video_finish_pending(", async_added)
         self.assertIn("TRYOMARCHY_VIDEO_DECODE_SYNC", async_added)
+        self.assertIn("vt_submit_async_decode(", async_added)
+        self.assertIn("job->decode_flags", async_added)
+        self.assertIn("job->expect_frame", async_added)
+        self.assertIn("job->output_canceled", async_added)
+        self.assertIn("runner->is_av1", async_added)
+        self.assertIn("av1_fg_handle", async_added)
         # Ensure original guest fences are preserved, render condition is balanced, and no async-flag guessing exists.
         self.assertEqual(async_added.count("vrend_video_pause_render_condition(true);"), 2)
         self.assertEqual(async_added.count("vrend_video_pause_render_condition(false);"), 2)
         self.assertNotIn("glDeleteSync(fence->glsyncobj)", async_added)
         self.assertNotIn("kVTDecodeInfo_Asynchronous", async_added)
+
+    def test_async_decode_patch_applies_cleanly_to_videotoolbox_vt_source(self) -> None:
+        vt_patch = VIRGL_VT_PATCH.read_text(encoding="utf-8")
+        async_patch = VIRGL_VT_ASYNC_PATCH.read_text(encoding="utf-8")
+        vt_c = extract_new_file(vt_patch, "src/vrend/virgl_video_vt.c")
+        vt_async_diff = patch_section(async_patch, "src/vrend/virgl_video_vt.c")
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            target = work / "src/vrend/virgl_video_vt.c"
+            target.parent.mkdir(parents=True)
+            target.write_text(vt_c, encoding="utf-8")
+            patch_file = work / "vt-async.patch"
+            patch_file.write_text(vt_async_diff, encoding="utf-8")
+            result = subprocess.run(
+                ["patch", "-d", str(work), "-p1", "-f", "-i", str(patch_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("fuzz", (result.stdout + result.stderr).lower())
+            patched = target.read_text(encoding="utf-8")
+            self.assertNotIn("->dec_session", patched)
+            self.assertNotIn("dec_frame_ctx", patched)
+            self.assertIn("vt_submit_async_decode(codec, output_target, sample_buf, decode_flags,", patched)
 
     def test_builder_pins_applies_and_tests_2d_view_array_sampler_patch(self) -> None:
         self.assertTrue(VIRGL_2D_VIEW_PATCH.is_file())

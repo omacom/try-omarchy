@@ -1869,6 +1869,14 @@ static bool test_av1_syntax_and_dpb(void)
                    "DPB-miss fallback frame builds", out);
         CHECK_GOTO(dpb.slots[2].was_golden && !dpb.slots[0].was_golden && !dpb.slots[1].was_golden,
                    "DPB-miss fallback selects closest past slot instead of future alt-ref", out);
+
+        vt_av1_dpb_reset(&dpb);
+        CHECK_GOTO(!vt_av1_dpb_has_valid(&dpb), "empty DPB reports no valid slots", out);
+        CHECK_GOTO(vt_av1_build_temporal_unit(&pyr, 1311u,
+                                              av1_keyframe_8bit_bs, sizeof(av1_keyframe_8bit_bs),
+                                              false, &dpb, &tu_buf, &tu_len, &tu_cap,
+                                              VT_MAX_BITSTREAM_BYTES, &expect_frame) != 0,
+                   "reject inter frame when AV1 DPB has no valid reference slots", out);
     }
 
     puts("PASS: AV1 syntax, av1C, DPB, temporal unit synthesis, and untrusted-guest validation");
@@ -4143,6 +4151,564 @@ out:
     return ok;
 }
 
+static struct {
+    unsigned pending_on;
+    unsigned pending_off;
+    unsigned pending_null_on;
+    unsigned pending_null_off;
+    struct virgl_video_buffer *last_pending_on_target;
+    unsigned completed_count;
+    struct virgl_video_buffer *completed_order[16];
+    bool completed_is_16bit[16];
+    uint64_t completed_y_mean[16];
+    uint64_t completed_uv_mean[16];
+} av1_async_state;
+
+static void av1_async_decode_pending_cb(UNUSED struct virgl_video_codec *codec,
+                                        struct virgl_video_buffer *target,
+                                        bool pending)
+{
+    if (pending) {
+        av1_async_state.pending_on++;
+        av1_async_state.last_pending_on_target = target;
+        if (!target)
+            av1_async_state.pending_null_on++;
+    } else {
+        av1_async_state.pending_off++;
+        if (!target)
+            av1_async_state.pending_null_off++;
+    }
+}
+
+static void av1_async_decode_completed_cb(UNUSED struct virgl_video_codec *codec,
+                                          const struct virgl_video_dma_buf *dmabuf)
+{
+    IOSurfaceRef ios;
+
+    if (!dmabuf || !dmabuf->iosurface)
+        return;
+
+    ios = (IOSurfaceRef)dmabuf->iosurface;
+    if (IOSurfaceLock(ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        const uint8_t *y_base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 0);
+        size_t y_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 0);
+        size_t y_w = IOSurfaceGetWidthOfPlane(ios, 0);
+        size_t y_h = IOSurfaceGetHeightOfPlane(ios, 0);
+        const uint8_t *uv_base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(ios, 1);
+        size_t uv_bpr = IOSurfaceGetBytesPerRowOfPlane(ios, 1);
+        size_t uv_w = IOSurfaceGetWidthOfPlane(ios, 1);
+        size_t uv_h = IOSurfaceGetHeightOfPlane(ios, 1);
+
+        if (y_base && uv_base && y_w == 128u && y_h == 128u && uv_w == 64u && uv_h == 64u) {
+            uint64_t y_sum = 0;
+            uint64_t uv_sum = 0;
+
+            if (dmabuf->is_16bit) {
+                for (size_t r = 0; r < y_h; r++) {
+                    const uint16_t *row = (const uint16_t *)(y_base + r * y_bpr);
+                    for (size_t c = 0; c < y_w; c++)
+                        y_sum += row[c];
+                }
+                for (size_t r = 0; r < uv_h; r++) {
+                    const uint16_t *row = (const uint16_t *)(uv_base + r * uv_bpr);
+                    for (size_t c = 0; c < uv_w * 2u; c++)
+                        uv_sum += row[c];
+                }
+            } else {
+                for (size_t r = 0; r < y_h; r++) {
+                    const uint8_t *row = y_base + r * y_bpr;
+                    for (size_t c = 0; c < y_w; c++)
+                        y_sum += row[c];
+                }
+                for (size_t r = 0; r < uv_h; r++) {
+                    const uint8_t *row = uv_base + r * uv_bpr;
+                    for (size_t c = 0; c < uv_w * 2u; c++)
+                        uv_sum += row[c];
+                }
+            }
+            if (av1_async_state.completed_count < 16u) {
+                unsigned idx = av1_async_state.completed_count;
+                av1_async_state.completed_order[idx] = dmabuf->buf;
+                av1_async_state.completed_is_16bit[idx] = dmabuf->is_16bit;
+                av1_async_state.completed_y_mean[idx] = y_sum / (y_w * y_h);
+                av1_async_state.completed_uv_mean[idx] = uv_sum / (uv_w * uv_h * 2u);
+            }
+            av1_async_state.completed_count++;
+        }
+        IOSurfaceUnlock(ios, kIOSurfaceLockReadOnly, NULL);
+    }
+}
+
+static bool test_apple_av1_async_decode(void)
+{
+    bool ok = false;
+    bool vt_inited = false;
+    static const uint8_t corrupt_bs[64] = {
+        0xffu, 0x00u, 0xffu, 0x00u, 0xdeu, 0xadu, 0xbeu, 0xefu,
+        0xffu, 0xffu, 0xffu, 0xffu, 0x00u, 0x00u, 0x00u, 0x00u,
+    };
+    const void *bs8_ptr = av1_keyframe_8bit_bs;
+    const unsigned bs8_size = (unsigned)sizeof(av1_keyframe_8bit_bs);
+    const void *bs10_ptr = av1_keyframe_10bit_bs;
+    const unsigned bs10_size = (unsigned)sizeof(av1_keyframe_10bit_bs);
+    const void *corrupt_ptr = corrupt_bs;
+    const unsigned corrupt_size = (unsigned)sizeof(corrupt_bs);
+    struct virgl_video_callbacks cbs = {
+        .decode_completed = av1_async_decode_completed_cb,
+        .decode_pending = av1_async_decode_pending_cb,
+    };
+    struct virgl_video_create_codec_args dec_args = {
+        .profile = PIPE_VIDEO_PROFILE_AV1_MAIN,
+        .entrypoint = PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+        .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
+        .level = 17u,
+        .width = 128u,
+        .height = 128u,
+        .max_references = 8u,
+    };
+    struct virgl_video_create_buffer_args buf8_args = {
+        .format = PIPE_FORMAT_NV12,
+        .width = 128u,
+        .height = 128u,
+        .interlaced = false,
+    };
+    struct virgl_video_create_buffer_args buf10_args = {
+        .format = PIPE_FORMAT_P010,
+        .width = 128u,
+        .height = 128u,
+        .interlaced = false,
+    };
+    struct virgl_video_codec *dec_codec = NULL;
+    struct virgl_video_buffer *dst8[3] = { NULL, NULL, NULL };
+    struct virgl_video_buffer *hidden_buf = NULL;
+    struct virgl_video_buffer *dst10 = NULL;
+    struct virgl_video_buffer *fg_buf = NULL;
+    struct virgl_video_buffer *cancel_buf = NULL;
+    union virgl_picture_desc desc8, desc_hidden, desc_altref, desc10, desc_fg;
+    union virgl_picture_desc desc_corrupt, desc_corrupt_hidden, desc_inter;
+    uint64_t seqs[4];
+
+    memset(&av1_async_state, 0, sizeof(av1_async_state));
+    unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
+    CHECK_GOTO(virgl_video_init(-1, &cbs, 0u) == 0, "init virgl_video_vt for async AV1", out);
+    vt_inited = true;
+
+    dec_codec = virgl_video_create_codec(&dec_args);
+    for (unsigned i = 0; i < 3u; i++)
+        dst8[i] = virgl_video_create_buffer(&buf8_args);
+    hidden_buf = virgl_video_create_buffer(&buf8_args);
+    dst10 = virgl_video_create_buffer(&buf10_args);
+    fg_buf = virgl_video_create_buffer(&buf8_args);
+    cancel_buf = virgl_video_create_buffer(&buf10_args);
+    CHECK_GOTO(dec_codec && dst8[0] && dst8[1] && dst8[2] &&
+               hidden_buf && dst10 && fg_buf && cancel_buf,
+               "create async AV1 decoder and buffers", out);
+
+    memset(&desc8, 0, sizeof(desc8));
+    init_av1_keyframe_desc(&desc8.av1, false, sizeof(av1_keyframe_8bit_bs));
+
+    desc_hidden = desc8;
+    desc_hidden.av1.picture_parameter.pic_info_fields.frame_type = 2;
+    desc_hidden.av1.picture_parameter.pic_info_fields.show_frame = 0;
+    desc_hidden.av1.picture_parameter.pic_info_fields.showable_frame = 0;
+    desc_hidden.av1.picture_parameter.order_hint = 2;
+
+    desc_altref = desc8;
+    desc_altref.av1.picture_parameter.pic_info_fields.frame_type = 0;
+    desc_altref.av1.picture_parameter.pic_info_fields.show_frame = 0;
+    desc_altref.av1.picture_parameter.pic_info_fields.showable_frame = 1;
+    desc_altref.av1.picture_parameter.order_hint = 4;
+
+    memset(&desc10, 0, sizeof(desc10));
+    init_av1_keyframe_desc(&desc10.av1, true, sizeof(av1_keyframe_10bit_bs));
+
+    desc_fg = desc8;
+    desc_fg.av1.film_grain_target = virgl_video_buffer_id(fg_buf);
+    desc_fg.av1.picture_parameter.seq_info_fields.film_grain_params_present = 1;
+    desc_fg.av1.picture_parameter.film_grain_info.film_grain_info_fields.apply_grain = 1;
+    desc_fg.av1.picture_parameter.film_grain_info.grain_seed = 1234u;
+    desc_fg.av1.picture_parameter.film_grain_info.num_y_points = 2u;
+    desc_fg.av1.picture_parameter.film_grain_info.point_y_value[0] = 16u;
+    desc_fg.av1.picture_parameter.film_grain_info.point_y_scaling[0] = 10u;
+    desc_fg.av1.picture_parameter.film_grain_info.point_y_value[1] = 235u;
+    desc_fg.av1.picture_parameter.film_grain_info.point_y_scaling[1] = 10u;
+
+    desc_corrupt = desc8;
+    desc_corrupt.av1.picture_parameter.frame_width = 4u;
+    desc_corrupt.av1.picture_parameter.frame_height = 4u;
+    desc_corrupt.av1.picture_parameter.width_in_sbs[0] = 1u;
+    desc_corrupt.av1.picture_parameter.height_in_sbs[0] = 1u;
+    desc_corrupt.av1.slice_parameter.slice_data_size[0] = corrupt_size;
+
+    desc_corrupt_hidden = desc_corrupt;
+    desc_corrupt_hidden.av1.picture_parameter.pic_info_fields.frame_type = 2;
+    desc_corrupt_hidden.av1.picture_parameter.pic_info_fields.show_frame = 0;
+    desc_corrupt_hidden.av1.picture_parameter.pic_info_fields.showable_frame = 0;
+    desc_corrupt_hidden.av1.picture_parameter.order_hint = 5;
+
+    desc_inter = desc8;
+    desc_inter.av1.picture_parameter.pic_info_fields.frame_type = 1;
+    desc_inter.av1.picture_parameter.order_hint = 6;
+    desc_inter.av1.ref[0] = virgl_video_buffer_id(dst8[0]);
+
+    /* Frame 0: visible 8-bit keyframe. */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "async AV1 f0 begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc8, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 f0 decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "async AV1 f0 end", out);
+    seqs[0] = virgl_video_decode_seq();
+
+    /* Frame 1: hidden non-showable intra-only frame. Destroying hidden_buf must not cancel it. */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, hidden_buf) == 0, "async AV1 f1 hidden begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, hidden_buf, &desc_hidden, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 f1 hidden decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, hidden_buf) == 0, "async AV1 f1 hidden end", out);
+    seqs[1] = virgl_video_decode_seq();
+    virgl_video_destroy_buffer(hidden_buf);
+    hidden_buf = NULL;
+
+    /* Frame 2: hidden showable alt-ref (emits show_existing_frame). */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[1]) == 0, "async AV1 f2 altref begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[1], &desc_altref, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 f2 altref decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[1]) == 0, "async AV1 f2 altref end", out);
+    seqs[2] = virgl_video_decode_seq();
+
+    /* Frame 3: visible 8-bit keyframe. */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[2]) == 0, "async AV1 f3 begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[2], &desc8, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 f3 decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[2]) == 0, "async AV1 f3 end", out);
+    seqs[3] = virgl_video_decode_seq();
+
+    CHECK_GOTO(seqs[0] < seqs[1] && seqs[1] < seqs[2] && seqs[2] < seqs[3],
+               "async AV1 sequence numbers advance strictly", out);
+    CHECK_GOTO(av1_async_state.pending_on == 4u && av1_async_state.pending_null_on == 1u,
+               "async AV1 notified decode_pending for visible and hidden frames", out);
+
+    virgl_video_decode_finish(async_match_buffer, dst8[2]);
+    CHECK_GOTO(virgl_video_decode_done(seqs[3]), "async AV1 target barrier retired all 4 frames", out);
+    CHECK_GOTO(av1_async_state.completed_count == 3u &&
+               av1_async_state.pending_off == 4u &&
+               av1_async_state.pending_null_off == 1u &&
+               av1_async_state.completed_order[0] == dst8[0] &&
+               av1_async_state.completed_order[1] == dst8[1] &&
+               av1_async_state.completed_order[2] == dst8[2] &&
+               !av1_async_state.completed_is_16bit[0] &&
+               !av1_async_state.completed_is_16bit[1] &&
+               !av1_async_state.completed_is_16bit[2] &&
+               av1_async_state.completed_y_mean[0] > 0u && av1_async_state.completed_uv_mean[0] > 0u &&
+               av1_async_state.completed_y_mean[1] > 0u && av1_async_state.completed_uv_mean[1] > 0u &&
+               av1_async_state.completed_y_mean[2] > 0u && av1_async_state.completed_uv_mean[2] > 0u,
+               "async AV1 delivered visible/alt-ref frames in FIFO order and skipped hidden output", out);
+
+    /* Film-grain output routing: target=dst8[0] (reference), film_grain_target=fg_buf (display). */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "async AV1 film grain begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc_fg, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 film grain decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "async AV1 film grain end", out);
+    CHECK_GOTO(av1_async_state.last_pending_on_target == fg_buf,
+               "async AV1 film grain marks decode_pending on film_grain_target, not reference surface", out);
+    virgl_video_decode_finish(async_match_buffer, fg_buf);
+    CHECK_GOTO(av1_async_state.completed_count == 4u &&
+               av1_async_state.completed_order[3] == fg_buf &&
+               av1_async_state.completed_y_mean[3] > 0u &&
+               av1_async_state.completed_uv_mean[3] > 0u,
+               "async AV1 film grain delivers decoded pixels to film_grain_target", out);
+
+    /* Sequence/bit-depth switch (8-bit -> 10-bit): must drain in-flight 8-bit frame before recreating session. */
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "async AV1 switch 8-bit begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc8, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 switch 8-bit decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "async AV1 switch 8-bit end", out);
+
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst10) == 0, "async AV1 switch 10-bit begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst10, &desc10, 1u, &bs10_ptr, &bs10_size) == 0,
+               "async AV1 switch 10-bit decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst10) == 0, "async AV1 switch 10-bit end", out);
+
+    virgl_video_decode_finish(async_match_buffer, dst10);
+    CHECK_GOTO(av1_async_state.completed_count == 6u &&
+               av1_async_state.pending_on == 7u &&
+               av1_async_state.pending_off == 7u &&
+               av1_async_state.completed_order[4] == dst8[0] &&
+               !av1_async_state.completed_is_16bit[4] &&
+               av1_async_state.completed_order[5] == dst10 &&
+               av1_async_state.completed_is_16bit[5] &&
+               av1_async_state.completed_y_mean[5] > 0u &&
+               av1_async_state.completed_uv_mean[5] > 0u,
+               "async AV1 drained 8-bit frame before switching to 10-bit P010 session", out);
+
+    /* TRYOMARCHY_VIDEO_DECODE_SYNC=1 fallback for AV1 10-bit, film grain, and hidden frame. */
+    setenv("TRYOMARCHY_VIDEO_DECODE_SYNC", "1", 1);
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst10) == 0, "sync AV1 10-bit begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst10, &desc10, 1u, &bs10_ptr, &bs10_size) == 0,
+               "sync AV1 10-bit decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst10) == 0, "sync AV1 10-bit end", out);
+    CHECK_GOTO(av1_async_state.completed_count == 7u &&
+               av1_async_state.pending_on == 7u &&
+               av1_async_state.completed_is_16bit[6] &&
+               av1_async_state.completed_y_mean[6] > 0u,
+               "TRYOMARCHY_VIDEO_DECODE_SYNC=1 decodes AV1 10-bit synchronously without pending hooks", out);
+
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "sync AV1 film grain begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc_fg, 1u, &bs8_ptr, &bs8_size) == 0,
+               "sync AV1 film grain decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "sync AV1 film grain end", out);
+    CHECK_GOTO(av1_async_state.completed_count == 8u &&
+               av1_async_state.completed_order[7] == fg_buf &&
+               av1_async_state.completed_y_mean[7] > 0u,
+               "TRYOMARCHY_VIDEO_DECODE_SYNC=1 routes film grain output to film_grain_target", out);
+
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "sync AV1 hidden begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc_hidden, 1u, &bs8_ptr, &bs8_size) == 0,
+               "sync AV1 hidden decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "sync AV1 hidden end", out);
+    CHECK_GOTO(av1_async_state.completed_count == 8u && av1_async_state.pending_on == 7u,
+               "TRYOMARCHY_VIDEO_DECODE_SYNC=1 decodes hidden AV1 frame without calling decode_completed", out);
+    unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
+
+    /* Worker error recovery: valid frame A + corrupt frame B -> A retires before reset,
+     * empty-DPB inter frame C is skipped cleanly, and keyframe D recovers on a fresh session. */
+    {
+        unsigned completed_before = av1_async_state.completed_count;
+        uint64_t seq_b;
+
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "recovery A begin", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc8, 1u, &bs8_ptr, &bs8_size) == 0,
+                   "recovery A decode", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "recovery A end", out);
+
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[1]) == 0, "recovery B corrupt begin", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[1], &desc_corrupt, 1u, &corrupt_ptr, &corrupt_size) == 0,
+                   "recovery B corrupt decode", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[1]) == 0, "recovery B corrupt end", out);
+        seq_b = virgl_video_decode_seq();
+        CHECK_GOTO(virgl_video_decode_wait(seq_b, 2000u), "worker finished A and failed B", out);
+
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[2]) == 0, "recovery C inter begin", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[2], &desc_inter, 1u, &bs8_ptr, &bs8_size) == 0,
+                   "recovery C inter decode", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[2]) == 0, "recovery C inter skips on broken runner", out);
+        CHECK_GOTO(av1_async_state.completed_count == completed_before + 1u &&
+                   av1_async_state.completed_order[completed_before] == dst8[0] &&
+                   av1_async_state.pending_off == av1_async_state.pending_on,
+                   "broken AV1 runner recovery retired completed frame A before detaching", out);
+
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[2]) == 0, "recovery D keyframe begin", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[2], &desc8, 1u, &bs8_ptr, &bs8_size) == 0,
+                   "recovery D keyframe decode", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[2]) == 0, "recovery D keyframe end", out);
+        virgl_video_decode_finish(async_match_buffer, dst8[2]);
+        CHECK_GOTO(av1_async_state.completed_count == completed_before + 2u &&
+                   av1_async_state.completed_order[completed_before + 1u] == dst8[2] &&
+                   av1_async_state.completed_y_mean[completed_before + 1u] > 0u,
+                   "AV1 recovered cleanly on keyframe after broken runner reset", out);
+
+        /* Failed hidden reference frame also invalidates the AV1 runner so dependent inter frames
+         * cannot consume a phantom DPB slot, then recovers on the next keyframe. */
+        {
+            unsigned pending_before_hidden = av1_async_state.pending_on;
+            unsigned null_before_hidden = av1_async_state.pending_null_on;
+            uint64_t seq_hidden;
+
+            CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "hidden fail begin", out);
+            CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc_corrupt_hidden, 1u, &corrupt_ptr, &corrupt_size) == 0,
+                       "hidden fail decode", out);
+            CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "hidden fail end", out);
+            seq_hidden = virgl_video_decode_seq();
+            CHECK_GOTO(virgl_video_decode_wait(seq_hidden, 2000u), "worker finished failed hidden frame", out);
+
+            CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[1]) == 0, "hidden fail inter begin", out);
+            CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[1], &desc_inter, 1u, &bs8_ptr, &bs8_size) == 0,
+                       "hidden fail inter decode", out);
+            CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[1]) == 0, "hidden fail inter skips on broken runner", out);
+            CHECK_GOTO(av1_async_state.pending_on == pending_before_hidden + 1u &&
+                       av1_async_state.pending_off == av1_async_state.pending_on &&
+                       av1_async_state.pending_null_on == null_before_hidden + 1u &&
+                       av1_async_state.pending_null_off == av1_async_state.pending_null_on &&
+                       av1_async_state.completed_count == completed_before + 2u,
+                       "failed hidden AV1 frame invalidated runner and skipped dependent inter frame", out);
+
+            CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[1]) == 0, "hidden fail recover begin", out);
+            CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[1], &desc8, 1u, &bs8_ptr, &bs8_size) == 0,
+                       "hidden fail recover decode", out);
+            CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[1]) == 0, "hidden fail recover end", out);
+            virgl_video_decode_finish(async_match_buffer, dst8[1]);
+            CHECK_GOTO(av1_async_state.completed_count == completed_before + 3u &&
+                       av1_async_state.completed_order[completed_before + 2u] == dst8[1] &&
+                       av1_async_state.completed_y_mean[completed_before + 2u] > 0u,
+                       "AV1 recovered cleanly on keyframe after failed hidden reference", out);
+        }
+    }
+
+    /* Destroying visible target cancels output upload deterministically before polling,
+     * while keeping a subsequent frame on the same session healthy. */
+    {
+        unsigned completed_before = av1_async_state.completed_count;
+        unsigned pending_before = av1_async_state.pending_on;
+        unsigned null_before = av1_async_state.pending_null_off;
+
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, cancel_buf) == 0, "async AV1 cancel begin", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, cancel_buf, &desc10, 1u, &bs10_ptr, &bs10_size) == 0,
+                   "async AV1 cancel decode", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, cancel_buf) == 0, "async AV1 cancel end", out);
+        virgl_video_destroy_buffer(cancel_buf);
+        cancel_buf = NULL;
+        CHECK_GOTO(av1_async_state.pending_on == pending_before + 1u &&
+                   av1_async_state.pending_off == pending_before + 1u &&
+                   av1_async_state.completed_count == completed_before,
+                   "destroying in-flight AV1 buffer immediately clears its decode_pending without upload", out);
+        CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst10) == 0, "async AV1 post-cancel begin", out);
+        CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst10, &desc10, 1u, &bs10_ptr, &bs10_size) == 0,
+                   "async AV1 post-cancel decode", out);
+        CHECK_GOTO(virgl_video_end_frame(dec_codec, dst10) == 0, "async AV1 post-cancel end", out);
+        virgl_video_decode_finish(async_match_buffer, dst10);
+        CHECK_GOTO(av1_async_state.completed_count == completed_before + 1u &&
+                   av1_async_state.completed_order[completed_before] == dst10 &&
+                   av1_async_state.pending_off == av1_async_state.pending_on &&
+                   av1_async_state.pending_null_off == null_before,
+                   "subsequent AV1 frame after destroyed target retires cleanly without extra NULL decrement", out);
+    }
+
+    CHECK_GOTO(virgl_video_begin_frame(dec_codec, dst8[0]) == 0, "async AV1 hidden cancel begin", out);
+    CHECK_GOTO(virgl_video_decode_bitstream(dec_codec, dst8[0], &desc_hidden, 1u, &bs8_ptr, &bs8_size) == 0,
+               "async AV1 hidden cancel decode", out);
+    CHECK_GOTO(virgl_video_end_frame(dec_codec, dst8[0]) == 0, "async AV1 hidden cancel end", out);
+    virgl_video_destroy_codec(dec_codec);
+    dec_codec = NULL;
+    CHECK_GOTO(av1_async_state.pending_off == av1_async_state.pending_on &&
+               av1_async_state.pending_null_off == av1_async_state.pending_null_on,
+               "destroying codec with in-flight hidden AV1 job balances decode_pending", out);
+
+    puts("PASS: asynchronous AV1 VideoToolbox decode handles 8-bit/10-bit, film grain, hidden frames, session switches, error recovery, sync fallback, and cancellation");
+    ok = true;
+out:
+    unsetenv("TRYOMARCHY_VIDEO_DECODE_SYNC");
+    if (dec_codec)
+        virgl_video_destroy_codec(dec_codec);
+    for (unsigned i = 0; i < 3u; i++) {
+        if (dst8[i])
+            virgl_video_destroy_buffer(dst8[i]);
+    }
+    if (hidden_buf)
+        virgl_video_destroy_buffer(hidden_buf);
+    if (dst10)
+        virgl_video_destroy_buffer(dst10);
+    if (fg_buf)
+        virgl_video_destroy_buffer(fg_buf);
+    if (cancel_buf)
+        virgl_video_destroy_buffer(cancel_buf);
+    if (vt_inited)
+        virgl_video_destroy();
+    return ok;
+}
+
+static bool test_vrend_video_async_av1_hidden_pending(void)
+{
+    bool ok = false;
+    struct vrend_context ctx = { 0 };
+    struct vrend_video_context *vctx = NULL;
+    struct vrend_resource y_tex, uv_tex, desc_res, bs_res;
+    union virgl_picture_desc desc_hidden;
+    struct iovec desc_iov = { .iov_base = &desc_hidden, .iov_len = sizeof(desc_hidden) };
+    struct iovec bs_iov = { .iov_base = (void *)av1_keyframe_8bit_bs, .iov_len = sizeof(av1_keyframe_8bit_bs) };
+    uint32_t plane_handles[2] = { 70u, 71u };
+    uint32_t slice_handle = 73u;
+    uint32_t slice_size = (uint32_t)sizeof(av1_keyframe_8bit_bs);
+
+    memset(&y_tex, 0, sizeof(y_tex));
+    memset(&uv_tex, 0, sizeof(uv_tex));
+    memset(&desc_res, 0, sizeof(desc_res));
+    memset(&bs_res, 0, sizeof(bs_res));
+    memset(&desc_hidden, 0, sizeof(desc_hidden));
+    init_av1_keyframe_desc(&desc_hidden.av1, false, sizeof(av1_keyframe_8bit_bs));
+    desc_hidden.av1.picture_parameter.pic_info_fields.frame_type = 2;
+    desc_hidden.av1.picture_parameter.pic_info_fields.show_frame = 0;
+    desc_hidden.av1.picture_parameter.pic_info_fields.showable_frame = 0;
+
+    install_gl_stubs();
+    CHECK_GOTO(vrend_video_init(-1) == 0, "vrend_video_init for hidden AV1 check", out);
+    ctx.res_hash = vrend_ctx_resource_init_table();
+    CHECK_GOTO(ctx.res_hash != NULL, "init ctx res_hash for hidden AV1 check", out);
+    vctx = vrend_video_create_context(&ctx);
+    CHECK_GOTO(vctx != NULL, "create vctx for hidden AV1 check", out);
+
+    pipe_reference_init(&y_tex.base.reference, 1);
+    y_tex.base.target = PIPE_TEXTURE_2D;
+    y_tex.base.width0 = 128u;
+    y_tex.base.height0 = 128u;
+    y_tex.base.format = PIPE_FORMAT_R8_UNORM;
+    y_tex.target = GL_TEXTURE_2D;
+    y_tex.gl_id = 701u;
+    y_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    pipe_reference_init(&uv_tex.base.reference, 1);
+    uv_tex.base.target = PIPE_TEXTURE_2D;
+    uv_tex.base.width0 = 64u;
+    uv_tex.base.height0 = 64u;
+    uv_tex.base.format = PIPE_FORMAT_R8G8_UNORM;
+    uv_tex.target = GL_TEXTURE_2D;
+    uv_tex.gl_id = 702u;
+    uv_tex.storage_bits = VREND_STORAGE_GL_TEXTURE;
+
+    desc_res.base.target = PIPE_BUFFER;
+    desc_res.base.width0 = sizeof(desc_hidden);
+    desc_res.iov = &desc_iov;
+    desc_res.num_iovs = 1u;
+
+    bs_res.base.target = PIPE_BUFFER;
+    bs_res.base.width0 = slice_size;
+    bs_res.iov = &bs_iov;
+    bs_res.num_iovs = 1u;
+
+    vrend_ctx_resource_insert(ctx.res_hash, 70u, &y_tex);
+    vrend_ctx_resource_insert(ctx.res_hash, 71u, &uv_tex);
+    vrend_ctx_resource_insert(ctx.res_hash, 72u, &desc_res);
+    vrend_ctx_resource_insert(ctx.res_hash, 73u, &bs_res);
+
+    CHECK_GOTO(vrend_video_create_codec(vctx, 20u,
+                                        PIPE_VIDEO_PROFILE_AV1_MAIN,
+                                        PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                        PIPE_VIDEO_CHROMA_FORMAT_420,
+                                        17u, 128u, 128u, 8u, 0u) == 0,
+               "create vrend AV1 decode codec", out);
+    CHECK_GOTO(vrend_video_create_buffer(vctx, 220u, PIPE_FORMAT_NV12,
+                                         128u, 128u, plane_handles, 2u) == 0,
+               "create vrend AV1 target buffer", out);
+
+    CHECK_GOTO(vrend_video_begin_frame(vctx, 20u, 220u) == 0, "vrend hidden AV1 begin", out);
+    CHECK_GOTO(vrend_video_decode_bitstream(vctx, 20u, 220u, 72u, 1u, &slice_handle, &slice_size) == 0,
+               "vrend hidden AV1 decode", out);
+    CHECK_GOTO(vrend_video_end_frame(vctx, 20u, 220u) == 0, "vrend hidden AV1 end", out);
+    {
+        uint64_t seq = vrend_video_decode_seq();
+        CHECK_GOTO(vrend_video_has_pending_work() &&
+                   vrend_video_pending_total == 1u &&
+                   y_tex.video_pending == 0u && uv_tex.video_pending == 0u,
+                   "hidden AV1 frame tracks vrend_video_pending_total without marking plane resources", out);
+        CHECK_GOTO(vrend_video_decode_wait(seq, 2000u),
+                   "hidden AV1 worker completes within timeout", out);
+        CHECK_GOTO(vrend_video_has_pending_work() && !vrend_video_decode_done(seq),
+                   "vrend_video_has_pending_work stays true until renderer fence poll retires hidden job", out);
+        vrend_video_decode_poll();
+        CHECK_GOTO(vrend_video_decode_done(seq) &&
+                   vrend_video_pending_total == 0u &&
+                   !vrend_video_has_pending_work(),
+                   "vrend_video_decode_poll retires hidden AV1 job and clears pending state", out);
+    }
+
+    puts("PASS: vrend_video polls and retires hidden AV1 async jobs cleanly for guest fences");
+    ok = true;
+out:
+    if (vctx)
+        vrend_video_destroy_context(vctx);
+    if (ctx.res_hash)
+        vrend_ctx_resource_fini_table(ctx.res_hash);
+    vrend_video_fini();
+    return ok;
+}
+
 static bool test_apple_av1_decode(void)
 {
     if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
@@ -4150,7 +4716,9 @@ static bool test_apple_av1_decode(void)
         return true;
     }
     return run_apple_av1_decode_case(false, "AV1 Main 8-bit NV12") &&
-           run_apple_av1_decode_case(true, "AV1 Main 10-bit P010");
+           run_apple_av1_decode_case(true, "AV1 Main 10-bit P010") &&
+           test_apple_av1_async_decode() &&
+           test_vrend_video_async_av1_hidden_pending();
 }
 #endif
 #endif
