@@ -53,6 +53,8 @@ to cover: external displays, Macs without a notch, and the built-in panel's
 modes below the camera (the 16:10 ones, such as 1512 x 945 on a 14-inch
 MacBook Pro). QEMU's log says when full screen covers the strip.
 
+In immersive full screen, the camera strip belongs to the guest while its window is active and raised. An exit notification with the pointer still in that strip should leave mouse input active. Moving to a different display, switching focus, or explicitly releasing input must still work.
+
 ## The launcher setting
 
 On a Mac with a notch the launcher shows **Camera notch**, on by default. Off,

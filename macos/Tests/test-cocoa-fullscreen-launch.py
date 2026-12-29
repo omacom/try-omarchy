@@ -19,8 +19,8 @@ MULTI_DISPLAY_PATCH = ROOT / "macos/patches/qemu-cocoa-multi-display.patch"
 BUILDER = ROOT / "macos/build-qemu-gpu-runtime.sh"
 
 
-def patched() -> str:
-    lines = PATCH.read_text(encoding="utf-8").splitlines()
+def patched(path: Path = PATCH) -> str:
+    lines = path.read_text(encoding="utf-8").splitlines()
     body = lines[next(i for i, line in enumerate(lines) if line.startswith("@@")):]
     return "\n".join(line[1:] for line in body if line[:1] in (" ", "+"))
 
@@ -105,6 +105,79 @@ class CocoaFullscreenLaunchTests(unittest.TestCase):
         self.assertIn("[view setNotchLeaving:false];\n"
                       "    cocoa_apply_zoom_to_fit([view window]);\n"
                       "    [view resizeWindow];", text)
+
+    def test_mouse_exit_in_camera_strip(self) -> None:
+        method = block(patched(), "- (void) mouseExited:(NSEvent *)event")
+        vm_has_keyboard = block(patched(MULTI_DISPLAY_PATCH), "- (bool) vmHasTheKeyboard")
+        source = """
+#import <AppKit/AppKit.h>
+#include <stdbool.h>
+#include <assert.h>
+
+static NSPoint point;
+static bool keyboard_released, active, key, other_head_key, immersive, covered;
+static NSInteger level;
+static CGFloat cocoa_notch_strip(NSScreen *screen) { return screen ? 38 : 0; }
+static bool cocoa_head_window_is_key(void) { return key || other_head_key; }
+
+@interface Probe : NSObject {
+@public
+    BOOL isAbsoluteEnabled, isMouseGrabbed, menuTracking, notchLeaving;
+    struct { bool full_screen_entering; } *head;
+}
+@end
+@implementation Probe
+- (NSWindow *)window { return (NSWindow *)self; }
+- (NSScreen *)screen { return (NSScreen *)self; }
+- (NSRect)frame { return NSMakeRect(-1710, 40, 1710, 1112); }
+- (BOOL)isActive { return active; }
+- (BOOL)isKeyWindow { return key; }
+- (NSInteger)level { return level; }
+- (bool)usesImmersivePointerTracking { return immersive; }
+- (bool)coversNotch { return covered; }
+- (void)ungrabMouse { isMouseGrabbed = NO; }
++ (NSPoint)mouseLocation { return point; }
+#undef NSApp
+#define NSApp self
+#define NSEvent Probe
+""" + vm_has_keyboard + method + """
+@end
+
+int main(void) {
+    Probe *p = [Probe new];
+    p->head = calloc(1, sizeof *p->head);
+    p->isAbsoluteEnabled = YES;
+    for (int i = 0; i < 14; ++i) {
+        p->isMouseGrabbed = YES;
+        point = NSMakePoint(-1690, 1133);
+        if (i == 1) point.y = 1152;
+        if (i == 3) point.y = 1100;
+        if (i == 4) point.x = 1;
+        active = i != 5;
+        key = i != 2 && i != 6;
+        other_head_key = i == 2;
+        level = i == 7 ? NSNormalWindowLevel : NSStatusWindowLevel;
+        immersive = i != 8;
+        covered = i != 9;
+        keyboard_released = i == 10;
+        p->menuTracking = i == 11;
+        p->notchLeaving = i == 12;
+        p->head->full_screen_entering = i == 13;
+        [p mouseExited:nil];
+        assert(p->isMouseGrabbed == (i < 3));
+    }
+    free(p->head);
+    [p release];
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "exit"
+            compiler = shlex.split(os.environ.get("CC", "cc"))
+            subprocess.run(compiler + ["-Wall", "-Werror", "-x", "objective-c", "-",
+                                       "-framework", "AppKit", "-o", str(binary)],
+                           input=source, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
 
     def test_window_server_bounds_check_and_aspect_clear_compile_and_run(self) -> None:
         text = patched()
