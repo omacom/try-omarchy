@@ -234,6 +234,15 @@ enum StorageLocationPolicy {
         return Darwin.lstat(marker.path, &information) == 0
     }
 
+    static func canStageSettings(in folder: URL) -> Bool {
+        var info = stat()
+        if lstat(folder.path, &info) != 0 {
+            return errno == ENOENT && folder == QEMUGPUStorageSpaceEstimate.storageRootURL(environment: [:])
+        }
+        return info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
+            && !hasRootMarkerEntry(in: folder) && isEffectivelyEmpty(folder, fileManager: .default)
+    }
+
     private static func isEffectivelyEmpty(_ container: URL, fileManager: FileManager) -> Bool {
         guard let entries = try? fileManager.contentsOfDirectory(
             at: container,

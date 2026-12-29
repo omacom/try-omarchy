@@ -158,6 +158,7 @@ struct FIDOSecurityKeyTests {
         defer { try? FileManager.default.removeItem(at: base) }
         let vmA = base.appendingPathComponent("vm-a", isDirectory: true)
         let vmB = base.appendingPathComponent("vm-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: vmA, withIntermediateDirectories: true)
         var currentVM = vmA
         let settings = LauncherSettingsFile.vmSettings(legacy: defaults, legacyIsWritable: true, root: { currentVM })
         let store = SecurityKeyPreferenceStore(storage: settings)
@@ -192,6 +193,55 @@ struct FIDOSecurityKeyTests {
             #expect(bridge.recordAmbiguousIfMatching(key.selector, selectionID: id))
             #expect(launcher.load() == current)
         }
+    }
+
+    @Test("a failed lockout write survives reload and retries when the workspace is writable")
+    func retryFailedLockout() throws {
+        let fixture = try LauncherSettingsFixture()
+        let key = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        let store = SecurityKeyPreferenceStore(storage: fixture.vmSettings())
+        try store.save(SecurityKeyPreference(key: key, isEnabled: true))
+        let reader = SecurityKeyPreferenceStore(storage: fixture.vmSettings(writable: false))
+        let id = try #require(reader.load().selectionID)
+        #expect(!reader.recordAmbiguousIfMatching(key.selector, selectionID: id))
+        #expect(store.load().activeKey == nil)
+        try fixture.markWorkspace()
+        #expect(store.loadAndRecordAmbiguity(connected: [yubiKey]).requiresReselection)
+        #expect(SecurityKeyPreferenceStore(storage: fixture.vmSettings(legacy: false)).load().requiresReselection)
+        try store.save(SecurityKeyPreference(key: key, isEnabled: true))
+        #expect(store.load().activeKey == key)
+    }
+
+    @Test("a reset cannot report success when the workspace is offline")
+    func offlineReset() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let store = SecurityKeyPreferenceStore(storage: fixture.vmSettings())
+        let key = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try store.save(SecurityKeyPreference(key: key, isEnabled: true))
+        let offline = fixture.root.appendingPathExtension("offline")
+        try FileManager.default.moveItem(at: fixture.root, to: offline)
+        defer { try? FileManager.default.removeItem(at: offline) }
+        #expect(throws: (any Error).self) { try store.save(.disabled) }
+        try FileManager.default.moveItem(at: offline, to: fixture.root)
+        try store.save(.disabled)
+        #expect(store.load() == .disabled)
+    }
+
+    @Test("a disposable bridge lock survives a QEMU restart without authorizing the persistent VM")
+    func disposableRestart() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let bridge = SecurityKeyPreferenceStore(storage: fixture.vmSettings(legacy: false))
+        let disposable = SecurityKeySessionStore(persistent: bridge, isDisposable: true)
+        let key = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try disposable.save(SecurityKeyPreference(key: key, isEnabled: true))
+        let id = try #require(disposable.load().selectionID)
+        bridge.recordAmbiguousIfMatching(key.selector, selectionID: id)
+        #expect(disposable.loadAndRecordAmbiguity(connected: [yubiKey]).activeKey == nil)
+        #expect(bridge.load() == .disabled)
+        try disposable.save(SecurityKeyPreference(key: key, isEnabled: true))
+        #expect(disposable.load().activeKey == key)
     }
 
     @Test("hotplug removal keeps the user's choice disabled instead of silently switching to another key")

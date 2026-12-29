@@ -547,6 +547,25 @@ struct SecurityKeyPreference: Equatable {
     }
 }
 
+private enum PendingKeyLockout {
+    private static let defaults = UserDefaults(suiteName: "dev.tryomarchy.security-key-lockouts")
+
+    static func contains(_ id: UUID?) -> Bool {
+        guard let id else { return false }
+        return defaults?.bool(forKey: id.uuidString) ?? true
+    }
+
+    static func record(_ id: UUID?) {
+        guard let id else { return }
+        defaults?.set(true, forKey: id.uuidString)
+    }
+
+    static func clear(_ id: UUID?) {
+        guard let id, contains(id) else { return }
+        defaults?.removeObject(forKey: id.uuidString)
+    }
+}
+
 struct SecurityKeyPreferenceStore {
     static let key = "securityKeyPreferences"
     static let selectionEnvironmentKey = "OMARCHY_QEMU_GPU_FIDO_SELECTION_ID"
@@ -563,7 +582,11 @@ struct SecurityKeyPreferenceStore {
     }
 
     func load() -> SecurityKeyPreference {
-        decode(storage.settingData(forKey: Self.key))
+        var preference = decode(storage.settingData(forKey: Self.key))
+        if PendingKeyLockout.contains(preference.selectionID) {
+            preference.requiresReselection = true
+        }
+        return preference
     }
 
     private func decode(_ data: Data?) -> SecurityKeyPreference {
@@ -582,8 +605,10 @@ struct SecurityKeyPreferenceStore {
     }
 
     func save(_ preference: SecurityKeyPreference) throws {
+        let previous = load().selectionID
         let data = try encode(preference, selectionID: preference.key?.selector.isSerialSelector == true ? UUID() : nil)
         try storage.setSettingData(data, forKey: Self.key)
+        PendingKeyLockout.clear(previous)
     }
 
     private func encode(_ preference: SecurityKeyPreference, selectionID: UUID?) throws -> Data {
@@ -602,15 +627,26 @@ struct SecurityKeyPreferenceStore {
     func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector, selectionID: UUID?) -> Bool {
         guard selector.isSerialSelector else { return true }
         do {
+            var missing = false
             try storage.updateSettingData(forKey: Self.key) { current in
+                guard let current else {
+                    missing = true
+                    return nil
+                }
                 var preference = decode(current)
                 guard preference.key?.selector == selector, preference.selectionID == selectionID,
                       !preference.requiresReselection else { return nil }
                 preference.requiresReselection = true
                 return try encode(preference, selectionID: selectionID)
             }
-            return true
+            if missing {
+                PendingKeyLockout.record(selectionID)
+            } else {
+                PendingKeyLockout.clear(selectionID)
+            }
+            return !missing
         } catch {
+            PendingKeyLockout.record(selectionID)
             fputs("[fido-bridge] Could not persist duplicate-serial lockout: \(error.localizedDescription)\n", stderr)
             return false
         }
@@ -618,8 +654,9 @@ struct SecurityKeyPreferenceStore {
 
     func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
         var preference = load()
-        if let key = preference.key, key.selector.isSerialSelector, !preference.requiresReselection,
-           FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
+        guard let key = preference.key, key.selector.isSerialSelector else { return preference }
+        let pending = PendingKeyLockout.contains(preference.selectionID)
+        if pending || (!preference.requiresReselection && FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous) {
             preference.requiresReselection = true
             recordAmbiguousIfMatching(key.selector, selectionID: preference.selectionID)
         }
@@ -742,8 +779,16 @@ final class SecurityKeySessionStore {
         self.isDisposable = isDisposable
     }
 
+    deinit {
+        PendingKeyLockout.clear(ephemeralPreference.selectionID)
+    }
+
     func load() -> SecurityKeyPreference {
-        isDisposable ? ephemeralPreference : persistent.load()
+        guard isDisposable else { return persistent.load() }
+        if PendingKeyLockout.contains(ephemeralPreference.selectionID) {
+            ephemeralPreference.requiresReselection = true
+        }
+        return ephemeralPreference
     }
 
     func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
@@ -754,14 +799,16 @@ final class SecurityKeySessionStore {
                FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
                 ephemeralPreference.requiresReselection = true
             }
-            return ephemeralPreference
+            return load()
         }
         return persistent.loadAndRecordAmbiguity(connected: connected)
     }
 
     func save(_ preference: SecurityKeyPreference) throws {
         if isDisposable {
+            PendingKeyLockout.clear(ephemeralPreference.selectionID)
             ephemeralPreference = preference
+            ephemeralPreference.selectionID = preference.key?.selector.isSerialSelector == true ? UUID() : nil
         } else {
             try persistent.save(preference)
         }

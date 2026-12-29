@@ -224,7 +224,8 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     private func update(key: String, value: Any) throws {
         guard let folder = readyFolder(creating: true) else {
             if Self.workspaceScopedOnlyKeys.contains(key) {
-                guard let legacy, legacyIsWritable, let scoped = scopedPreInitKey(for: key) else {
+                guard let legacy, legacyIsWritable, let scoped = scopedPreInitKey(for: key),
+                      let folder = directory()?.standardizedFileURL, StorageLocationPolicy.canStageSettings(in: folder) else {
                     fputs("[settings] The settings folder is unavailable; \(key) was not saved.\n", stderr)
                     throw HelperError.io("The settings folder is unavailable.")
                 }
