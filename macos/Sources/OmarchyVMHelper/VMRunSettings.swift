@@ -112,7 +112,6 @@ struct VMRunLaunchSettings {
         let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
             preference: SecurityKeyPreferenceStore(storage: stored).load(),
-            connected: connectedSecurityKeys(),
             usbDevice: usb.device
         )
         let forwarding = PortForwardLaunchConfiguration.make(
@@ -264,8 +263,13 @@ final class VMRunSettingsWindow {
             chooseStorageLocation: { _ in "Shut down Omarchy before changing its VM." },
             useDefaultStorageLocation: {},
             resetSettings: { [settings] in
+                var failure: String?
                 SharedFolderPreferenceStore(storage: settings).save(.disabled)
-                try? SecurityKeyPreferenceStore(storage: settings).save(.disabled)
+                do {
+                    try SecurityKeyPreferenceStore(storage: settings).save(.disabled)
+                } catch {
+                    failure = error.localizedDescription
+                }
                 USBDevicePreferenceStore(storage: settings).save(.disabled)
                 try? PortForwardingPreferenceStore(storage: settings).save([])
                 try? VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
@@ -273,6 +277,7 @@ final class VMRunSettingsWindow {
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
                 VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
+                return failure
             },
             sharedFolderStatus: {
                 SharedFolderMenuState.make(preference: sharedFolderStore.load(), homeDirectory: homeDirectory)
@@ -293,11 +298,17 @@ final class VMRunSettingsWindow {
                 sharedFolderStore.save(preference)
             },
             securityKeyStatus: {
-                SecurityKeyMenuState.make(
+                let environment = ProcessInfo.processInfo.environment
+                let resolvedUSB = USBPassthroughLaunchConfiguration.make(
+                    baseEnvironment: environment,
+                    preference: usbDeviceStore.load(),
+                    connected: HostUSBDevices.connected()
+                ).device
+                return SecurityKeyMenuState.make(
                     preference: securityKeyStore.load(),
                     connected: HostFIDODevices.connected(),
-                    usbDevice: usbDeviceStore.load().activeDevice,
-                    environment: [:]
+                    usbDevice: resolvedUSB,
+                    environment: environment
                 )
             },
             connectedSecurityKeys: { HostFIDODevices.connected() },
@@ -310,7 +321,7 @@ final class VMRunSettingsWindow {
             },
             usbDeviceStatus: {
                 USBDeviceMenuState.make(preference: usbDeviceStore.load(), connected: HostUSBDevices.connected(),
-                                        environment: [:])
+                                        environment: ProcessInfo.processInfo.environment)
             },
             connectedUSBDevices: { HostUSBDevices.connected() },
             saveUSBDevice: { usbDeviceStore.save($0) },

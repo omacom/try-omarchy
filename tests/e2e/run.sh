@@ -330,7 +330,9 @@ boot_start=$SECONDS
 # Enable FIDO with a non-present synthetic selector on the second boot so the
 # real host supervisor stays waiting cleanly while fido-check.py exercises the
 # live guest bridge, UHID device, udev ACLs, and on-demand acquire/release.
+fido_simulated=0
 if ((!run_mode)) && [[ -z ${OMARCHY_QEMU_GPU_FIDO_DEVICE:-} ]]; then
+  fido_simulated=1
   launch_env+=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=ffff,pid=ffff,location=0x01100000)
 fi
 launch "$out/launch-2.log"
@@ -358,12 +360,12 @@ guest test -e /var/lib/omarchy/provisioning/pending && miss "first-boot setup is
 hypr() { guest "ls /run/user/$uid/hypr/*/.socket.sock" >/dev/null 2>&1; }
 for _ in $(seq 1 90); do hypr && break; sleep 1; done
 hypr && pass "the desktop starts again on the second boot ($((SECONDS - boot_start)) s)" || miss "no desktop on the second boot"
-if ((!run_mode)); then
+if ((fido_simulated)); then
   qmp2=$(sed -n 's/^\[qemu-gpu\] Ready\. QMP: //p' "$out/launch-2.log" | tail -1)
   fido_sock="${qmp2%/*}/fido.sock"
   if [[ -S $fido_sock ]]; then
     log "Security key (FIDO on-demand bridge)"
-    /usr/bin/python3 "$repo/tests/e2e/fido-check.py" "$fido_sock" "$user" "${ssh_base[@]}" 2>&1 | record
+    /usr/bin/python3 "$repo/tests/e2e/fido-check.py" "$fido_sock" "$user" ssh "${ssh_options[@]}" root@127.0.0.1 2>&1 | record
   else
     miss "no FIDO socket at $fido_sock on the second boot"
   fi

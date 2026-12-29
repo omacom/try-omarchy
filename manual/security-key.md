@@ -13,8 +13,9 @@ Use a guest you trust with the key's FIDO interface. The bridge forwards HID rep
 
 Once enabled, the selection is saved for that VM:
 
-- **Keys with a serial number** work on any USB port and reconnect automatically when unplugged and plugged back in.
-- **Keys without a serial number** stay tied to their physical USB port so an identical twin on another port is never substituted.
+- **Keys with a serial number** work on any USB port and reconnect automatically when unplugged and plugged back in. USB serial numbers are device-reported identifiers rather than cryptographic identities; if two attached keys ever report the same serial number, automatic forwarding pauses until you reselect explicitly.
+- **Keys without a serial number** authorize that specific physical USB port (matching only a serial-less key of the same model at that port) so an identical twin on another port or a serial-bearing key is never substituted.
+- Disposable (`--ephemeral`) VMs do not inherit the persistent VM's saved security key.
 - You can launch Omarchy without the key plugged in and plug it in later; the virtual key appears in Omarchy within a couple of seconds and disappears as soon as you unplug it.
 - Other interfaces on a composite key (such as OTP or smart-card CCID) stay on macOS and are not forwarded.
 - You cannot select the exact same physical key for both **Security Key** and **USB Device** passthrough at the same time; unrelated USB devices can be used alongside a security key.
@@ -23,9 +24,11 @@ Only USB FIDO interfaces using unnumbered 64-byte reports are supported. Keys wi
 
 ## Sharing between macOS and Omarchy
 
-Omarchy acquires the physical FIDO interface when a Linux program writes a FIDO request (for example a browser passkey prompt, `ssh`, or `fido2-token`) and releases it as soon as that program closes the device or is cancelled. If macOS is already using the key at the exact same moment, the guest request fails and forwarding resumes once macOS finishes.
+Omarchy acquires the physical FIDO interface when a Linux program writes a FIDO request (for example a browser passkey prompt, `ssh`, or `fido2-token`) and releases it as soon as that program closes the device or after 60 seconds of complete FIDO inactivity. If macOS is already using the key at the exact same moment, the guest request fails and forwarding resumes once macOS finishes.
 
-When the Mac sleeps, any active guest lease is released before sleep and re-acquired on demand after wake.
+When the Mac sleeps, the bridge attempts a bounded release of any active guest lease before sleep, pauses new acquisitions until wake, and resumes on demand after wake.
+
+Note: On-demand sharing and fast hotplug require guest package `0.1.0-59` or newer; older protocol-2 guest packages (`0.1.0-51`–`0.1.0-58`) still work with this app, but hold the key for the whole session until released and may take up to 30 seconds to detect a newly plugged key.
 
 ## Command-line override
 

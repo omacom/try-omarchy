@@ -43,11 +43,18 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         VMNetworkPreferenceStore.key,
         PortForwardingPreferenceStore.key,
         SharedFolderPreferenceStore.key,
-        SecurityKeyPreferenceStore.key,
         USBDevicePreferenceStore.key,
         FullscreenPreferenceStore.key,
         KeyboardRoutingPreferenceStore.key,
         VideoAccelerationPreferenceStore.key,
+    ]
+
+    /// Keys added after per-VM settings files existed must never be migrated
+    /// from shared legacy UserDefaults, and before a workspace is initialized
+    /// they stay scoped to that exact workspace path so authorization cannot
+    /// migrate to another VM.
+    static let workspaceScopedOnlyKeys: Set<String> = [
+        SecurityKeyPreferenceStore.key,
     ]
 
     private enum Location {
@@ -157,17 +164,43 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         try? withLock(folder) { try adoptLegacySettings(in: folder) }
     }
 
+    private func scopedPreInitKey(for key: String) -> String? {
+        guard let path = directory()?.standardizedFileURL.path, !path.isEmpty else { return nil }
+        return "\(key)::\(path)"
+    }
+
     private func legacyData(forKey key: String) -> Data? {
-        adoptsLegacy() ? legacy?.data(forKey: key) : nil
+        if Self.workspaceScopedOnlyKeys.contains(key) {
+            guard let scoped = scopedPreInitKey(for: key) else { return nil }
+            return legacy?.data(forKey: scoped)
+        }
+        return adoptsLegacy() ? legacy?.data(forKey: key) : nil
     }
 
     private var movesLegacySettings: Bool {
-        guard legacyIsWritable, let legacy, adoptsLegacy() else { return false }
-        return legacyKeys.contains { legacy.object(forKey: $0) != nil }
+        guard legacyIsWritable, let legacy else { return false }
+        let hasLegacy = adoptsLegacy() && legacyKeys.contains { legacy.object(forKey: $0) != nil }
+        let hasScoped = Self.workspaceScopedOnlyKeys.contains { key in
+            scopedPreInitKey(for: key).map { legacy.object(forKey: $0) != nil } ?? false
+        }
+        return hasLegacy || hasScoped
     }
 
     private func update(key: String, value: Any) throws {
         guard let folder = readyFolder(creating: true) else {
+            if Self.workspaceScopedOnlyKeys.contains(key) {
+                guard let legacy, legacyIsWritable, let scoped = scopedPreInitKey(for: key) else {
+                    fputs("[settings] The settings folder is unavailable; \(key) was not saved.\n", stderr)
+                    throw HelperError.io("The settings folder is unavailable.")
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
+                   !(value is NSNull) {
+                    legacy.set(data, forKey: scoped)
+                } else {
+                    legacy.removeObject(forKey: scoped)
+                }
+                return
+            }
             guard let legacy, legacyIsWritable, adoptsLegacy() else {
                 fputs("[settings] The settings folder is unavailable; \(key) was not saved.\n", stderr)
                 throw HelperError.io("The settings folder is unavailable.")
@@ -196,11 +229,21 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
 
     /// Call with the folder locked.
     private func adoptLegacySettings(in folder: URL) throws {
-        guard legacyIsWritable, let legacy, adoptsLegacy() else { return }
+        guard legacyIsWritable, let legacy else { return }
         var (object, settings) = try storedObject(in: folder)
         var adopted = false
-        for key in legacyKeys where settings[key] == nil {
-            guard let data = legacy.data(forKey: key),
+        if adoptsLegacy() {
+            for key in legacyKeys where settings[key] == nil {
+                guard let data = legacy.data(forKey: key),
+                      let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+                else { continue }
+                settings[key] = value
+                adopted = true
+            }
+        }
+        for key in Self.workspaceScopedOnlyKeys where settings[key] == nil {
+            guard let scoped = scopedPreInitKey(for: key),
+                  let data = legacy.data(forKey: scoped),
                   let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
             else { continue }
             settings[key] = value
@@ -210,7 +253,12 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
             object["settings"] = settings
             try write(object, in: folder)
         }
-        for key in legacyKeys where settings[key] != nil { legacy.removeObject(forKey: key) }
+        if adoptsLegacy() {
+            for key in legacyKeys where settings[key] != nil { legacy.removeObject(forKey: key) }
+        }
+        for key in Self.workspaceScopedOnlyKeys where settings[key] != nil {
+            if let scoped = scopedPreInitKey(for: key) { legacy.removeObject(forKey: scoped) }
+        }
     }
 
     private enum Contents {

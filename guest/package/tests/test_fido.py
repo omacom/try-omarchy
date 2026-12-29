@@ -99,10 +99,12 @@ class FIDORelay(unittest.TestCase):
                 return header
             return original_read(fd, count)
 
+        nonces = iter([NONCE, bytes(reversed(NONCE))])
+
         def run():
             try:
                 with patch.object(bridge.os, "read", side_effect=read_device):
-                    bridge.relay(port.fileno(), uhid.fileno(), nonce=NONCE, reacquire_cooldown=0.0)
+                    bridge.relay(port.fileno(), uhid.fileno(), nonce=lambda: next(nonces), reacquire_cooldown=0.0)
             except BaseException as error:
                 failures.append(error)
 
@@ -113,6 +115,7 @@ class FIDORelay(unittest.TestCase):
             kernel.send(open_event())
             kernel.send(close_event())
             packet = bytes(range(64))
+            nonce2 = bytes(reversed(NONCE))
             kernel.send(open_event())
             kernel.send(output_event(b'\0' + packet))
             self.assertEqual(read_exact(host, len(bridge.message(bridge.HELLO, NONCE))),
@@ -130,11 +133,12 @@ class FIDORelay(unittest.TestCase):
             kernel.send(close_event())
             self.assertEqual(read_exact(host, len(bridge.message(bridge.BYE))),
                              bridge.message(bridge.BYE))
-            # A second guest request immediately re-acquires on the same connection.
+            # A second guest request uses a distinct nonce and ignores a stale READY from lease 1.
             kernel.send(output_event(packet))
-            self.assertEqual(read_exact(host, len(bridge.message(bridge.HELLO, NONCE))),
-                             bridge.message(bridge.HELLO, NONCE))
+            self.assertEqual(read_exact(host, len(bridge.message(bridge.HELLO, nonce2))),
+                             bridge.message(bridge.HELLO, nonce2))
             host.sendall(bridge.message(bridge.READY, NONCE))
+            host.sendall(bridge.message(bridge.READY, nonce2))
             self.assertEqual(read_exact(host, len(bridge.message(bridge.REPORT, packet))),
                              bridge.message(bridge.REPORT, packet))
             host.sendall(bridge.message(bridge.BYE))
@@ -209,6 +213,65 @@ class FIDORelay(unittest.TestCase):
         hello_times = [t for t, chunk in writes if bridge.message(bridge.HELLO, NONCE) in chunk]
         self.assertEqual(len(hello_times), 2)
         self.assertGreaterEqual(hello_times[1] - hello_times[0], 1.05)
+
+    def test_close_readable_alongside_ready_discards_queued_reports(self):
+        packet = bytes(range(64))
+        uhid_events = iter([output_event(packet), close_event()])
+        port_events = iter([bridge.message(bridge.READY, NONCE), b''])
+        steps = iter([([11], [], []), ([10, 11], [10], []), ([], [10], []), ([10], [], [])])
+        writes = []
+
+        def read(fd, _):
+            return next(uhid_events) if fd == 11 else next(port_events)
+
+        with patch.object(bridge.os, 'read', side_effect=read), \
+                patch.object(bridge.os, 'write', side_effect=lambda _, data: writes.append(bytes(data)) or len(data)):
+            with self.assertRaisesRegex(ConnectionError, 'disconnected'):
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
+        self.assertEqual(b''.join(writes), bridge.message(bridge.HELLO, NONCE) + bridge.message(bridge.BYE))
+
+    def test_inactivity_releases_lease_even_when_second_reader_holds_uhid_open(self):
+        packet = bytes(range(64))
+        now = [0.0]
+        reads = iter([
+            output_event(packet),
+            bridge.message(bridge.READY, NONCE),
+            bridge.message(bridge.PONG),
+            bridge.message(bridge.PONG),
+            b'',
+        ])
+        step = [0]
+        writes = []
+
+        def wait(*_):
+            step[0] += 1
+            if step[0] == 1:
+                return [11], [], []
+            if step[0] == 2:
+                return [10], [10], []
+            if step[0] == 3:
+                return [], [10], []
+            if step[0] == 4:
+                now[0] = 6.0
+                return [10], [10], []
+            if step[0] == 5:
+                now[0] = 12.0
+                return [10], [10], []
+            if step[0] == 6:
+                now[0] = 16.0
+                return [], [10], []
+            if step[0] == 7:
+                return [], [10], []
+            return [10], [10], []
+
+        with patch.object(bridge.os, 'read', side_effect=lambda *_: next(reads)), \
+                patch.object(bridge.os, 'write', side_effect=lambda _, data: writes.append(bytes(data)) or len(data)):
+            with self.assertRaisesRegex(ConnectionError, 'disconnected'):
+                bridge.relay(10, 11, nonce=NONCE, clock=lambda: now[0], wait=wait,
+                             reacquire_cooldown=0.0, idle_timeout=15.0)
+        sent = b''.join(writes)
+        self.assertIn(bridge.message(bridge.PING), sent)
+        self.assertIn(bridge.message(bridge.BYE), sent)
 
     def test_fast_reacquire_token_detection(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+from collections import deque
 import errno
 import os
 import pwd
@@ -23,6 +24,7 @@ UHID_SET_REPORT = 13
 UHID_SET_REPORT_REPLY = 14
 QUEUE_LIMIT = 64 * 256
 LEGACY_REACQUIRE_COOLDOWN = 1.05
+IDLE_LEASE_TIMEOUT = 60.0
 
 
 def record(payload):
@@ -147,47 +149,77 @@ def output_report(event):
 
 
 def relay(port, uhid, *, clock=time.monotonic, wait=select.select, nonce=None,
-          reacquire_cooldown=None):
-    if nonce is not None and len(nonce) != 16:
+          reacquire_cooldown=None, idle_timeout=IDLE_LEASE_TIMEOUT):
+    if nonce is not None and not callable(nonce) and len(nonce) != 16:
         raise ValueError("Invalid FIDO handshake nonce")
     if reacquire_cooldown is None:
         reacquire_cooldown = 0.0 if host_supports_fast_reacquire() else LEGACY_REACQUIRE_COOLDOWN
     reader = FrameReader()
-    outgoing = bytearray()
+    # Store discrete [wire_bytes, offset, kind] frames so unsent reports can be
+    # discarded on close without corrupting a partially written frame.
+    outgoing = deque()
+    outgoing_bytes = 0
     pending_outputs = []
     pending_bytes = 0
     close_pending = False
-    last_hello_at = None
+    last_negotiated_at = None
+    last_io_at = None
     state = "idle"
     current_nonce = None
     deadline = None
     heartbeat = None
 
     def next_nonce():
-        return os.urandom(16) if nonce is None else nonce
+        value = os.urandom(16) if nonce is None else (nonce() if callable(nonce) else nonce)
+        if len(value) != 16:
+            raise ValueError("Invalid FIDO handshake nonce")
+        return value
+
+    def enqueue_frame(kind, payload=b""):
+        nonlocal outgoing_bytes
+        wire = message(kind, payload)
+        if outgoing_bytes + pending_bytes + len(wire) > QUEUE_LIMIT:
+            raise BufferError("FIDO host is not draining reports")
+        outgoing.append([wire, 0, kind])
+        outgoing_bytes += len(wire)
+
+    def drop_unsent_session_frames():
+        nonlocal outgoing_bytes
+        kept = deque()
+        new_bytes = 0
+        for item in outgoing:
+            wire, offset, kind = item
+            if offset > 0 or kind not in (REPORT, PING):
+                kept.append(item)
+                new_bytes += len(wire) - offset
+        outgoing.clear()
+        outgoing.extend(kept)
+        outgoing_bytes = new_bytes
 
     def start_acquire(now):
-        nonlocal state, current_nonce, deadline, last_hello_at
-        if reacquire_cooldown > 0 and last_hello_at is not None and now < last_hello_at + reacquire_cooldown:
+        nonlocal state, current_nonce, deadline, last_negotiated_at
+        if reacquire_cooldown > 0 and last_negotiated_at is not None and now < last_negotiated_at + reacquire_cooldown:
             state = "waiting_cooldown"
-            deadline = last_hello_at + reacquire_cooldown + 30
+            deadline = last_negotiated_at + reacquire_cooldown + 30
             return
         current_nonce = next_nonce()
-        outgoing.extend(message(HELLO, current_nonce))
-        last_hello_at = now
+        enqueue_frame(HELLO, current_nonce)
+        last_negotiated_at = now
         state = "acquiring"
         deadline = now + 30
 
     def release_to_idle():
-        nonlocal state, current_nonce, deadline, heartbeat, pending_bytes, close_pending
-        outgoing.extend(message(BYE))
-        state = "idle"
-        current_nonce = None
+        nonlocal state, current_nonce, deadline, heartbeat, pending_bytes, close_pending, last_io_at
         pending_outputs.clear()
         pending_bytes = 0
+        drop_unsent_session_frames()
+        enqueue_frame(BYE)
+        state = "idle"
+        current_nonce = None
         close_pending = False
         deadline = None
         heartbeat = None
+        last_io_at = None
 
     while True:
         now = clock()
@@ -198,52 +230,19 @@ def relay(port, uhid, *, clock=time.monotonic, wait=select.select, nonce=None,
                 pending_bytes = 0
                 close_pending = False
                 deadline = None
-            elif now >= last_hello_at + reacquire_cooldown:
+            elif now >= last_negotiated_at + reacquire_cooldown:
                 start_acquire(now)
         if deadline is not None and now >= deadline:
             raise TimeoutError("FIDO host lease expired")
+        if state == "active" and idle_timeout is not None and last_io_at is not None and now >= last_io_at + idle_timeout:
+            release_to_idle()
         if state == "active" and heartbeat is not None and now >= heartbeat:
-            outgoing.extend(message(PING))
+            enqueue_frame(PING)
             heartbeat = now + 2
-        if len(outgoing) + pending_bytes > QUEUE_LIMIT:
+        if outgoing_bytes + pending_bytes > QUEUE_LIMIT:
             raise BufferError("FIDO host is not draining reports")
         readable, writable, _ = wait([port, uhid], [port] if outgoing else [], [], 0.1)
-        if port in readable:
-            try:
-                chunk = os.read(port, 4096)
-            except (BlockingIOError, InterruptedError):
-                pass
-            else:
-                if not chunk:
-                    reader.finish()
-                    raise ConnectionError("FIDO host disconnected")
-                for kind, payload in reader.feed(chunk):
-                    if state != "active":
-                        if state == "acquiring" and kind == READY and payload == current_nonce:
-                            if close_pending:
-                                release_to_idle()
-                            else:
-                                state = "active"
-                                for queued in pending_outputs:
-                                    outgoing.extend(message(REPORT, queued))
-                                pending_outputs.clear()
-                                pending_bytes = 0
-                                now_ready = clock()
-                                deadline = now_ready + 10
-                                heartbeat = now_ready + 2
-                            continue
-                        if kind in (REPORT, PONG, BYE, READY):
-                            continue
-                        raise ValueError("FIDO host must negotiate before reports")
-                    elif kind == REPORT:
-                        emit(uhid, UHID_INPUT2, struct.pack("<H", 64) + payload)
-                        deadline = clock() + 10
-                    elif kind == BYE:
-                        raise ConnectionError("FIDO host released the key")
-                    elif kind == PONG:
-                        deadline = clock() + 10
-                    else:
-                        raise ValueError("Unexpected FIDO host message")
+        # Process UHID before port so a close readable alongside READY cancels queued reports.
         if uhid in readable:
             event = os.read(uhid, 4380)
             if len(event) < 4:
@@ -252,10 +251,11 @@ def relay(port, uhid, *, clock=time.monotonic, wait=select.select, nonce=None,
             if kind == UHID_OUTPUT:
                 report = output_report(event)
                 if state == "active":
-                    outgoing.extend(message(REPORT, report))
+                    enqueue_frame(REPORT, report)
+                    last_io_at = clock()
                 else:
                     frame_len = len(message(REPORT, report))
-                    if len(outgoing) + pending_bytes + frame_len > QUEUE_LIMIT:
+                    if outgoing_bytes + pending_bytes + frame_len > QUEUE_LIMIT:
                         raise BufferError("FIDO host is not draining reports")
                     pending_outputs.append(report)
                     pending_bytes += frame_len
@@ -275,6 +275,9 @@ def relay(port, uhid, *, clock=time.monotonic, wait=select.select, nonce=None,
                     pending_outputs.clear()
                     pending_bytes = 0
                     close_pending = True
+                    now_close = clock()
+                    if deadline is not None:
+                        deadline = min(deadline, now_close + 10)
             elif kind in (UHID_GET_REPORT, UHID_SET_REPORT):
                 if len(event) < 8:
                     raise ValueError("Truncated UHID control request")
@@ -283,15 +286,61 @@ def relay(port, uhid, *, clock=time.monotonic, wait=select.select, nonce=None,
                     emit(uhid, UHID_GET_REPORT_REPLY, struct.pack("<IHH", request_id, errno.EIO, 0))
                 else:
                     emit(uhid, UHID_SET_REPORT_REPLY, struct.pack("<IH", request_id, errno.EIO))
-        if port in writable and outgoing:
+        if port in readable:
             try:
-                count = os.write(port, outgoing)
+                chunk = os.read(port, 4096)
+            except (BlockingIOError, InterruptedError):
+                pass
+            else:
+                if not chunk:
+                    reader.finish()
+                    raise ConnectionError("FIDO host disconnected")
+                for kind, payload in reader.feed(chunk):
+                    if state != "active":
+                        if state == "acquiring" and kind == READY and payload == current_nonce:
+                            now_ready = clock()
+                            last_negotiated_at = max(last_negotiated_at or now_ready, now_ready)
+                            if close_pending:
+                                release_to_idle()
+                            else:
+                                state = "active"
+                                queued_reports = list(pending_outputs)
+                                pending_outputs.clear()
+                                pending_bytes = 0
+                                for queued in queued_reports:
+                                    enqueue_frame(REPORT, queued)
+                                deadline = now_ready + 10
+                                heartbeat = now_ready + 2
+                                last_io_at = now_ready
+                            continue
+                        if kind in (REPORT, PONG, BYE, READY):
+                            continue
+                        raise ValueError("FIDO host must negotiate before reports")
+                    elif kind == REPORT:
+                        emit(uhid, UHID_INPUT2, struct.pack("<H", 64) + payload)
+                        now_io = clock()
+                        deadline = now_io + 10
+                        last_io_at = now_io
+                    elif kind == BYE:
+                        raise ConnectionError("FIDO host released the key")
+                    elif kind == PONG:
+                        deadline = clock() + 10
+                    else:
+                        raise ValueError("Unexpected FIDO host message")
+        if port in writable and outgoing:
+            head = outgoing[0]
+            view = memoryview(head[0])[head[1]:]
+            try:
+                count = os.write(port, view)
             except (BlockingIOError, InterruptedError):
                 pass
             else:
                 if count <= 0:
                     raise ConnectionError("FIDO channel closed")
-                del outgoing[:count]
+                head[1] += count
+                outgoing_bytes -= count
+                if head[1] == len(head[0]):
+                    outgoing.popleft()
 
 
 def main():

@@ -9,6 +9,7 @@ final class SecurityKeyEditor: NSObject {
     private let savedPreference: SecurityKeyPreference
     private let save: (SecurityKeyPreference) -> String?
     private let didClose: () -> Void
+    private var lastExplicitSelection: SavedSecurityKey?
 
     init(
         preference: SecurityKeyPreference,
@@ -28,6 +29,8 @@ final class SecurityKeyEditor: NSObject {
         alert.addButton(withTitle: "Cancel")
 
         devices.setAccessibilityLabel("Security key")
+        devices.target = self
+        devices.action = #selector(selectionChanged)
         detail.font = .systemFont(ofSize: 12)
         detail.textColor = .secondaryLabelColor
 
@@ -39,13 +42,20 @@ final class SecurityKeyEditor: NSObject {
         stack.setContentHuggingPriority(.required, for: .vertical)
         for row in rows { row.widthAnchor.constraint(equalToConstant: 430).isActive = true }
 
-        reload(connected: connected, preferredSelection: preference.key)
+        reload(connected: connected, preferredSelection: preference.key, allowAutoSelect: true)
         alert.accessoryView = stack
         alert.layout()
     }
 
-    func reload(connected: [FIDODeviceIdentity], preferredSelection: SavedSecurityKey? = nil) {
-        let desired = preferredSelection ?? selectedKey ?? savedPreference.key
+    @objc private func selectionChanged() {
+        if let key = selectedKey {
+            lastExplicitSelection = key
+        }
+        updateSaveButton()
+    }
+
+    func reload(connected: [FIDODeviceIdentity], preferredSelection: SavedSecurityKey? = nil, allowAutoSelect: Bool = false) {
+        let desired = preferredSelection ?? selectedKey ?? lastExplicitSelection ?? savedPreference.key
         devices.removeAllItems()
 
         var selectableKeys: [SavedSecurityKey] = []
@@ -58,26 +68,36 @@ final class SecurityKeyEditor: NSObject {
             }
         }
         if let saved = savedPreference.key,
-           !connected.contains(where: { saved.matches($0) }) {
+           !selectableKeys.contains(saved) {
             addItem(title: "Not connected: \(saved.selectionName)", key: saved, enabled: true)
             selectableKeys.append(saved)
         }
 
-        if let desired,
-           let item = devices.itemArray.first(where: { ($0.representedObject as? SavedSecurityKey) == desired }) {
-            devices.select(item)
-        } else if let firstEnabled = devices.itemArray.first(where: { $0.isEnabled }) {
+        if let desired {
+            if let item = devices.itemArray.first(where: { ($0.representedObject as? SavedSecurityKey) == desired }) {
+                devices.select(item)
+                lastExplicitSelection = desired
+            } else {
+                // Keep a disconnected selection visible and disabled so hotplug cannot
+                // silently switch Save to a different key.
+                addItem(title: "Disconnected: \(desired.selectionName)", key: nil, enabled: false)
+                if let placeholder = devices.itemArray.last {
+                    devices.select(placeholder)
+                }
+            }
+        } else if allowAutoSelect || lastExplicitSelection == nil,
+                  let firstEnabled = devices.itemArray.first(where: { $0.isEnabled }) {
             devices.select(firstEnabled)
+            lastExplicitSelection = firstEnabled.representedObject as? SavedSecurityKey
         }
 
-        let hasChoice = !selectableKeys.isEmpty
         devices.isEnabled = devices.numberOfItems > 0
-        alert.buttons.first?.isEnabled = hasChoice
-        detail.stringValue = hasChoice
+        updateSaveButton()
+        detail.stringValue = !selectableKeys.isEmpty
             ? """
                 Only the key’s FIDO interface is shared. Omarchy uses it while an app requests it, and your Mac can still use it the rest of the time.
 
-                Keys with a serial number work on any USB port and survive replugging. Keys without a serial number stay tied to their USB port.
+                Keys with a unique serial number work on any USB port and survive replugging. Keys without a serial number authorize that specific USB port.
                 """
             : "No supported USB security keys are connected to this Mac. Plug one in — it will appear here automatically."
 
@@ -85,8 +105,11 @@ final class SecurityKeyEditor: NSObject {
         stack.setFrameSize(NSSize(width: 430, height: stack.fittingSize.height))
     }
 
+    private func updateSaveButton() {
+        alert.buttons.first?.isEnabled = selectedKey != nil
+    }
+
     private func addItem(title: String, key: SavedSecurityKey?, enabled: Bool) {
-        // Explicit NSMenuItems keep duplicate titles intact with their distinct identities.
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.representedObject = key
         item.isEnabled = enabled
@@ -96,6 +119,10 @@ final class SecurityKeyEditor: NSObject {
     var selectedKey: SavedSecurityKey? {
         guard let item = devices.selectedItem, item.isEnabled else { return nil }
         return item.representedObject as? SavedSecurityKey
+    }
+
+    var saveEnabled: Bool {
+        alert.buttons.first?.isEnabled == true
     }
 
     func beginSheet(for window: NSWindow) {

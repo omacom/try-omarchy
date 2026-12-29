@@ -4,7 +4,7 @@ import IOKit.hid
 enum FIDODeviceSelector: Equatable, Hashable, Codable {
     case registryID(UInt64)
     case serial(vendorId: Int, productId: Int, serial: String)
-    case port(vendorId: Int, productId: Int, locationId: Int)
+    case port(vendorId: Int, productId: Int, locationId: Int, serial: String? = nil)
 
     var wireValue: String {
         switch self {
@@ -13,8 +13,11 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
         case .serial(let vendorId, let productId, let serial):
             let encoded = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
             return String(format: "vid=%04x,pid=%04x,serial=%@", vendorId, productId, encoded)
-        case .port(let vendorId, let productId, let locationId):
-            return String(format: "vid=%04x,pid=%04x,location=0x%08x", vendorId, productId, UInt32(truncatingIfNeeded: locationId))
+        case .port(let vendorId, let productId, let locationId, let serial):
+            let base = String(format: "vid=%04x,pid=%04x,location=0x%08x", vendorId, productId, UInt32(truncatingIfNeeded: locationId))
+            guard let serial else { return base }
+            let encoded = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
+            return "\(base),serial=\(encoded)"
         }
     }
 
@@ -31,28 +34,29 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
             return id != 0
         case .serial(let vendorId, let productId, let serial):
             return Self.validUSBID(vendorId) && Self.validUSBID(productId) && Self.validSerial(serial) != nil
-        case .port(let vendorId, let productId, let locationId):
-            return Self.validUSBID(vendorId) && Self.validUSBID(productId) && Self.validLocation(locationId)
+        case .port(let vendorId, let productId, let locationId, let serial):
+            let serialOK = serial.map { Self.validSerial($0) != nil } ?? true
+            return Self.validUSBID(vendorId) && Self.validUSBID(productId) && Self.validLocation(locationId) && serialOK
         }
     }
 
     var vendorId: Int? {
         switch self {
         case .registryID: nil
-        case .serial(let vendorId, _, _), .port(let vendorId, _, _): vendorId
+        case .serial(let vendorId, _, _), .port(let vendorId, _, _, _): vendorId
         }
     }
 
     var productId: Int? {
         switch self {
         case .registryID: nil
-        case .serial(_, let productId, _), .port(_, let productId, _): productId
+        case .serial(_, let productId, _), .port(_, let productId, _, _): productId
         }
     }
 
     var locationId: Int? {
         switch self {
-        case .port(_, _, let locationId): locationId
+        case .port(_, _, let locationId, _): locationId
         case .registryID, .serial: nil
         }
     }
@@ -60,8 +64,14 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
     var serialNumber: String? {
         switch self {
         case .serial(_, _, let serial): serial
-        case .registryID, .port: nil
+        case .port(_, _, _, let serial): serial
+        case .registryID: nil
         }
+    }
+
+    var isSerialSelector: Bool {
+        if case .serial = self { return true }
+        return false
     }
 
     func matches(_ device: FIDODeviceIdentity) -> Bool {
@@ -72,10 +82,13 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
             return device.vendorId == vendorId
                 && device.productId == productId
                 && Self.validSerial(device.serialNumber) == serial
-        case .port(let vendorId, let productId, let locationId):
-            return device.vendorId == vendorId
-                && device.productId == productId
-                && device.locationId == locationId
+        case .port(let vendorId, let productId, let locationId, let serial):
+            let deviceSerial = Self.validSerial(device.serialNumber)
+            guard device.vendorId == vendorId,
+                  device.productId == productId,
+                  device.locationId == locationId else { return false }
+            // When pinned without a serial, refuse a replacement key that carries a distinguishing serial.
+            return deviceSerial == serial
         }
     }
 
@@ -87,13 +100,13 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
             return .registryID(id)
         }
         let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
+        guard (3...4).contains(parts.count) else { return nil }
         var values: [String: String] = [:]
         for part in parts {
             let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2 else { return nil }
             let key = String(pair[0])
-            guard values[key] == nil else { return nil }
+            guard ["vid", "pid", "serial", "location"].contains(key), values[key] == nil else { return nil }
             values[key] = String(pair[1])
         }
         guard let vidText = values["vid"], let pidText = values["pid"],
@@ -102,31 +115,39 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
               pidText.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               let vendorId = Int(vidText, radix: 16),
               let productId = Int(pidText, radix: 16) else { return nil }
-        if let serialHex = values["serial"], values.count == 3 {
-            guard (2...256).contains(serialHex.count), serialHex.count.isMultiple(of: 2),
-                  serialHex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-            var bytes: [UInt8] = []
-            bytes.reserveCapacity(serialHex.count / 2)
-            var index = serialHex.startIndex
-            while index < serialHex.endIndex {
-                let next = serialHex.index(index, offsetBy: 2)
-                guard let byte = UInt8(serialHex[index..<next], radix: 16) else { return nil }
-                bytes.append(byte)
-                index = next
-            }
-            guard let decoded = String(bytes: bytes, encoding: .utf8),
-                  let serial = validSerial(decoded) else { return nil }
-            return .serial(vendorId: vendorId, productId: productId, serial: serial)
+        var parsedSerial: String?
+        if let serialHex = values["serial"] {
+            guard let serial = decodeSerialHex(serialHex) else { return nil }
+            parsedSerial = serial
         }
-        if let locationText = values["location"], values.count == 3 {
+        if let locationText = values["location"] {
             guard locationText.hasPrefix("0x"), (3...10).contains(locationText.count),
                   locationText.dropFirst(2).allSatisfy({ $0.isASCII && $0.isHexDigit }),
                   let value = UInt32(locationText.dropFirst(2), radix: 16) else { return nil }
             let locationId = Int(value)
             guard validLocation(locationId) else { return nil }
-            return .port(vendorId: vendorId, productId: productId, locationId: locationId)
+            return .port(vendorId: vendorId, productId: productId, locationId: locationId, serial: parsedSerial)
+        }
+        if let parsedSerial, values.count == 3 {
+            return .serial(vendorId: vendorId, productId: productId, serial: parsedSerial)
         }
         return nil
+    }
+
+    private static func decodeSerialHex(_ serialHex: String) -> String? {
+        guard (2...256).contains(serialHex.count), serialHex.count.isMultiple(of: 2),
+              serialHex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(serialHex.count / 2)
+        var index = serialHex.startIndex
+        while index < serialHex.endIndex {
+            let next = serialHex.index(index, offsetBy: 2)
+            guard let byte = UInt8(serialHex[index..<next], radix: 16) else { return nil }
+            bytes.append(byte)
+            index = next
+        }
+        guard let decoded = String(bytes: bytes, encoding: .utf8) else { return nil }
+        return validSerial(decoded)
     }
 
     static func validUSBID(_ value: Int) -> Bool {
@@ -138,13 +159,31 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
         return FIDODeviceIdentity.decodeHostPort(locationId) != nil
     }
 
+    private static let placeholderSerials: Set<String> = [
+        "none", "n/a", "na", "unknown", "default", "serial", "null", "uninitialized", "placeholder",
+    ]
+
     static func validSerial(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 128 else { return nil }
-        guard !trimmed.allSatisfy({ $0 == "0" }) else { return nil }
         guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { return nil }
+        let lowered = trimmed.lowercased()
+        if placeholderSerials.contains(lowered) { return nil }
+        if lowered.count == 1 || Set(lowered).count == 1 { return nil }
         return trimmed
+    }
+}
+
+enum FIDODeviceMatchStatus: Equatable {
+    case connected(FIDODeviceIdentity)
+    case absent
+    case ambiguous
+    case unsupported
+
+    var connectedDevice: FIDODeviceIdentity? {
+        if case .connected(let device) = self { return device }
+        return nil
     }
 }
 
@@ -164,38 +203,114 @@ enum FIDODevicePolicy {
         selected(selector: .registryID(registryID), from: devices)
     }
 
-    static func selected(selector: FIDODeviceSelector, from devices: [FIDODeviceIdentity]) -> FIDODeviceIdentity? {
-        guard selector.isValid else { return nil }
+    static func match(selector: FIDODeviceSelector, from devices: [FIDODeviceIdentity]) -> FIDODeviceMatchStatus {
+        guard selector.isValid else { return .absent }
         let matches = devices.filter { selector.matches($0) }
-        guard matches.count == 1, matches[0].isSupported else { return nil }
-        return matches[0]
+        if matches.isEmpty { return .absent }
+        if matches.count > 1 { return .ambiguous }
+        return matches[0].isSupported ? .connected(matches[0]) : .unsupported
     }
 
+    static func selected(selector: FIDODeviceSelector, from devices: [FIDODeviceIdentity]) -> FIDODeviceIdentity? {
+        match(selector: selector, from: devices).connectedDevice
+    }
+
+    /// Evaluates conflict using QEMU's effective matching semantics (including
+    /// wildcard 0 for vendorid/productid) so Swift and run-qemu-gpu.sh agree.
     static func conflictsWithUSB(
         selector: FIDODeviceSelector,
-        connectedFIDO: [FIDODeviceIdentity],
-        usbDevice: USBDeviceIdentity?
+        usbDevice: USBDeviceIdentity?,
+        usbEnvironmentOverride: String? = nil
     ) -> Bool {
-        guard let usbDevice else { return false }
-        if let matched = selected(selector: selector, from: connectedFIDO) {
-            if let fidoLocation = matched.locationId, let usbLocation = usbDevice.locationId {
-                return fidoLocation == usbLocation
-            }
-            if let vid = matched.vendorId, let pid = matched.productId {
-                return vid == usbDevice.vendorId && pid == usbDevice.productId
-            }
-            return true
+        if let override = usbEnvironmentOverride, !override.isEmpty {
+            return conflictsWithUSBProperties(selector: selector, properties: override)
         }
+        guard let usbDevice else { return false }
+        return conflictsWithUSBFilter(
+            selector: selector,
+            usbVendorId: usbDevice.vendorId,
+            usbProductId: usbDevice.productId,
+            usbHostBus: usbDevice.hostBus,
+            usbHostPort: usbDevice.hostPort
+        )
+    }
+
+    private static func conflictsWithUSBProperties(selector: FIDODeviceSelector, properties: String) -> Bool {
+        let parts = properties.split(separator: ",", omittingEmptySubsequences: false)
+        var vendorId: Int?
+        var productId: Int?
+        var hostBus: Int?
+        var hostPort: String?
+        var seen: Set<String> = []
+        for part in parts {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { return true }
+            let key = String(pair[0])
+            let value = String(pair[1])
+            guard seen.insert(key).inserted else { return true }
+            switch key {
+            case "vendorid":
+                guard let parsed = parseUSBUInt(value, max: 0xFFFF) else { return true }
+                vendorId = parsed
+            case "productid":
+                guard let parsed = parseUSBUInt(value, max: 0xFFFF) else { return true }
+                productId = parsed
+            case "hostbus":
+                guard let parsed = parseUSBUInt(value, max: 0xFF) else { return true }
+                hostBus = parsed
+            case "hostport":
+                hostPort = value
+            default:
+                break
+            }
+        }
+        return conflictsWithUSBFilter(
+            selector: selector,
+            usbVendorId: vendorId,
+            usbProductId: productId,
+            usbHostBus: hostBus,
+            usbHostPort: hostPort
+        )
+    }
+
+    private static func parseUSBUInt(_ raw: String, max: Int) -> Int? {
+        if raw.hasPrefix("0x") || raw.hasPrefix("0X") {
+            let digits = raw.dropFirst(2)
+            guard !digits.isEmpty, digits.count <= 8,
+                  digits.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                  let value = Int(digits, radix: 16), (0...max).contains(value) else { return nil }
+            return value
+        }
+        guard !raw.isEmpty, raw.count <= 10,
+              raw.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(raw, radix: 10), (0...max).contains(value) else { return nil }
+        return value
+    }
+
+    private static func conflictsWithUSBFilter(
+        selector: FIDODeviceSelector,
+        usbVendorId: Int?,
+        usbProductId: Int?,
+        usbHostBus: Int?,
+        usbHostPort: String?
+    ) -> Bool {
         switch selector {
         case .registryID:
             return true
-        case .port(let vid, let pid, let locationId):
-            if let usbLocation = usbDevice.locationId {
-                return locationId == usbLocation
-            }
-            return vid == usbDevice.vendorId && pid == usbDevice.productId
-        case .serial(let vid, let pid, _):
-            return vid == usbDevice.vendorId && pid == usbDevice.productId
+        case .serial(let fidoVid, let fidoPid, _):
+            // A serial-matched key can move between ports during the session, so
+            // any USB filter that could match its VID/PID (including wildcards) conflicts.
+            if let vid = usbVendorId, vid != 0, vid != fidoVid { return false }
+            if let pid = usbProductId, pid != 0, pid != fidoPid { return false }
+            return true
+        case .port(let fidoVid, let fidoPid, let locationId, _):
+            if let vid = usbVendorId, vid != 0, vid != fidoVid { return false }
+            if let pid = usbProductId, pid != 0, pid != fidoPid { return false }
+            let fidoBus = (locationId >> 24) & 0xFF
+            let fidoPort = FIDODeviceIdentity.decodeHostPort(locationId)
+            if let usbHostBus, usbHostBus != fidoBus { return false }
+            if let usbHostPort, let fidoPort, usbHostPort != fidoPort { return false }
+            return true
         }
     }
 
@@ -316,10 +431,15 @@ struct FIDODeviceIdentity: Equatable, Codable {
 
     static func decodeHostPort(_ locationId: Int) -> String? {
         var ports: [Int] = []
+        var sawTerminator = false
         for shift in stride(from: 20, through: 0, by: -4) {
             let port = (locationId >> shift) & 0xF
-            guard port != 0 else { break }
-            ports.append(port)
+            if port == 0 {
+                sawTerminator = true
+            } else {
+                if sawTerminator { return nil }
+                ports.append(port)
+            }
         }
         return ports.isEmpty ? nil : ports.map(String.init).joined(separator: ".")
     }
@@ -328,7 +448,8 @@ struct FIDODeviceIdentity: Equatable, Codable {
         guard isSupported, let vendorId, let productId,
               FIDODeviceSelector.validUSBID(vendorId),
               FIDODeviceSelector.validUSBID(productId) else { return nil }
-        if let serial = FIDODeviceSelector.validSerial(serialNumber) {
+        let serial = FIDODeviceSelector.validSerial(serialNumber)
+        if let serial {
             let sameSerial = devices.filter {
                 $0.vendorId == vendorId && $0.productId == productId
                     && FIDODeviceSelector.validSerial($0.serialNumber) == serial
@@ -338,20 +459,14 @@ struct FIDODeviceIdentity: Equatable, Codable {
             }
         }
         if let locationId, FIDODeviceSelector.validLocation(locationId) {
-            return .port(vendorId: vendorId, productId: productId, locationId: locationId)
+            return .port(vendorId: vendorId, productId: productId, locationId: locationId, serial: serial)
         }
         return nil
     }
 
     func selectionName(among devices: [FIDODeviceIdentity]) -> String {
-        if let serial = FIDODeviceSelector.validSerial(serialNumber),
-           stableSelector(among: devices).map({ if case .serial = $0 { return true }; return false }) == true {
-            return "\(displayName) · S/N \(serial)"
-        }
-        if let bus = hostBus, let port = hostPort {
-            return "\(displayName) · bus \(bus), port \(port)"
-        }
-        return displayName
+        guard let stable = stableSelector(among: devices) else { return displayName }
+        return SavedSecurityKey(name: name, selector: stable).selectionName
     }
 }
 
@@ -371,20 +486,18 @@ struct SavedSecurityKey: Equatable, Codable {
         switch selector {
         case .serial(_, _, let serial):
             return "\(displayName) · S/N \(serial)"
-        case .port(_, _, let locationId):
+        case .port(_, _, let locationId, let serial):
             let bus = (locationId >> 24) & 0xFF
-            if let port = FIDODeviceIdentity.decodeHostPort(locationId) {
-                return "\(displayName) · bus \(bus), port \(port)"
-            }
-            return displayName
+            let portPart = FIDODeviceIdentity.decodeHostPort(locationId).map { "bus \(bus), port \($0)" }
+            let parts = [displayName, serial.map { "S/N \($0)" }, portPart].compactMap { $0 }
+            return parts.joined(separator: " · ")
         case .registryID:
             return displayName
         }
     }
 
     var survivesAnyPort: Bool {
-        if case .serial = selector { return true }
-        return false
+        selector.isSerialSelector
     }
 
     func matches(_ device: FIDODeviceIdentity) -> Bool {
@@ -464,7 +577,6 @@ struct SecurityKeyLaunchConfiguration: Equatable {
     static func make(
         baseEnvironment: [String: String],
         preference: SecurityKeyPreference,
-        connected: [FIDODeviceIdentity],
         usbDevice: USBDeviceIdentity? = nil
     ) -> Self {
         if let override = baseEnvironment[FIDODevicePolicy.environmentKey], !override.isEmpty {
@@ -472,9 +584,12 @@ struct SecurityKeyLaunchConfiguration: Equatable {
         }
         var environment = baseEnvironment
         environment.removeValue(forKey: FIDODevicePolicy.environmentKey)
+        let usbOverride = baseEnvironment[USBPassthroughPolicy.environmentKey]
         guard let key = preference.activeKey,
               !FIDODevicePolicy.conflictsWithUSB(
-                selector: key.selector, connectedFIDO: connected, usbDevice: usbDevice
+                selector: key.selector,
+                usbDevice: usbDevice,
+                usbEnvironmentOverride: (usbOverride?.isEmpty == false) ? usbOverride : nil
               ) else {
             return Self(key: nil, environment: environment)
         }
@@ -486,12 +601,16 @@ struct SecurityKeyLaunchConfiguration: Equatable {
 struct SecurityKeyMenuState: Equatable {
     let key: SavedSecurityKey?
     let isEnabled: Bool
-    let isConnected: Bool
+    let matchStatus: FIDODeviceMatchStatus
     let hasConflictWithUSB: Bool
     let environmentOverride: String?
 
+    var isConnected: Bool {
+        matchStatus.connectedDevice != nil
+    }
+
     static let disabled = Self(
-        key: nil, isEnabled: false, isConnected: false, hasConflictWithUSB: false, environmentOverride: nil
+        key: nil, isEnabled: false, matchStatus: .absent, hasConflictWithUSB: false, environmentOverride: nil
     )
 
     static func make(
@@ -501,19 +620,22 @@ struct SecurityKeyMenuState: Equatable {
         environment: [String: String]
     ) -> Self {
         let override = environment[FIDODevicePolicy.environmentKey]
+        let usbOverride = environment[USBPassthroughPolicy.environmentKey]
         let isEnabled = preference.isEnabled && preference.key != nil
-        let isConnected = preference.key.map {
-            FIDODevicePolicy.selected(selector: $0.selector, from: connected) != nil
-        } ?? false
+        let status: FIDODeviceMatchStatus = preference.key.map {
+            FIDODevicePolicy.match(selector: $0.selector, from: connected)
+        } ?? .absent
         let hasConflict = isEnabled && (preference.key.map {
             FIDODevicePolicy.conflictsWithUSB(
-                selector: $0.selector, connectedFIDO: connected, usbDevice: usbDevice
+                selector: $0.selector,
+                usbDevice: usbDevice,
+                usbEnvironmentOverride: (usbOverride?.isEmpty == false) ? usbOverride : nil
             )
         } ?? false)
         return Self(
             key: preference.key,
             isEnabled: isEnabled,
-            isConnected: isConnected,
+            matchStatus: status,
             hasConflictWithUSB: hasConflict,
             environmentOverride: (override?.isEmpty == false) ? override : nil
         )
@@ -522,6 +644,7 @@ struct SecurityKeyMenuState: Equatable {
 
 enum FIDODeviceOpenError: Error, LocalizedError, Equatable {
     case absent
+    case ambiguous
     case busy
     case unsupported
     case io(String)
@@ -530,6 +653,8 @@ enum FIDODeviceOpenError: Error, LocalizedError, Equatable {
         switch self {
         case .absent:
             "the selected USB FIDO interface is not connected"
+        case .ambiguous:
+            "more than one connected USB FIDO interface matches the saved selection"
         case .busy:
             "the selected USB FIDO interface is currently in use on the Mac"
         case .unsupported:
@@ -556,8 +681,8 @@ enum HostFIDODevices {
         }
     }
 
-    static func isPresent(selector: FIDODeviceSelector) -> Bool {
-        FIDODevicePolicy.selected(selector: selector, from: connected()) != nil
+    static func match(selector: FIDODeviceSelector) -> FIDODeviceMatchStatus {
+        FIDODevicePolicy.match(selector: selector, from: connected())
     }
 
     static func open(registryID: UInt64, received: @escaping ([UInt8]) -> Void,
@@ -569,12 +694,9 @@ enum HostFIDODevices {
                      failed: @escaping () -> Void) throws -> FIDOReportDevice {
         let available = devices().compactMap { device in identity(device).map { (device, $0) } }
         let matches = available.filter { selector.matches($0.1) }
-        guard matches.count == 1 else {
-            throw FIDODeviceOpenError.absent
-        }
-        guard matches[0].1.isSupported else {
-            throw FIDODeviceOpenError.unsupported
-        }
+        if matches.isEmpty { throw FIDODeviceOpenError.absent }
+        if matches.count > 1 { throw FIDODeviceOpenError.ambiguous }
+        guard matches[0].1.isSupported else { throw FIDODeviceOpenError.unsupported }
         return try MacFIDODevice(device: matches[0].0, received: received, failed: failed)
     }
 
@@ -652,7 +774,6 @@ final class HostFIDODeviceWatcher: @unchecked Sendable {
         }, context)
         IOHIDManagerSetDispatchQueue(manager, queue)
         IOHIDManagerSetCancelHandler(manager) {
-            // Balance passRetained only after IOHIDManager drains every pending callback.
             retained.release()
         }
         IOHIDManagerActivate(manager)
@@ -755,13 +876,20 @@ private final class MacFIDODevice: FIDOReportDevice {
         let current = box
         lock.unlock()
         guard let current, !current.isClosed, report.count == 64 else {
-            throw FIDODeviceOpenError.io("FIDO interface is closed")
+            throw FIDODeviceOpenError.absent
         }
         let result = report.withUnsafeBufferPointer {
             IOHIDDeviceSetReport(current.device, kIOHIDReportTypeOutput, 0, $0.baseAddress!, $0.count)
         }
         guard result == kIOReturnSuccess else {
-            throw FIDODeviceOpenError.io("cannot write the selected FIDO interface")
+            switch result {
+            case kIOReturnNoDevice, kIOReturnNotAttached, kIOReturnAborted, kIOReturnNotResponding, kIOReturnNotOpen:
+                throw FIDODeviceOpenError.absent
+            case kIOReturnExclusiveAccess:
+                throw FIDODeviceOpenError.busy
+            default:
+                throw FIDODeviceOpenError.io("cannot write the selected FIDO interface")
+            }
         }
     }
 

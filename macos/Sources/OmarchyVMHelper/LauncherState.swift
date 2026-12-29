@@ -198,11 +198,11 @@ final class LauncherState {
         if let problem = sharedFolderState.problem {
             items.append(LauncherAttentionItem(kind: .sharedFolder, title: "Shared folder", detail: problem))
         }
-        if securityKeyState.hasConflictWithUSB {
+        if let warning = securityKey.warning, securityKeyState.isEnabled {
             items.append(LauncherAttentionItem(
                 kind: .securityKey,
                 title: "Security key",
-                detail: "Also selected as a USB device. Turn off one to use the other."
+                detail: warning
             ))
         }
         if usbDeviceState.device != nil, usbDeviceState.isEnabled,

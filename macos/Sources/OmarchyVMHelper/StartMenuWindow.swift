@@ -33,7 +33,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let requestAccessibility: () -> Void
     private let requestMicrophone: (@escaping (Bool) -> Void) -> Void
     private let requestCamera: (@escaping (Bool) -> Void) -> Void
-    private let resetSettings: () -> Void
+    private let resetSettings: () -> String?
     private let sharedFolderStatus: () -> SharedFolderMenuState
     private let chooseSharedFolder: (String) -> String?
     private let setSharedFolderEnabled: (Bool) -> Void
@@ -147,7 +147,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         validateStorageLocation: @escaping (String) -> String?,
         chooseStorageLocation: @escaping (String) -> String?,
         useDefaultStorageLocation: @escaping () -> Void,
-        resetSettings: @escaping () -> Void = {},
+        resetSettings: @escaping () -> String? = { nil },
         deleteStorageLocation: @escaping VMStorageEditor.Delete = { _, _, completion in completion("VM deletion is unavailable.") },
         discardStorageLocation: @escaping VMStorageEditor.Delete = { _, _, completion in completion("VM deletion is unavailable.") },
         moveStorageLocation: @escaping VMStorageEditor.Move = { _, _, _, completion in completion("VM relocation is unavailable.") },
@@ -1069,7 +1069,16 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             guard let self, let alert, settingsResetConfirmation === alert else { return }
             settingsResetConfirmation = nil
             guard confirmed, state.settingsEnabled else { return }
-            resetSettings()
+            if let error = resetSettings() {
+                refresh()
+                let errorAlert = NSAlert()
+                errorAlert.alertStyle = .warning
+                errorAlert.messageText = "Settings couldn’t be reset"
+                errorAlert.informativeText = error
+                errorAlert.addButton(withTitle: "OK")
+                errorAlert.beginSheetModal(for: window)
+                return
+            }
             refresh()
             announce("Settings reset to their defaults.")
         }

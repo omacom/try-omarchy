@@ -377,71 +377,10 @@ credential() { # name value
   printf 'io.systemd.credential.binary:%s=%s' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
 }
 
-fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
-usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
-if [[ -n $fido_device ]]; then
-  fido_valid=0
-  if [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]]; then
-    fido_valid=1
-  elif [[ $fido_device =~ ^vid=[0-9A-Fa-f]{4},pid=[0-9A-Fa-f]{4},serial=([0-9A-Fa-f]{2}){1,128}$ ]]; then
-    fido_valid=1
-  elif [[ $fido_device =~ ^vid=[0-9A-Fa-f]{4},pid=[0-9A-Fa-f]{4},location=0x[0-9A-Fa-f]{1,8}$ ]]; then
-    loc_val=$((16#${fido_device##*location=0x}))
-    (((loc_val & 0x00F00000) != 0)) && fido_valid=1
-  fi
-  ((fido_valid)) ||
-    fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID or selector from --list-fido-devices"
-  if [[ -n $usb_host_properties ]]; then
-    if [[ $fido_device == 0x* ]]; then
-      fail "choose FIDO forwarding or whole-device USB passthrough when using a raw FIDO registry ID"
-    fi
-    fido_vid=$(tr '[:upper:]' '[:lower:]' <<<"${fido_device#vid=}")
-    fido_vid=${fido_vid%%,*}
-    fido_pid=$(tr '[:upper:]' '[:lower:]' <<<"${fido_device#*pid=}")
-    fido_pid=${fido_pid%%,*}
-    usb_vid=""
-    usb_pid=""
-    usb_bus=""
-    usb_port=""
-    IFS=, read -r -a usb_props <<<"$usb_host_properties"
-    for usb_prop in "${usb_props[@]}"; do
-      case $usb_prop in
-        vendorid=0x*) usb_vid=$(printf '%04x' $((16#${usb_prop#vendorid=0x})) 2>/dev/null || true) ;;
-        vendorid=*) [[ ${usb_prop#vendorid=} =~ ^[0-9]+$ ]] && usb_vid=$(printf '%04x' $((10#${usb_prop#vendorid=})) 2>/dev/null || true) ;;
-        productid=0x*) usb_pid=$(printf '%04x' $((16#${usb_prop#productid=0x})) 2>/dev/null || true) ;;
-        productid=*) [[ ${usb_prop#productid=} =~ ^[0-9]+$ ]] && usb_pid=$(printf '%04x' $((10#${usb_prop#productid=})) 2>/dev/null || true) ;;
-        hostbus=*) usb_bus=${usb_prop#hostbus=} ;;
-        hostport=*) usb_port=${usb_prop#hostport=} ;;
-      esac
-    done
-    same_usb_device=1
-    if [[ -n $usb_vid && $usb_vid != "$fido_vid" ]]; then
-      same_usb_device=0
-    elif [[ -n $usb_vid && -n $usb_pid && $usb_pid != "$fido_pid" ]]; then
-      same_usb_device=0
-    elif [[ $fido_device == *,location=0x* && -n $usb_bus && -n $usb_port ]]; then
-      loc_hex=${fido_device##*location=0x}
-      loc_val=$((16#$loc_hex))
-      fido_bus=$(((loc_val >> 24) & 0xFF))
-      fido_port=""
-      for shift in 20 16 12 8 4 0; do
-        nibble=$(((loc_val >> shift) & 0xF))
-        ((nibble != 0)) || break
-        fido_port+="${fido_port:+.}$nibble"
-      done
-      if [[ $usb_bus != "$fido_bus" || $usb_port != "$fido_port" ]]; then
-        same_usb_device=0
-      fi
-    fi
-    ((same_usb_device == 0)) ||
-      fail "choose FIDO forwarding or whole-device USB passthrough for the same device"
-  fi
-  host_options+=" tryomarchy.fido_fast_reacquire=1"
-fi
-
 # Experimental host USB passthrough: usb-host properties, either a device
 # class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
 # than reinterpreted as further QEMU options.
+usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
 if [[ -n $usb_host_properties ]]; then
   [[ $usb_host_properties =~ ^[a-z]+=[0-9A-Fa-fx.]+(,[a-z]+=[0-9A-Fa-fx.]+)*$ ]] ||
     fail "OMARCHY_QEMU_GPU_USB_HOST must be usb-host properties, for example vendorid=0x05ac"
@@ -449,6 +388,156 @@ if [[ -n $usb_host_properties ]]; then
   # Unpatched QEMU reads hostbus=0 as "any bus" and could take a twin.
   LC_ALL=C grep -aFq 'exact bus 0 matching' "$qemu_bin" ||
     fail "the bundled QEMU lacks exact USB bus matching; run make runtime"
+fi
+
+fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
+if [[ -n $fido_device ]]; then
+  fido_check=$(
+    /usr/bin/python3 - "$fido_device" "$usb_host_properties" <<'PY'
+import re, sys
+
+selector, usb_props = sys.argv[1], sys.argv[2]
+PLACEHOLDERS = {"none", "n/a", "na", "unknown", "default", "serial", "null", "uninitialized", "placeholder"}
+
+def decode_host_port(loc):
+    if not (1 <= loc <= 0xFFFFFFFF):
+        return None
+    ports = []
+    saw_zero = False
+    for shift in (20, 16, 12, 8, 4, 0):
+        nibble = (loc >> shift) & 0xF
+        if nibble == 0:
+            saw_zero = True
+        else:
+            if saw_zero:
+                return None
+            ports.append(str(nibble))
+    return ".".join(ports) if ports else None
+
+def valid_serial(hex_str):
+    if not (2 <= len(hex_str) <= 256) or len(hex_str) % 2 != 0:
+        return None
+    if not re.fullmatch(r"[0-9A-Fa-f]+", hex_str):
+        return None
+    try:
+        text = bytes.fromhex(hex_str).decode("utf-8")
+    except ValueError:
+        return None
+    trimmed = text.strip()
+    if not trimmed or trimmed != text or len(trimmed.encode("utf-8")) > 128:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in trimmed):
+        return None
+    low = trimmed.lower()
+    if low in PLACEHOLDERS or len(low) == 1 or len(set(low)) == 1:
+        return None
+    return trimmed
+
+def parse_fido(raw):
+    if raw.startswith("0x"):
+        if re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", raw) and int(raw, 16) != 0:
+            return ("registry", None, None, None)
+        return None
+    parts = raw.split(",")
+    if len(parts) not in (3, 4):
+        return None
+    kv = {}
+    for part in parts:
+        if "=" not in part:
+            return None
+        k, v = part.split("=", 1)
+        if k not in ("vid", "pid", "serial", "location") or k in kv:
+            return None
+        kv[k] = v
+    if "vid" not in kv or "pid" not in kv:
+        return None
+    if not re.fullmatch(r"[0-9A-Fa-f]{4}", kv["vid"]) or not re.fullmatch(r"[0-9A-Fa-f]{4}", kv["pid"]):
+        return None
+    vid, pid = int(kv["vid"], 16), int(kv["pid"], 16)
+    if "serial" in kv and valid_serial(kv["serial"]) is None:
+        return None
+    if "location" in kv:
+        if not re.fullmatch(r"0x[0-9A-Fa-f]{1,8}", kv["location"]):
+            return None
+        loc = int(kv["location"], 16)
+        if decode_host_port(loc) is None:
+            return None
+        return ("port", vid, pid, loc)
+    if "serial" in kv and len(kv) == 3:
+        return ("serial", vid, pid, None)
+    return None
+
+def parse_usb_uint(val, max_val):
+    if re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", val):
+        n = int(val, 16)
+    elif re.fullmatch(r"[0-9]{1,10}", val):
+        n = int(val, 10)
+    else:
+        return None
+    return n if 0 <= n <= max_val else None
+
+parsed = parse_fido(selector)
+if parsed is None:
+    print("INVALID")
+    sys.exit(0)
+
+if usb_props:
+    kind, f_vid, f_pid, f_loc = parsed
+    if kind == "registry":
+        print("CONFLICT_RAW")
+        sys.exit(0)
+    seen = set()
+    u_vid = u_pid = u_bus = u_port = None
+    for prop in usb_props.split(","):
+        k, v = prop.split("=", 1)
+        if k in seen:
+            print("CONFLICT")
+            sys.exit(0)
+        seen.add(k)
+        if k == "vendorid":
+            u_vid = parse_usb_uint(v, 0xFFFF)
+            if u_vid is None:
+                print("CONFLICT")
+                sys.exit(0)
+        elif k == "productid":
+            u_pid = parse_usb_uint(v, 0xFFFF)
+            if u_pid is None:
+                print("CONFLICT")
+                sys.exit(0)
+        elif k == "hostbus":
+            u_bus = parse_usb_uint(v, 0xFF)
+            if u_bus is None:
+                print("CONFLICT")
+                sys.exit(0)
+        elif k == "hostport":
+            u_port = v
+    # QEMU treats vendorid=0 and productid=0 as wildcards.
+    if u_vid is not None and u_vid != 0 and u_vid != f_vid:
+        print("OK")
+        sys.exit(0)
+    if u_pid is not None and u_pid != 0 and u_pid != f_pid:
+        print("OK")
+        sys.exit(0)
+    if kind == "port":
+        f_bus = (f_loc >> 24) & 0xFF
+        f_port = decode_host_port(f_loc)
+        if (u_bus is not None and u_bus != f_bus) or (u_port is not None and u_port != f_port):
+            print("OK")
+            sys.exit(0)
+    print("CONFLICT")
+    sys.exit(0)
+
+print("OK")
+PY
+  ) || fail "cannot validate OMARCHY_QEMU_GPU_FIDO_DEVICE"
+  case $fido_check in
+    OK) ;;
+    INVALID) fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID or selector from --list-fido-devices" ;;
+    CONFLICT_RAW) fail "choose FIDO forwarding or whole-device USB passthrough when using a raw FIDO registry ID" ;;
+    CONFLICT) fail "choose FIDO forwarding or whole-device USB passthrough for the same device" ;;
+    *) fail "cannot validate OMARCHY_QEMU_GPU_FIDO_DEVICE" ;;
+  esac
+  host_options+=" tryomarchy.fido_fast_reacquire=1"
 fi
 
 # Diagnostics for HVF memory-mapping crashes.

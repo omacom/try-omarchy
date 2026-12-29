@@ -1,0 +1,432 @@
+import AppKit
+import Darwin
+import Foundation
+import Testing
+@testable import OmarchyVMHelper
+
+@Suite("FIDO security key selection, supervisor, and UI", .serialized)
+@MainActor
+struct FIDOSecurityKeyTests {
+    private let yubiKey = FIDODeviceIdentity(
+        registryID: 0x101,
+        name: "YubiKey FIDO+CCID",
+        isSupported: true,
+        vendorId: 0x1050,
+        productId: 0x0407,
+        serialNumber: "12345678",
+        locationId: 0x0110_0000
+    )
+    private let portOnlyKey = FIDODeviceIdentity(
+        registryID: 0x102,
+        name: "Security Key NFC",
+        isSupported: true,
+        vendorId: 0x1050,
+        productId: 0x0120,
+        serialNumber: nil,
+        locationId: 0x0024_0000
+    )
+    private let unsupportedKey = FIDODeviceIdentity(
+        registryID: 0x103,
+        name: "Odd FIDO Key",
+        isSupported: false,
+        vendorId: 0x1234,
+        productId: 0x5678,
+        serialNumber: "ABC99",
+        locationId: 0x0130_0000
+    )
+
+    @Test("stable selectors round-trip wire format and reject malformed, placeholder, and non-contiguous values")
+    func selectorParsing() {
+        let serialSelector = FIDODeviceSelector.serial(vendorId: 0x1050, productId: 0x0407, serial: "YK-5C 99")
+        #expect(serialSelector.isPersistable)
+        #expect(FIDODeviceSelector.parse(serialSelector.wireValue) == serialSelector)
+
+        let portSelector = FIDODeviceSelector.port(vendorId: 0x1050, productId: 0x0120, locationId: 0x8024_0000)
+        #expect(portSelector.isPersistable)
+        #expect(FIDODeviceSelector.parse(portSelector.wireValue) == portSelector)
+
+        let portWithSerial = FIDODeviceSelector.port(
+            vendorId: 0x1050, productId: 0x0407, locationId: 0x0110_0000, serial: "YK-DUP"
+        )
+        #expect(portWithSerial.isPersistable)
+        #expect(FIDODeviceSelector.parse(portWithSerial.wireValue) == portWithSerial)
+
+        let regSelector = FIDODeviceSelector.registryID(0x2a)
+        #expect(!regSelector.isPersistable)
+        #expect(FIDODeviceSelector.parse("0x2a") == regSelector)
+
+        for invalid in [
+            "",
+            "0x0",
+            "vid=1050,pid=0407,serial=",
+            "vid=1050,pid=0407,serial=abc",
+            "vid=1050,pid=0407,serial=30303030",
+            "vid=1050,pid=0407,serial=66666666",
+            "vid=1050,pid=0407,serial=6e6f6e65",
+            "vid=1050,pid=0407,serial=00",
+            "vid=1050,pid=0407,location=0x0",
+            "vid=1050,pid=0407,location=0x01000000",
+            "vid=1050,pid=0407,location=0x01100001",
+            "vid=105,pid=0407,location=0x01100000",
+            "vid=1050,pid=0407,serial=3132,extra=1",
+            "vid=1050,pid=0407,serial=3132;rm",
+        ] {
+            #expect(FIDODeviceSelector.parse(invalid) == nil, "should reject \(invalid)")
+        }
+    }
+
+    @Test("port selection rejects serial-bearing replacements and duplicate-serial fallback keeps serial and port")
+    func stableMatchingAndPortIsolation() {
+        let serialSelector = yubiKey.stableSelector(among: [yubiKey, portOnlyKey])
+        #expect(serialSelector == .serial(vendorId: 0x1050, productId: 0x0407, serial: "12345678"))
+        let movedYubiKey = FIDODeviceIdentity(
+            registryID: 0x999,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: 0x1050,
+            productId: 0x0407,
+            serialNumber: "12345678",
+            locationId: 0x0220_0000
+        )
+        #expect(FIDODevicePolicy.selected(selector: serialSelector!, from: [movedYubiKey]) == movedYubiKey)
+
+        let portSelector = portOnlyKey.stableSelector(among: [yubiKey, portOnlyKey])
+        #expect(portSelector == .port(vendorId: 0x1050, productId: 0x0120, locationId: 0x0024_0000, serial: nil))
+
+        // A different key with a real serial plugged into that same port must be rejected.
+        let serialBearingReplacement = FIDODeviceIdentity(
+            registryID: 0x778,
+            name: portOnlyKey.name,
+            isSupported: true,
+            vendorId: 0x1050,
+            productId: 0x0120,
+            serialNumber: "98765432",
+            locationId: 0x0024_0000
+        )
+        #expect(FIDODevicePolicy.selected(selector: portSelector!, from: [serialBearingReplacement]) == nil)
+
+        // Duplicate serial numbers fall back to pinning both the serial and physical port.
+        let duplicateSerialTwin = FIDODeviceIdentity(
+            registryID: 0x555,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: 0x1050,
+            productId: 0x0407,
+            serialNumber: "12345678",
+            locationId: 0x0210_0000
+        )
+        let fallback = yubiKey.stableSelector(among: [yubiKey, duplicateSerialTwin])
+        #expect(fallback == .port(vendorId: 0x1050, productId: 0x0407, locationId: 0x0110_0000, serial: "12345678"))
+        let differentSerialSamePort = FIDODeviceIdentity(
+            registryID: 0x556,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: 0x1050,
+            productId: 0x0407,
+            serialNumber: "87654321",
+            locationId: 0x0110_0000
+        )
+        #expect(FIDODevicePolicy.selected(selector: fallback!, from: [differentSerialSamePort]) == nil)
+        #expect(FIDODevicePolicy.selected(selector: fallback!, from: [yubiKey, duplicateSerialTwin]) == yubiKey)
+    }
+
+    @Test("USB conflict policy matches QEMU wildcard semantics consistently between Swift and shell")
+    func usbConflictDetection() {
+        let sdr = USBDeviceIdentity(vendorId: 0x0BDA, productId: 0x2838, name: "RTL-SDR", locationId: 0x0220_0000)
+        let sameYubiAsUSB = USBDeviceIdentity(vendorId: 0x1050, productId: 0x0407, name: "YubiKey", locationId: 0x0110_0000)
+        let twinYubiOtherPort = USBDeviceIdentity(vendorId: 0x1050, productId: 0x0407, name: "YubiKey", locationId: 0x0310_0000)
+        let yubiSerial = yubiKey.stableSelector(among: [yubiKey])!
+        let portKeySelector = portOnlyKey.stableSelector(among: [portOnlyKey])!
+        let portKeyTwinOtherPort = USBDeviceIdentity(vendorId: 0x1050, productId: 0x0120, name: "Twin", locationId: 0x0124_0000)
+
+        #expect(!FIDODevicePolicy.conflictsWithUSB(selector: yubiSerial, usbDevice: sdr))
+        #expect(FIDODevicePolicy.conflictsWithUSB(selector: yubiSerial, usbDevice: sameYubiAsUSB))
+        // Serial selectors can move ports, so same VID/PID on another port still conflicts to match shell validation.
+        #expect(FIDODevicePolicy.conflictsWithUSB(selector: yubiSerial, usbDevice: twinYubiOtherPort))
+        // Port selectors allow an identical model on a different bus/port.
+        #expect(!FIDODevicePolicy.conflictsWithUSB(selector: portKeySelector, usbDevice: portKeyTwinOtherPort))
+        // Wildcard vendorid=0 or productid=0 in env overrides must conflict.
+        #expect(FIDODevicePolicy.conflictsWithUSB(selector: yubiSerial, usbDevice: nil, usbEnvironmentOverride: "vendorid=0"))
+        #expect(FIDODevicePolicy.conflictsWithUSB(selector: yubiSerial, usbDevice: nil, usbEnvironmentOverride: "vendorid=0x1050,productid=0x0"))
+        #expect(!FIDODevicePolicy.conflictsWithUSB(selector: yubiSerial, usbDevice: nil, usbEnvironmentOverride: "vendorid=0x0bda,productid=0x2838"))
+    }
+
+    @Test("pre-first-boot security key settings stay scoped to one VM folder and never migrate across VMs")
+    func workspaceScopedPreInitPersistence() throws {
+        let defaults = UserDefaults(suiteName: "dev.tryomarchy.test.fido-scope.\(UUID().uuidString)")!
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let vmA = base.appendingPathComponent("vm-a", isDirectory: true)
+        let vmB = base.appendingPathComponent("vm-b", isDirectory: true)
+        var currentVM = vmA
+        let settings = LauncherSettingsFile.vmSettings(legacy: defaults, legacyIsWritable: true, root: { currentVM })
+        let store = SecurityKeyPreferenceStore(storage: settings)
+        let saved = SavedSecurityKey(device: yubiKey, among: [yubiKey])!
+
+        try store.save(SecurityKeyPreference(key: saved, isEnabled: true))
+        #expect(store.load() == SecurityKeyPreference(key: saved, isEnabled: true))
+
+        currentVM = vmB
+        #expect(store.load() == .disabled)
+    }
+
+    @Test("hotplug removal keeps the user's choice disabled instead of silently switching to another key")
+    func editorHotplugPreservesExplicitChoice() throws {
+        _ = NSApplication.shared
+        let editor = SecurityKeyEditor(
+            preference: .disabled,
+            connected: [yubiKey, portOnlyKey],
+            save: { _ in nil },
+            didClose: {}
+        )
+        #expect(editor.selectedKey == SavedSecurityKey(device: yubiKey, among: [yubiKey, portOnlyKey]))
+        #expect(editor.saveEnabled)
+
+        // Unplugging yubiKey while the sheet is open must NOT silently select portOnlyKey.
+        editor.reload(connected: [portOnlyKey])
+        #expect(editor.selectedKey == nil)
+        #expect(!editor.saveEnabled)
+    }
+
+    @Test("late HID callbacks from a previous lease cannot bleed into the next lease")
+    func lateCallbackGenerationIsolation() throws {
+        var pair: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { Darwin.close(pair[0]) }
+        let nonce1 = Array<UInt8>(0..<16)
+        let nonce2 = Array<UInt8>((0..<16).reversed())
+        let stalePacket = FIDOSimulatedFixtures.report(channel: 0xDEAD_BEEF)
+        let freshPacket = FIDOSimulatedFixtures.report(channel: 0x0102_0304)
+
+        var firstInput: (([UInt8]) -> Void)?
+        var firstFailed: (() -> Void)?
+        var opens = 0
+        var ticks = 0
+        let fixedNow = ContinuousClock.now
+        let stream = FIDOFrame.hello(nonce1).bytes + FIDOFrame.bye.bytes + FIDOFrame.hello(nonce2).bytes
+        try #require(stream.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) } == stream.count)
+
+        let bridge = try NativeFIDOBridge(descriptor: pair[1], processAlive: {
+            ticks += 1
+            if ticks == 2 {
+                // Fire stale report & failure from Lease 1 while Lease 2 is active.
+                firstInput?(stalePacket)
+                firstFailed?()
+                let req = FIDOFrame.report(freshPacket).bytes
+                _ = req.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+            }
+            return ticks < 4
+        }, now: { fixedNow }, openDevice: { input, failed in
+            opens += 1
+            let dev = FIDOSimulatedDevice()
+            if opens == 1 {
+                firstInput = input
+                firstFailed = failed
+            } else {
+                dev.onWrite = input
+            }
+            return dev
+        })
+        try bridge.run()
+        #expect(opens == 2)
+        var wire: [UInt8] = []
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = Darwin.read(pair[0], &buffer, buffer.count)
+            if count <= 0 { break }
+            wire += buffer.prefix(count)
+        }
+        var reader = FIDOFrameReader()
+        let frames = try reader.feed(wire)
+        try reader.finish()
+        #expect(!frames.contains(.report(stalePacket)))
+        #expect(frames == [.ready(nonce1), .ready(nonce2), .report(freshPacket), .bye])
+    }
+
+    @Test("host sleep releases the key and blocks reacquisition until wake")
+    func sleepBlocksImmediateReacquire() throws {
+        var pair: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { Darwin.close(pair[0]) }
+        let nonce1 = Array<UInt8>(0..<16)
+        let nonce2 = Array<UInt8>((0..<16).reversed())
+        try #require(FIDOFrame.hello(nonce1).bytes.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) } > 0)
+
+        let device = FIDOSimulatedDevice()
+        var opens = 0
+        var ticks = 0
+        var sleepAcked = false
+        let ackSem = DispatchSemaphore(value: 0)
+        weak var weakBridge: NativeFIDOBridge?
+
+        let bridge = try NativeFIDOBridge(descriptor: pair[1], processAlive: {
+            ticks += 1
+            if ticks == 2, let b = weakBridge {
+                // Trigger sleep and immediately send a second HELLO before wake.
+                DispatchQueue.global().async {
+                    b.beginSystemSleepForTesting {
+                        sleepAcked = true
+                        ackSem.signal()
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.03)
+                _ = FIDOFrame.hello(nonce2).bytes.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+            }
+            return ticks < 4
+        }, openDevice: { _, _ in
+            opens += 1
+            return device
+        })
+        weakBridge = bridge
+        try bridge.run()
+        #expect(ackSem.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(sleepAcked)
+        #expect(opens == 1)
+        #expect(device.closes == 1)
+    }
+
+    @Test("exceeding the clean acquisition burst limit returns recoverable busy instead of a fatal error")
+    func cleanBurstReturnsRecoverableBusy() throws {
+        var pair: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { Darwin.close(pair[0]) }
+        let fixedNow = ContinuousClock.now
+        var burst: [UInt8] = []
+        for i in 0..<21 {
+            let nonce = [UInt8](repeating: UInt8(i + 1), count: 16)
+            burst += FIDOFrame.hello(nonce).bytes + FIDOFrame.bye.bytes
+        }
+        try #require(burst.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) } == burst.count)
+        var ticks = 0
+        let bridge = try NativeFIDOBridge(descriptor: pair[1], processAlive: {
+            ticks += 1
+            return ticks < 4
+        }, now: { fixedNow }, openDevice: { _, _ in FIDOSimulatedDevice() })
+        #expect(throws: FIDODeviceOpenError.busy) {
+            try bridge.run()
+        }
+    }
+
+    @Test("supervisor stays alive across absence, busy contention, unplug, replug, and locks out ambiguous serials")
+    func supervisorResilienceAndAmbiguityLockout() throws {
+        final class Shared: @unchecked Sendable {
+            let lock = NSLock()
+            var status: FIDODeviceMatchStatus = .absent
+            var alive = true
+            var connects = 0
+            var openAttempts = 0
+            var peerSockets: [Int32] = []
+            var notify: (@Sendable () -> Void)?
+            let secondOpen = DispatchSemaphore(value: 0)
+            let thirdConnect = DispatchSemaphore(value: 0)
+        }
+        let shared = Shared()
+        defer {
+            shared.lock.lock()
+            let fds = shared.peerSockets
+            shared.lock.unlock()
+            for fd in fds { Darwin.close(fd) }
+        }
+
+        let selector = yubiKey.stableSelector(among: [yubiKey])!
+        let supervisor = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.alive
+            },
+            matchDevice: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.status
+            },
+            connect: {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+                    throw HelperError.io("socketpair failed")
+                }
+                shared.lock.lock()
+                shared.connects += 1
+                let count = shared.connects
+                shared.peerSockets.append(pair[0])
+                shared.lock.unlock()
+                let hello = FIDOFrame.hello(Array(0..<16)).bytes
+                _ = hello.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+                if count == 3 { shared.thirdConnect.signal() }
+                return pair[1]
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 50,
+            startWatcher: { callback in
+                shared.lock.lock()
+                shared.notify = callback
+                shared.lock.unlock()
+                return {}
+            },
+            openDevice: { _, _ in
+                shared.lock.lock()
+                shared.openAttempts += 1
+                let attempt = shared.openAttempts
+                shared.lock.unlock()
+                if attempt == 1 { throw FIDODeviceOpenError.busy }
+                if attempt == 2 { shared.secondOpen.signal() }
+                return FIDOSimulatedDevice()
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try supervisor.run() } catch { Issue.record("Supervisor should not exit: \(error)") }
+            done.signal()
+        }
+
+        // Attach key -> first open hits busy, second succeeds.
+        shared.lock.lock()
+        shared.status = .connected(yubiKey)
+        let notify = shared.notify
+        shared.lock.unlock()
+        notify?()
+        #expect(shared.secondOpen.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Rapid replug with a new registryID must close old socket and connect a 3rd time.
+        let replugged = FIDODeviceIdentity(
+            registryID: 0x999,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0220_0000
+        )
+        shared.lock.lock()
+        shared.status = .connected(replugged)
+        let notify2 = shared.notify
+        shared.lock.unlock()
+        notify2?()
+        #expect(shared.thirdConnect.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Observe duplicate serial ambiguity, then remove one twin -> must stay locked out (no 4th connect).
+        shared.lock.lock()
+        shared.status = .ambiguous
+        let notify3 = shared.notify
+        shared.lock.unlock()
+        notify3?()
+        Thread.sleep(forTimeInterval: 0.05)
+
+        shared.lock.lock()
+        shared.status = .connected(replugged)
+        let connectsBefore = shared.connects
+        let notify4 = shared.notify
+        shared.lock.unlock()
+        notify4?()
+        Thread.sleep(forTimeInterval: 0.08)
+
+        shared.lock.lock()
+        let connectsAfter = shared.connects
+        shared.alive = false
+        shared.lock.unlock()
+        #expect(connectsAfter == connectsBefore)
+
+        supervisor.stop()
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
+    }
+}

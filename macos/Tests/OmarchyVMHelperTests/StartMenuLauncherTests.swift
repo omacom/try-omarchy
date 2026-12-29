@@ -488,35 +488,50 @@ struct StartMenuLauncherTests {
         #expect(result.actionTitle == (allowed ? nil : "Open Settings"))
     }
 
-    @Test("the security key shows on-demand status, connects automatically when unplugged, and warns only on USB conflict")
+    @Test("the security key shows on-demand status, connects automatically when unplugged, and warns on conflict or ambiguity")
     func securityKey() {
         _ = NSApplication.shared
         let saved = SavedSecurityKey(
             name: "YubiKey 5C",
             selector: .serial(vendorId: 0x1050, productId: 0x0407, serial: "12345678")
         )
-        var connected = true
+        var status: FIDODeviceMatchStatus = .connected(FIDODeviceIdentity(
+            registryID: 1, name: "YubiKey 5C", isSupported: true,
+            vendorId: 0x1050, productId: 0x0407, serialNumber: "12345678", locationId: 0x0110_0000
+        ))
         var conflict = false
         let menu = makeMenu(securityKeyState: {
             SecurityKeyMenuState(
                 key: saved,
                 isEnabled: true,
-                isConnected: connected,
+                matchStatus: status,
                 hasConflictWithUSB: conflict,
                 environmentOverride: nil
             )
         })
         defer { menu.dismiss() }
         menu.prepareForPresentation(visibleFrame: nil)
-        #expect(menu.state.securityKey.compactDetailLines?.first?.contains("YubiKey 5C") == true)
+        #expect(menu.state.securityKey.compactDetailLines?.first?.contains("S/N 12345678") == true)
         #expect(menu.state.securityKey.toggleActionTitle == "Turn Off")
         #expect(menu.state.attentionCount(for: .sharing) == 0)
 
-        connected = false
+        status = .absent
         menu.prepareForPresentation(visibleFrame: nil)
         #expect(menu.state.securityKey.compactDetailLines?.last?.contains("connects automatically") == true)
         #expect(menu.state.attentionCount(for: .sharing) == 0)
 
+        status = .ambiguous
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.securityKey.warning?.contains("More than one") == true)
+        #expect(menu.state.attentionItems.map(\.kind) == [.securityKey])
+        #expect(menu.state.attentionCount(for: .sharing) == 1)
+
+        status = .unsupported
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.securityKey.warning?.contains("not supported") == true)
+        #expect(menu.state.attentionCount(for: .sharing) == 1)
+
+        status = .absent
         conflict = true
         menu.prepareForPresentation(visibleFrame: nil)
         #expect(menu.state.securityKey.warning != nil)
@@ -664,7 +679,7 @@ struct StartMenuLauncherTests {
         var resets = 0
         var shown: [String] = []
         let menu = makeMenu(
-            resetSettings: { resets += 1 },
+            resetSettings: { resets += 1; return nil },
             presentSettingsResetConfirmation: { alert, _, decide in
                 shown.append(alert.messageText)
                 #expect(alert.informativeText.contains("Video Acceleration"))
@@ -700,7 +715,7 @@ struct StartMenuLauncherTests {
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
         securityKeyState: @escaping () -> SecurityKeyMenuState = { .disabled },
         usbState: @escaping () -> USBDeviceMenuState = { .disabled },
-        resetSettings: @escaping () -> Void = {},
+        resetSettings: @escaping () -> String? = { nil },
         videoAcceleration: @escaping () -> Bool = { false },
         setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
         networkPreferences: @escaping () -> VMNetworkPreferences = { VMNetworkPreferences() },

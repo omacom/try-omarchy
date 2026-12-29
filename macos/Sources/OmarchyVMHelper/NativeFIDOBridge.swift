@@ -6,14 +6,16 @@ import IOKit.pwr_mgt
 private final class HostPowerSleepObserver: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.tryomarchy.native.fido-power")
     private let onWillSleep: (@escaping () -> Void) -> Void
+    private let onDidWake: () -> Void
     private var rootPort: io_connect_t = 0
     private var notificationPort: IONotificationPortRef?
     private var notifier: io_object_t = 0
     private let lock = NSLock()
     private var stopped = false
 
-    init(onWillSleep: @escaping (@escaping () -> Void) -> Void) {
+    init(onWillSleep: @escaping (@escaping () -> Void) -> Void, onDidWake: @escaping () -> Void) {
         self.onWillSleep = onWillSleep
+        self.onDidWake = onDidWake
         let context = Unmanaged.passUnretained(self).toOpaque()
         var port: IONotificationPortRef?
         var object: io_object_t = 0
@@ -59,9 +61,11 @@ private final class HostPowerSleepObserver: @unchecked Sendable {
 
     private func handle(messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) {
         let notificationID = Int(bitPattern: messageArgument)
-        // IOPM message codes: kIOMessageCanSystemSleep (0xe0000270), kIOMessageSystemWillSleep (0xe0000280).
+        // IOPM messages: CanSystemSleep (0x270), SystemWillSleep (0x280), WillNotSleep (0x290), HasPoweredOn (0x300).
         let canSystemSleep: natural_t = 0xe000_0270
         let systemWillSleep: natural_t = 0xe000_0280
+        let systemWillNotSleep: natural_t = 0xe000_0290
+        let systemHasPoweredOn: natural_t = 0xe000_0300
         guard rootPort != 0 else { return }
         if messageType == canSystemSleep {
             IOAllowPowerChange(rootPort, notificationID)
@@ -74,16 +78,27 @@ private final class HostPowerSleepObserver: @unchecked Sendable {
                 IOAllowPowerChange(port, notificationID)
             }
             onWillSleep(acknowledge)
+        } else if messageType == systemWillNotSleep || messageType == systemHasPoweredOn {
+            onDidWake()
         }
     }
 }
 
-private func makeWakePipe() -> (read: Int32, write: Int32) {
+private func makeWakePipe() throws -> (read: Int32, write: Int32) {
     var fds: [Int32] = [-1, -1]
-    guard Darwin.pipe(&fds) == 0 else { return (-1, -1) }
+    guard Darwin.pipe(&fds) == 0 else {
+        throw HelperError.io("cannot create FIDO wake pipe")
+    }
     for fd in fds {
-        _ = fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let fdFlags = fcntl(fd, F_GETFD)
+        let flFlags = fcntl(fd, F_GETFL)
+        guard fdFlags >= 0, flFlags >= 0,
+              fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) == 0,
+              fcntl(fd, F_SETFL, flFlags | O_NONBLOCK) == 0 else {
+            Darwin.close(fds[0])
+            Darwin.close(fds[1])
+            throw HelperError.io("cannot configure FIDO wake pipe")
+        }
     }
     return (fds[0], fds[1])
 }
@@ -113,6 +128,8 @@ final class NativeFIDOBridge: @unchecked Sendable {
     private let stateLock = NSLock()
     private var stopped = false
     private var disconnectRequested = false
+    private var hostSleeping = false
+    private var activeGeneration: UInt64 = 0
     private var pendingReports: [[UInt8]] = []
     private var pendingFailure: Error?
     private var pendingSleepWaiters: [DispatchSemaphore] = []
@@ -124,6 +141,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
     private static let lease = Duration.seconds(10)
     private static let cleanBurstWindow = Duration.seconds(5)
     private static let cleanBurstLimit = 20
+    private static let maxPendingReports = 256
 
     convenience init(targetPID: pid_t, socketPath: String, registryID: UInt64) throws {
         try self.init(targetPID: targetPID, socketPath: socketPath, selector: .registryID(registryID))
@@ -155,16 +173,22 @@ final class NativeFIDOBridge: @unchecked Sendable {
         self.now = now
         self.observeSystemSleep = observeSystemSleep
         self.openDevice = openDevice
-        let pipe = makeWakePipe()
-        self.wakeRead = pipe.read
-        self.wakeWrite = pipe.write
+        do {
+            let pipe = try makeWakePipe()
+            self.wakeRead = pipe.read
+            self.wakeWrite = pipe.write
+        } catch {
+            Darwin.close(descriptor)
+            self.descriptor = -1
+            throw error
+        }
         var noSignal: Int32 = 1
         guard fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK) == 0,
               setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             Darwin.close(descriptor)
             self.descriptor = -1
-            if wakeRead >= 0 { Darwin.close(wakeRead); wakeRead = -1 }
-            if wakeWrite >= 0 { Darwin.close(wakeWrite); wakeWrite = -1 }
+            Darwin.close(wakeRead); wakeRead = -1
+            Darwin.close(wakeWrite); wakeWrite = -1
             throw HelperError.io("cannot configure the FIDO channel")
         }
     }
@@ -179,10 +203,8 @@ final class NativeFIDOBridge: @unchecked Sendable {
         stateLock.lock()
         stopped = true
         let writeFD = wakeWrite
-        let waiters = pendingSleepWaiters
-        pendingSleepWaiters.removeAll()
         stateLock.unlock()
-        for waiter in waiters { waiter.signal() }
+        // Wait for run()'s defer to close the physical device before signaling sleep waiters.
         signalWakePipe(writeFD)
     }
 
@@ -194,22 +216,51 @@ final class NativeFIDOBridge: @unchecked Sendable {
         signalWakePipe(writeFD)
     }
 
+    /// Exposed for sleep/wake unit tests without registering an IOPM power domain.
+    func beginSystemSleepForTesting(acknowledge: @escaping () -> Void) {
+        requestSleepRelease(acknowledge: acknowledge)
+    }
+
+    func endSystemSleepForTesting() {
+        handleSystemWake()
+    }
+
     private var hasStopped: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return stopped
     }
 
-    private func enqueueReport(_ report: [UInt8]) {
+    private var isHostSleeping: Bool {
         stateLock.lock()
-        pendingReports.append(report)
+        defer { stateLock.unlock() }
+        return hostSleeping
+    }
+
+    private func enqueueReport(_ report: [UInt8], generation: UInt64) {
+        stateLock.lock()
+        guard generation == activeGeneration else {
+            stateLock.unlock()
+            return
+        }
+        if pendingReports.count >= Self.maxPendingReports {
+            if pendingFailure == nil {
+                pendingFailure = HelperError.io("FIDO peer is not draining its reports")
+            }
+        } else {
+            pendingReports.append(report)
+        }
         let writeFD = wakeWrite
         stateLock.unlock()
         signalWakePipe(writeFD)
     }
 
-    private func enqueueFailure(_ error: Error) {
+    private func enqueueFailure(_ error: Error, generation: UInt64) {
         stateLock.lock()
+        guard generation == activeGeneration else {
+            stateLock.unlock()
+            return
+        }
         if pendingFailure == nil { pendingFailure = error }
         let writeFD = wakeWrite
         stateLock.unlock()
@@ -219,7 +270,8 @@ final class NativeFIDOBridge: @unchecked Sendable {
     private func requestSleepRelease(acknowledge: @escaping () -> Void) {
         let semaphore = DispatchSemaphore(value: 0)
         stateLock.lock()
-        if stopped {
+        hostSleeping = true
+        if stopped && descriptor < 0 {
             stateLock.unlock()
             acknowledge()
             return
@@ -228,8 +280,16 @@ final class NativeFIDOBridge: @unchecked Sendable {
         let writeFD = wakeWrite
         stateLock.unlock()
         signalWakePipe(writeFD)
-        _ = semaphore.wait(timeout: .now() + .milliseconds(500))
+        _ = semaphore.wait(timeout: .now() + .seconds(2))
         acknowledge()
+    }
+
+    private func handleSystemWake() {
+        stateLock.lock()
+        hostSleeping = false
+        let writeFD = wakeWrite
+        stateLock.unlock()
+        signalWakePipe(writeFD)
     }
 
     private enum InboxOutcome {
@@ -241,6 +301,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
         drainWakePipe(wakeRead)
         stateLock.lock()
         let shouldDisconnect = disconnectRequested
+        let sleeping = hostSleeping
         let sleepWaiters = pendingSleepWaiters
         pendingSleepWaiters.removeAll()
         let reports = pendingReports
@@ -249,10 +310,12 @@ final class NativeFIDOBridge: @unchecked Sendable {
         pendingFailure = nil
         stateLock.unlock()
 
-        if !sleepWaiters.isEmpty {
+        if sleeping || !sleepWaiters.isEmpty {
             release("the Mac is going to sleep", notifyGuest: true)
             flushOutputNonBlocking()
             for waiter in sleepWaiters { waiter.signal() }
+            if shouldDisconnect { return .disconnect }
+            return .keepRunning
         }
         if shouldDisconnect {
             return .disconnect
@@ -268,6 +331,12 @@ final class NativeFIDOBridge: @unchecked Sendable {
         return .keepRunning
     }
 
+    private func checkLeaseExpiry() {
+        if let leaseDeadline, now() >= leaseDeadline {
+            release("the guest stopped renewing its lease", notifyGuest: true)
+        }
+    }
+
     private func flushOutputNonBlocking() {
         while !output.bytes.isEmpty, descriptor >= 0 {
             let count = output.bytes.withUnsafeBytes { Darwin.send(descriptor, $0.baseAddress, $0.count, 0) }
@@ -281,14 +350,23 @@ final class NativeFIDOBridge: @unchecked Sendable {
 
     func run() throws {
         let sleepObserver: HostPowerSleepObserver? = observeSystemSleep
-            ? HostPowerSleepObserver { [weak self] acknowledge in
-                guard let self else { acknowledge(); return }
-                self.requestSleepRelease(acknowledge: acknowledge)
-            }
+            ? HostPowerSleepObserver(
+                onWillSleep: { [weak self] acknowledge in
+                    guard let self else { acknowledge(); return }
+                    self.requestSleepRelease(acknowledge: acknowledge)
+                },
+                onDidWake: { [weak self] in
+                    self?.handleSystemWake()
+                }
+            )
             : nil
         defer {
-            sleepObserver?.stop()
             let negotiated = session != nil
+            stateLock.lock()
+            activeGeneration &+= 1
+            pendingReports.removeAll()
+            pendingFailure = nil
+            stateLock.unlock()
             session?.close()
             session = nil
             leaseDeadline = nil
@@ -296,42 +374,45 @@ final class NativeFIDOBridge: @unchecked Sendable {
                 let goodbye = FIDOFrame.bye.bytes
                 _ = goodbye.withUnsafeBytes { Darwin.send(descriptor, $0.baseAddress, $0.count, 0) }
             }
+            if descriptor >= 0 {
+                Darwin.close(descriptor)
+                descriptor = -1
+            }
+            // Release sleep waiters after the physical key is closed, then stop the observer.
             stateLock.lock()
             let waiters = pendingSleepWaiters
             pendingSleepWaiters.removeAll()
             stateLock.unlock()
             for waiter in waiters { waiter.signal() }
-            if descriptor >= 0 {
-                Darwin.close(descriptor)
-                descriptor = -1
-            }
+            sleepObserver?.stop()
         }
         var reader = FIDOFrameReader()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while !hasStopped, processAlive() {
             if case .disconnect = try drainInbox() { return }
-            if let leaseDeadline, now() >= leaseDeadline {
-                release("the guest stopped renewing its lease", notifyGuest: true)
-            }
+            checkLeaseExpiry()
             var events = [
                 pollfd(fd: descriptor, events: Int16(POLLIN | (output.bytes.isEmpty ? 0 : POLLOUT)), revents: 0),
                 pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0),
             ]
-            let count: nfds_t = wakeRead >= 0 ? 2 : 1
-            let result = Darwin.poll(&events, count, 200)
+            let result = Darwin.poll(&events, 2, 200)
             if result < 0 {
                 if errno == EINTR { continue }
                 throw HelperError.io("cannot poll the FIDO channel")
             }
-            if count == 2, events[1].revents & Int16(POLLIN) != 0 {
+            if events[1].revents & Int16(POLLIN) != 0 {
                 if case .disconnect = try drainInbox() { return }
             }
+            checkLeaseExpiry()
             if events[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return }
             if events[0].revents & Int16(POLLIN) != 0 {
                 let readCount = Darwin.read(descriptor, &chunk, chunk.count)
                 if readCount == 0 { try reader.finish(); return }
                 if readCount > 0 {
                     for frame in try reader.feed(Array(chunk[0..<readCount])) {
+                        if hasStopped { return }
+                        if case .disconnect = try drainInbox() { return }
+                        checkLeaseExpiry()
                         try receive(frame)
                         if case .disconnect = try drainInbox() { return }
                     }
@@ -351,6 +432,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
 
     private func receive(_ frame: FIDOFrame) throws {
         if case .hello = frame {
+            guard !hasStopped, !isHostSleeping else { return }
             try negotiate(frame)
             return
         }
@@ -378,16 +460,22 @@ final class NativeFIDOBridge: @unchecked Sendable {
         } else {
             cleanNegotiations.removeAll { instant >= $0.advanced(by: Self.cleanBurstWindow) }
             guard cleanNegotiations.count < Self.cleanBurstLimit else {
-                throw HelperError.io("FIDO guest is acquiring the key too quickly")
+                throw FIDODeviceOpenError.busy
             }
             cleanNegotiations.append(instant)
         }
+        stateLock.lock()
+        activeGeneration &+= 1
+        let generation = activeGeneration
+        pendingReports.removeAll()
+        pendingFailure = nil
+        stateLock.unlock()
         let next = FIDOForwardingSession { [weak self] in
             guard let self else { throw HelperError.io("FIDO bridge stopped") }
             return try self.openDevice({ [weak self] report in
-                self?.enqueueReport(report)
+                self?.enqueueReport(report, generation: generation)
             }, { [weak self] in
-                self?.enqueueFailure(FIDODeviceOpenError.absent)
+                self?.enqueueFailure(FIDODeviceOpenError.absent, generation: generation)
             })
         }
         session = next
@@ -395,6 +483,13 @@ final class NativeFIDOBridge: @unchecked Sendable {
         do {
             if let response = try next.receive(hello) { try output.append(response) }
         } catch {
+            stateLock.lock()
+            if activeGeneration == generation {
+                activeGeneration &+= 1
+                pendingReports.removeAll()
+                pendingFailure = nil
+            }
+            stateLock.unlock()
             session = nil
             leaseDeadline = nil
             throw error
@@ -405,12 +500,14 @@ final class NativeFIDOBridge: @unchecked Sendable {
 
     private func release(_ reason: String, notifyGuest: Bool) {
         guard let session else { return }
+        stateLock.lock()
+        activeGeneration &+= 1
+        pendingReports.removeAll()
+        pendingFailure = nil
+        stateLock.unlock()
         session.close()
         self.session = nil
         leaseDeadline = nil
-        stateLock.lock()
-        pendingReports.removeAll()
-        stateLock.unlock()
         if notifyGuest { try? output.append(.bye) }
         fputs("[fido-bridge] Released the FIDO interface: \(reason).\n", stderr)
     }
@@ -419,17 +516,21 @@ final class NativeFIDOBridge: @unchecked Sendable {
 final class NativeFIDOSupervisor: @unchecked Sendable {
     typealias WatcherStarter = (@escaping @Sendable () -> Void) -> () -> Void
 
+    private let selector: FIDODeviceSelector
     private let processAlive: () -> Bool
-    private let isPresent: () -> Bool
+    private let matchDevice: () -> FIDODeviceMatchStatus
     private let connect: () throws -> Int32
     private let openDevice: NativeFIDOBridge.DeviceOpener
     private let now: () -> ContinuousClock.Instant
     private let observeSystemSleep: Bool
     private let startWatcher: WatcherStarter
     private let busyBackoffMilliseconds: Int32
+    private let absentPollMilliseconds: Int32
     private let lock = NSLock()
     private var stopped = false
     private var activeBridge: NativeFIDOBridge?
+    private var activeRegistryID: UInt64?
+    private var ambiguousSerialObserved = false
     private var wakeRead: Int32
     private var wakeWrite: Int32
 
@@ -439,9 +540,10 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
               identity.isQEMUSystemProcess else {
             throw HelperError.io("FIDO forwarding needs a normal Mac user and a QEMU system process")
         }
-        self.init(
+        try self.init(
+            selector: selector,
             processAlive: { identity.isStillRunning },
-            isPresent: { HostFIDODevices.isPresent(selector: selector) },
+            matchDevice: { HostFIDODevices.match(selector: selector) },
             connect: { try NativeBridgeSocket.connectSecure(path: socketPath, label: "FIDO bridge") },
             observeSystemSleep: true,
             startWatcher: { onChange in
@@ -455,24 +557,28 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
     }
 
     init(
+        selector: FIDODeviceSelector,
         processAlive: @escaping () -> Bool,
-        isPresent: @escaping () -> Bool,
+        matchDevice: @escaping () -> FIDODeviceMatchStatus,
         connect: @escaping () throws -> Int32,
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
         observeSystemSleep: Bool = false,
         busyBackoffMilliseconds: Int32 = 1000,
+        absentPollMilliseconds: Int32 = 2000,
         startWatcher: @escaping WatcherStarter = { _ in {} },
         openDevice: @escaping NativeFIDOBridge.DeviceOpener
-    ) {
+    ) throws {
+        self.selector = selector
         self.processAlive = processAlive
-        self.isPresent = isPresent
+        self.matchDevice = matchDevice
         self.connect = connect
         self.now = now
         self.observeSystemSleep = observeSystemSleep
         self.busyBackoffMilliseconds = busyBackoffMilliseconds
+        self.absentPollMilliseconds = absentPollMilliseconds
         self.startWatcher = startWatcher
         self.openDevice = openDevice
-        let pipe = makeWakePipe()
+        let pipe = try makeWakePipe()
         self.wakeRead = pipe.read
         self.wakeWrite = pipe.write
     }
@@ -498,22 +604,44 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         return stopped
     }
 
+    private func evaluatePresence() -> FIDODeviceMatchStatus {
+        let status = matchDevice()
+        lock.lock()
+        if case .ambiguous = status, selector.isSerialSelector {
+            ambiguousSerialObserved = true
+        }
+        let invalidated = ambiguousSerialObserved
+        lock.unlock()
+        if invalidated { return .ambiguous }
+        return status
+    }
+
     func run() throws {
         let stopWatcher = startWatcher { [weak self] in
             self?.handlePresenceChange()
         }
         defer { stopWatcher() }
-        var loggedWaiting = false
+        var loggedState: String?
         while !hasStopped, processAlive() {
-            guard isPresent() else {
-                if !loggedWaiting {
-                    fputs("[fido-bridge] Waiting for the selected FIDO security key.\n", stderr)
-                    loggedWaiting = true
+            let status = evaluatePresence()
+            guard case .connected(let matched) = status else {
+                let message: String
+                switch status {
+                case .ambiguous:
+                    message = "[fido-bridge] Multiple keys share the saved serial; refusing automatic forwarding until reselected.\n"
+                case .unsupported:
+                    message = "[fido-bridge] Selected FIDO interface has an unsupported report layout.\n"
+                case .absent, .connected:
+                    message = "[fido-bridge] Waiting for the selected FIDO security key.\n"
                 }
-                waitInterruptibly(milliseconds: 200, wakeOnPresent: true)
+                if loggedState != message {
+                    fputs(message, stderr)
+                    loggedState = message
+                }
+                waitInterruptibly(milliseconds: absentPollMilliseconds, wakeOnPresent: true)
                 continue
             }
-            loggedWaiting = false
+            loggedState = nil
             let descriptor: Int32
             do {
                 descriptor = try connect()
@@ -530,22 +658,30 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
             )
             lock.lock()
             let alreadyStopped = stopped
-            if !alreadyStopped { activeBridge = bridge }
+            if !alreadyStopped {
+                activeBridge = bridge
+                activeRegistryID = matched.registryID
+            }
             lock.unlock()
             if alreadyStopped {
                 bridge.stop()
                 return
             }
-            // Re-check after installing activeBridge so a removal right before this point isn't missed.
-            if !isPresent() { bridge.disconnectForRemoval() }
+            // Re-check after installing activeBridge so a removal or rapid replug isn't missed.
+            if evaluatePresence().connectedDevice?.registryID != matched.registryID {
+                bridge.disconnectForRemoval()
+            }
             defer {
                 lock.lock()
-                if activeBridge === bridge { activeBridge = nil }
+                if activeBridge === bridge {
+                    activeBridge = nil
+                    activeRegistryID = nil
+                }
                 lock.unlock()
             }
             do {
                 try bridge.run()
-                if !hasStopped, processAlive(), isPresent() {
+                if !hasStopped, processAlive(), evaluatePresence().connectedDevice != nil {
                     waitInterruptibly(milliseconds: 200, wakeOnPresent: false)
                 }
             } catch FIDODeviceOpenError.busy {
@@ -554,6 +690,11 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
             } catch FIDODeviceOpenError.absent {
                 fputs("[fido-bridge] Selected FIDO key was disconnected; waiting for it to return.\n", stderr)
                 waitInterruptibly(milliseconds: 200, wakeOnPresent: true)
+            } catch FIDODeviceOpenError.ambiguous {
+                lock.lock()
+                if selector.isSerialSelector { ambiguousSerialObserved = true }
+                lock.unlock()
+                waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
             } catch FIDODeviceOpenError.unsupported {
                 fputs("[fido-bridge] Selected FIDO interface has an unsupported report layout.\n", stderr)
                 waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
@@ -562,18 +703,22 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
     }
 
     private func handlePresenceChange() {
+        let status = evaluatePresence()
         lock.lock()
         let bridge = activeBridge
+        let expectedID = activeRegistryID
         let writeFD = wakeWrite
         lock.unlock()
-        if let bridge, !isPresent() {
-            bridge.disconnectForRemoval()
+        if let bridge {
+            if status.connectedDevice?.registryID != expectedID {
+                bridge.disconnectForRemoval()
+            }
         }
         signalWakePipe(writeFD)
     }
 
     private func waitInterruptibly(milliseconds: Int32, wakeOnPresent: Bool) {
-        guard milliseconds > 0, wakeRead >= 0 else { return }
+        guard milliseconds > 0 else { return }
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(milliseconds)))
         while !hasStopped, processAlive() {
             let remaining = ContinuousClock.now.duration(to: deadline)
@@ -583,7 +728,8 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
             let result = Darwin.poll(&event, 1, min(remainingMs, 200))
             if result > 0, event.revents & Int16(POLLIN) != 0 {
                 drainWakePipe(wakeRead)
-                if hasStopped || (wakeOnPresent && isPresent()) { return }
+                if hasStopped { return }
+                if wakeOnPresent, evaluatePresence().connectedDevice != nil { return }
             }
         }
     }

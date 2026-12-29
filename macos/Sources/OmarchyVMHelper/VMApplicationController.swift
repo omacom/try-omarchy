@@ -529,10 +529,15 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
 
     /// Every launcher setting returns to its default. Which VM is selected,
     /// the VM itself, and permission choices stay.
-    private func resetSettings() {
+    private func resetSettings() -> String? {
+        var failure: String?
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
-        try? securityKeyStore.save(.disabled)
+        do {
+            try securityKeyStore.save(.disabled)
+        } catch {
+            failure = error.localizedDescription
+        }
         usbDeviceStore.save(.disabled)
         try? portForwardingStore.save([])
         try? networkStore.save(VMNetworkPreferences())
@@ -543,6 +548,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         if let root = startupPreferenceRoot() {
             try? startupPreferenceStore.save(false, storageRoot: root)
         }
+        return failure
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -654,8 +660,8 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         )
         let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
-            preference: securityKeyStore.load(),
-            connected: HostFIDODevices.connected(),
+            // Disposable sessions never inherit the persistent VM's security-key authorization.
+            preference: isDisposable ? .disabled : securityKeyStore.load(),
             usbDevice: usb.device
         )
         let forwarding = PortForwardLaunchConfiguration.make(
@@ -801,10 +807,15 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     }
 
     private func securityKeyMenuState() -> SecurityKeyMenuState {
-        SecurityKeyMenuState.make(
-            preference: securityKeyStore.load(),
+        let resolvedUSB = USBPassthroughLaunchConfiguration.make(
+            baseEnvironment: baseEnvironment,
+            preference: usbDeviceStore.load(),
+            connected: HostUSBDevices.connected()
+        ).device
+        return SecurityKeyMenuState.make(
+            preference: isDisposable ? .disabled : securityKeyStore.load(),
             connected: HostFIDODevices.connected(),
-            usbDevice: usbDeviceStore.load().activeDevice,
+            usbDevice: resolvedUSB,
             environment: baseEnvironment
         )
     }
