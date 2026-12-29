@@ -223,7 +223,7 @@ echo '{"event":"exited","status":0}'
 
 def trial(ms):
     return {"check": 42, "wall_ns": ms * 1000000, "cpu_ns": ms * 500000, "frames_ns": [],
-            "host": {"cpu_ms": ms, "gpu_ms": None, "footprint_mib_by_process": {"worker": 12}}}
+            "host": {"seconds": 1, "cpu_ms": ms, "gpu_ms": None, "footprint_mib_by_process": {"worker": 12}}}
 
 
 def run_fixture():
@@ -324,6 +324,14 @@ class ReportTests(unittest.TestCase):
     def test_compare_refuses_corrupt_samples(self):
         baseline = run_fixture()
         current = deepcopy(baseline)
+        current["try"]["cpu"]["trials"][0]["host"]["seconds"] = 0.001
+        with self.assertRaisesRegex(ValueError, "host interval"):
+            report.compare(baseline, current)
+        current = deepcopy(baseline)
+        current["after"]["draw"]["detail"] = "another GPU"
+        with self.assertRaisesRegex(ValueError, "native backend"):
+            report.compare(baseline, current)
+        current = deepcopy(baseline)
         current["try_idle"]["intervals"].pop()
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             report.compare(baseline, current)
@@ -350,6 +358,8 @@ class ReportTests(unittest.TestCase):
             for path, run in zip(paths, (first, second)):
                 path.write_text(json.dumps(run))
             text = subprocess.check_output([sys.executable, vm.HERE / "run.py", "--combine", *paths], text=True)
+            self.assertIn("Mac unlocked, display awake", text)
+            self.assertIn("windowed, 1920×1080", text)
             self.assertIn("6 Try trials and 12 native trials", text)
             self.assertIn("| 11.00 | 32.50 | 2.95× | 1.83–4.40× | 2/2 |", text)
         with self.assertRaisesRegex(ValueError, "duplicate"):

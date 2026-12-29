@@ -184,6 +184,8 @@ def validate_trial(case, trial):
             0 < wall <= 30e9 and 0 <= cpu <= 30e9 * 128 and 0 <= check < 2**64 and
             all(n > 0 for n in frames) and (not frames or sum(frames) == wall)):
         raise ValueError(f"Invalid {case} timing")
+    if "host" in trial and not 0 < wall / 1e9 <= trial["host"]["seconds"] + 0.001:
+        raise ValueError(f"{case} took longer than the host interval")
     return trial
 
 
@@ -231,7 +233,7 @@ def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
                     raise ValueError(f"{case} changed its result between trials")
                 expected = trial["check"]
                 if n >= 2:
-                    trials.append({**trial, "host": interval})
+                    trials.append(validate_trial(case, {**trial, "host": interval}))
             worker.stdin.close()
             if worker.wait(timeout=30):
                 raise RuntimeError(f"{case} verification failed")

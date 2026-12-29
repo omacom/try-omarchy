@@ -116,6 +116,8 @@ def summarize(run):
         if window and run["fullscreen"] and (window["frame_points"] != window["display_points"] or
                                              window["display_pixels"] != first["display"][:2]):
             raise ValueError("Full-screen measurements do not match the display")
+        if run["fullscreen"] and run["try_idle"]["mac_locked"]:
+            raise ValueError("Full-screen run on a locked Mac")
     for key in windows:
         samples = run[key]["intervals"]
         if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
@@ -127,6 +129,8 @@ def summarize(run):
         native = SHARED.get(case, case)
         phases = [run["before"][native]["trials"]]
         if "try" in run:
+            if run["before"][native]["detail"] != run["after"][native]["detail"]:
+                raise ValueError(f"{native} native backend changed between phases")
             phases.extend([run["after"][native]["trials"], run["try"][case]["trials"]])
         if (any(len(phase) != run["trials"] for phase in phases) or
                 len({validate_trial(case, trial)["check"] for phase in phases for trial in phase}) != 1):
@@ -173,16 +177,28 @@ def drift_warning(work):
         "| Work | macOS before / after ms | Try ÷ before | Try ÷ after |", "| --- | ---: | ---: | ---: |", *rows])
 
 
+def host_description(run):
+    host = run["host"]
+    locked = {True: "Mac locked", False: "Mac unlocked", None: "Mac lock state unknown"}[run["mac_idle"]["mac_locked"]]
+    display = {True: "display asleep", False: "display awake", None: "display state unknown"}[run["mac_idle"].get("display_asleep")]
+    return (f'{host["chip"]}, {host["cpus"]} cores, {host["memory_mib"] / 1024:g} GiB, macOS {host["macos"]}. '
+            f"{locked}, {display}.")
+
+
+def guest_description(run):
+    guest = run["try_idle"]["guest_start"]
+    w, h, scale, hz = guest["display"]
+    mode = "full screen" if run["fullscreen"] else "windowed"
+    return (f'Try {run["app"]}, Omarchy {guest["omarchy"]}, package {guest["package"]}, Linux {guest["kernel"]}.\n'
+            f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, scale {scale}.')
+
+
 def markdown(run):
     summary = run["summary"]
     idle, work = summary["idle"], summary["work"]
     host = run["host"]
-    locked = {True: "Mac locked", False: "Mac unlocked", None: "Mac lock state unknown"}[run["mac_idle"]["mac_locked"]]
-    display = {True: "display asleep", False: "display awake", None: "display state unknown"}[run["mac_idle"].get("display_asleep")]
     lines = [
-        "# Try Omarchy benchmark", "",
-        f'{host["chip"]}, {host["cpus"]} cores, {host["memory_mib"] / 1024:g} GiB, macOS {host["macos"]}.',
-        f"{locked}, {display}.",
+        "# Try Omarchy benchmark", "", host_description(run),
         f'{run["trials"]} timed trials per phase after two warmups. Idle windows last {run["idle_seconds"]} s.', "",
     ]
     if run["trials"] < 5 or run["idle_seconds"] < 30:
@@ -197,12 +213,8 @@ def markdown(run):
             lines.append(f'| {label} | {n["median_ms"]:.2f} | {n["p95_ms"]:.2f} |')
         return "\n".join(lines) + "\n"
 
-    guest = run["try_idle"]["guest_start"]
-    w, h, scale, hz = guest["display"]
-    mode = "full screen" if run["fullscreen"] else "windowed"
     lines += [
-        f'Try {run["app"]}, Omarchy {guest["omarchy"]}, package {guest["package"]}, Linux {guest["kernel"]}.',
-        f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, scale {scale}.',
+        guest_description(run),
         f'Second boot reached the desktop probe in {run["boot_seconds"]:.1f} s. Each Try idle window follows {run["settle_seconds"]} s of settling.', "",
         "## Idle cost on the Mac", "",
         "| Window | Mac CPU % | Mac GPU % | Try CPU % of one core | Try footprint MiB | QEMU GPU ms/s |",
@@ -361,10 +373,10 @@ def combined_markdown(runs):
     result = combine(runs)
     count = len(runs)
     trials = count * runs[0]["trials"]
-    mode = "full screen" if runs[0]["fullscreen"] else "windowed"
     lines = [
-        "# Repeated Try Omarchy measurements", "",
-        f"{count} runs, {mode}. Each case pools {trials} Try trials and {2 * trials} native trials.", "",
+        "# Repeated Try Omarchy measurements", "", host_description(runs[0]), guest_description(runs[0]), "",
+        f'{count} runs with {runs[0]["idle_seconds"]} s idle windows after {runs[0]["settle_seconds"]} s of settling. '
+        f"Each case pools {trials} Try trials and {2 * trials} native trials.", "",
         "| Window | CPU % of one core | Footprint MiB | QEMU GPU ms/s |", "| --- | ---: | ---: | ---: |",
     ]
     for phase, label in (("try_idle", "Idle"), ("try_after", "After work")):
