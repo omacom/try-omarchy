@@ -178,6 +178,7 @@ def trial(ms):
 def run_fixture():
     run = {
         "format": 1, "trials": 3, "workload_sha256": "a" * 64, "factory_sha256": "b" * 64,
+        "started_utc": "2026-01-01T10:00:00+00:00",
         "app": "dev", "boot_seconds": 9, "fullscreen": False, "idle_seconds": 5, "settle_seconds": 10,
         "host": {"cpus": 8, "chip": "Test", "macos": "15", "memory_mib": 16384, "compiler": "clang"},
     }
@@ -280,6 +281,25 @@ class ReportTests(unittest.TestCase):
                 sample["check"] += 1
         with self.assertRaisesRegex(ValueError, "different results"):
             report.compare(baseline, current)
+
+    def test_combine_pools_raw_trials_and_brackets_each_session_separately(self):
+        first = run_fixture()
+        second = run_fixture()
+        second["started_utc"] = "2026-01-01T11:00:00+00:00"
+        for sample in second["try"]["cpu"]["trials"]:
+            sample["wall_ns"] *= 2
+        with tempfile.TemporaryDirectory() as scratch:
+            paths = [Path(scratch) / name for name in ("first.json", "second.json")]
+            for path, run in zip(paths, (first, second)):
+                path.write_text(json.dumps(run))
+            text = subprocess.check_output([sys.executable, vm.HERE / "run.py", "--combine", *paths], text=True)
+            self.assertIn("6 Try trials and 12 native trials", text)
+            self.assertIn("| 11.00 | 32.50 | 2.95× | 1.83–4.40× | 2/2 |", text)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            report.combine([first, first])
+        second["fullscreen"] = True
+        with self.assertRaisesRegex(ValueError, "fullscreen"):
+            report.combine([first, second])
 
     def test_conditions_must_stay_stable_within_a_run(self):
         run = run_fixture()

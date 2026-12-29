@@ -16,11 +16,14 @@ make benchmark BENCHMARK_ARGS="--quick"
 make benchmark BENCHMARK_ARGS="--fullscreen --trials 20 --seconds 120"
 make benchmark BENCHMARK_ARGS="--native-only"
 make benchmark BENCHMARK_ARGS="--compare before/results.json after/results.json"
+make benchmark BENCHMARK_ARGS="--combine run-1/results.json run-2/results.json run-3/results.json"
 ```
 
 The default run takes about ten minutes. Read `results.md` in the new `dist/benchmarks/<UTC>/` directory. `results.json` keeps every timed trial, frame, one-second sample, version and workload digest. Use `--out DIR` for a new directory or `--app PATH` for another development build. `--quick` checks the setup with three trials and five-second windows. Use the full run for decisions.
 
 To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources.
+
+For a baseline, repeat the full run on the same Mac. `--combine` pools the raw trials and idle samples. It refuses duplicate runs and mismatched settings. The observed range takes each run’s Try median divided by each of its two native medians, then shows the smallest and largest ratio across runs. It describes variation on this Mac. It does not estimate a confidence interval for other Macs.
 
 The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loopback SSH port. The app's run mode starts QEMU and the Mac bridges with default resources and a single window. The first boot provisions the desktop and builds the worker with tools in the image. No package install is needed. The VM and its test key are removed on exit.
 

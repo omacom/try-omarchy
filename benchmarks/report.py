@@ -32,28 +32,14 @@ def complete(values, function):
     return None if None in values else function(values)
 
 
-def idle_summary(window):
-    intervals = window["intervals"]
+def process_summary(intervals):
     seconds = sum(i["seconds"] for i in intervals)
 
     def rate(key):
         return sum(i[key] for i in intervals) / seconds
 
-    result = {
-        "system_cpu_percent": complete([i["system_cpu_percent"] for i in intervals], mean),
-        "system_gpu_percent": complete([i["system_gpu_percent"] for i in intervals], mean),
-    }
-    if "guest_start" not in window:
-        return result
-    first, last = window["guest_start"], window["guest_end"]
-    ticks = [b - a for a, b in zip(first["ticks"], last["ticks"])]
-    if min(ticks) < 0 or sum(ticks) == 0:
-        raise ValueError("Invalid guest CPU counters")
     cpu = [i["cpu_ms"] / i["seconds"] / 10 for i in intervals]
-    result.update({
-        "guest_cpu_percent": 100 * (1 - (ticks[3] + ticks[4]) / sum(ticks)),
-        "guest_used_mib": last["used_mib"],
-        "guest_swap_mib": last["swap_mib"],
+    result = {
         "cpu_one_core_percent": rate("cpu_ms") / 10,
         "cpu_median_percent": median(cpu),
         "cpu_p95_percent": percentile(cpu, 0.95),
@@ -65,10 +51,30 @@ def idle_summary(window):
         "footprint_mib_by_process": {
             name: median(i["footprint_mib_by_process"][name] for i in intervals)
             for name in intervals[0]["footprint_mib_by_process"]},
-    })
+    }
     for name in ("disk_read_bytes", "disk_written_bytes", "interrupt_wakeups", "package_idle_wakeups", "pageins"):
         result[name + "_per_s"] = rate(name)
     return result
+
+
+def idle_summary(window):
+    intervals = window["intervals"]
+    result = {
+        "system_cpu_percent": complete([i["system_cpu_percent"] for i in intervals], mean),
+        "system_gpu_percent": complete([i["system_gpu_percent"] for i in intervals], mean),
+    }
+    if "guest_start" not in window:
+        return result
+    first, last = window["guest_start"], window["guest_end"]
+    ticks = [b - a for a, b in zip(first["ticks"], last["ticks"])]
+    if min(ticks) < 0 or sum(ticks) == 0:
+        raise ValueError("Invalid guest CPU counters")
+    return {
+        **result, **process_summary(intervals),
+        "guest_cpu_percent": 100 * (1 - (ticks[3] + ticks[4]) / sum(ticks)),
+        "guest_used_mib": last["used_mib"],
+        "guest_swap_mib": last["swap_mib"],
+    }
 
 
 def distribution(trials):
@@ -252,18 +258,13 @@ def markdown(run):
     return "\n".join(lines) + "\n"
 
 
-def compare(before, after):
+def differences_between(before, after):
     if any(not isinstance(run, dict) or run.get("format") != 1 or "try" not in run for run in (before, after)):
         raise ValueError("expected two complete format 1 VM runs")
     if before["workload_sha256"] != after["workload_sha256"]:
         raise ValueError("the worker sources differ")
-    old, new = summarize(before), summarize(after)
     if any(before["try"][k]["trials"][0]["check"] != after["try"][k]["trials"][0]["check"] for k in CASES):
         raise ValueError("the two runs produced different results")
-    lines = ["# Change from the first run to the second", ""]
-    for name, result in (("First", old), ("Second", new)):
-        if warning := drift_warning(result["work"]):
-            lines += [f"{name} run. {warning}", ""]
     differences = []
     for group, fields in (("host", ("chip", "cpus", "memory_mib", "macos", "compiler")),
                           ("guest", GUEST_SETTINGS)):
@@ -279,6 +280,16 @@ def compare(before, after):
         differences.append("Mac lock state")
     if before["try_idle"].get("display_asleep") != after["try_idle"].get("display_asleep"):
         differences.append("display sleep")
+    return differences
+
+
+def compare(before, after):
+    differences = differences_between(before, after)
+    old, new = summarize(before), summarize(after)
+    lines = ["# Change from the first run to the second", ""]
+    for name, result in (("First", old), ("Second", new)):
+        if warning := drift_warning(result["work"]):
+            lines += [f"{name} run. {warning}", ""]
     if differences:
         lines += ["Conditions changed between runs (" + ", ".join(differences) + ").", ""]
     lines += ["| Idle metric | Before | After | After − before |", "| --- | ---: | ---: | ---: |"]
@@ -301,4 +312,58 @@ def compare(before, after):
         native = 100 * (b["native"]["median_ms"] / a["native"]["median_ms"] - 1)
         guest = 100 * (b["try"]["median_ms"] / a["try"]["median_ms"] - 1)
         lines.append(f'| {LABELS[key]} | {native:+.1f}% | {guest:+.1f}% | {a["time_ratio"]:.2f}× | {b["time_ratio"]:.2f}× |')
+    return "\n".join(lines)
+
+
+def combine(runs):
+    if len(runs) < 2:
+        raise ValueError("expected at least two VM runs")
+    for run in runs[1:]:
+        differences = differences_between(runs[0], run)
+        if differences:
+            raise ValueError("cannot pool different conditions (" + ", ".join(differences) + ")")
+    if len({r["started_utc"] for r in runs}) != len(runs):
+        raise ValueError("duplicate benchmark run")
+
+    summaries = [summarize(r) for r in runs]
+    idle = {key: process_summary([s for r in runs for s in r[key]["intervals"]])
+            for key in ("try_idle", "try_after")}
+    work = {}
+    for key in CASES:
+        case = "files" if key == "shared" else key
+        native = distribution([t for r in runs for phase in ("before", "after") for t in r[phase][case]["trials"]])
+        guest = distribution([t for r in runs for t in r["try"][key]["trials"]])
+        sessions = [s["work"][key] for s in summaries]
+        ratios = [s["try"]["median_ms"] / s[phase] for s in sessions for phase in ("before_ms", "after_ms")]
+        work[key] = {
+            "native": native, "try": guest, "time_ratio": guest["median_ms"] / native["median_ms"],
+            "min_ratio": min(ratios), "max_ratio": max(ratios),
+            "drift_count": sum(abs(s["drift_percent"]) > 10 for s in sessions),
+        }
+    return {"idle": idle, "work": work}
+
+
+def combined_markdown(runs):
+    result = combine(runs)
+    count = len(runs)
+    trials = count * runs[0]["trials"]
+    mode = "full screen" if runs[0]["fullscreen"] else "windowed"
+    lines = [
+        "# Repeated Try Omarchy measurements", "",
+        f"{count} runs, {mode}. Each case pools {trials} Try trials and {2 * trials} native trials.", "",
+        "| Window | CPU % of one core | Footprint MiB | QEMU GPU ms/s |", "| --- | ---: | ---: | ---: |",
+    ]
+    for phase, label in (("try_idle", "Idle"), ("try_after", "After work")):
+        idle = result["idle"][phase]
+        lines.append(f'| {label} | {idle["cpu_one_core_percent"]:.2f} | {idle["footprint_mib"]:.2f} '
+                     f'| {number(idle["gpu_ms_per_s"])} |')
+    lines += [
+        "", "The ratio divides the pooled medians. The range uses each run’s Try median against its own earlier and later "
+        "native medians. Drift counts runs where those native medians differed by over 10%.", "",
+        "| Work | macOS ms | Try ms | Ratio | Observed range | Drift |", "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for key, entry in result["work"].items():
+        lines.append(f'| {LABELS[key]} | {entry["native"]["median_ms"]:.2f} | {entry["try"]["median_ms"]:.2f} '
+                     f'| {entry["time_ratio"]:.2f}× | {entry["min_ratio"]:.2f}–{entry["max_ratio"]:.2f}× '
+                     f'| {entry["drift_count"]}/{count} |')
     return "\n".join(lines)
