@@ -56,7 +56,9 @@ class PackageLayout(unittest.TestCase):
         self.assertIn("\nAQ_NO_ATOMIC=1\n", environment)
 
     def test_network_sysctl_enables_socket_busy_read_without_busy_poll(self):
-        sysctl_conf = (FILES / "usr/lib/sysctl.d/90-try-omarchy-network.conf").read_text()
+        sysctl_files = sorted((FILES / "usr/lib/sysctl.d").iterdir())
+        self.assertEqual([path.name for path in sysctl_files], ["10-try-omarchy-network.conf"])
+        sysctl_conf = sysctl_files[0].read_text()
         self.assertEqual(sysctl_conf.strip(), "net.core.busy_read = 100")
         self.assertNotIn("busy_poll", sysctl_conf)
 

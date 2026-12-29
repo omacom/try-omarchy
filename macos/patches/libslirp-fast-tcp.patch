@@ -17,6 +17,39 @@ index 47e3a36..a14f995 100644
 +  )
 +  test('tcp-fast', tcpfasttest, timeout: 30)
 +endif
+diff --git a/src/if.c b/src/if.c
+index 94cb123..262cd9d 100644
+--- a/src/if.c
++++ b/src/if.c
+@@ -126,6 +126,10 @@ diddit:
+      * This prevents us from malloc()ing too many mbufs
+      */
+     if_start(ifm->slirp);
++    if (so && so->so_queued > 4 && so->slirp && so->slirp->cb &&
++        so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+ }
+ 
+ void if_start(Slirp *slirp)
+@@ -192,9 +196,14 @@ void if_start(Slirp *slirp)
+         }
+ 
+         /* Update so_queued */
+-        if (ifm->m_so && --ifm->m_so->so_queued == 0) {
+-            /* If there's no more queued, reset nqueued */
+-            ifm->m_so->so_nqueued = 0;
++        if (ifm->m_so) {
++            if (ifm->m_so->so_queued == 5 && slirp->cb && slirp->cb->notify) {
++                slirp->cb->notify(slirp->opaque);
++            }
++            if (--ifm->m_so->so_queued == 0) {
++                /* If there's no more queued, reset nqueued */
++                ifm->m_so->so_nqueued = 0;
++            }
+         }
+ 
+         m_free(ifm);
 diff --git a/src/ip6_input.c b/src/ip6_input.c
 index 13292e2..8a17405 100644
 --- a/src/ip6_input.c
@@ -1716,10 +1749,10 @@ index 443ebc7..2177bea 100644
      /*
 diff --git a/test/tcp-fast-test.c b/test/tcp-fast-test.c
 new file mode 100644
-index 0000000..1ecc0fc
+index 0000000..bd07171
 --- /dev/null
 +++ b/test/tcp-fast-test.c
-@@ -0,0 +1,1238 @@
+@@ -0,0 +1,1292 @@
 +/* SPDX-License-Identifier: BSD-3-Clause */
 +#undef NDEBUG
 +#include "slirp.h"
@@ -2631,7 +2664,61 @@ index 0000000..1ecc0fc
 +    clear_frames(&env);
 +    close(client);
 +    slirp_cleanup(env.slirp);
-+    puts("PASS: hostfwd active SYN advertises WSCALE, ARP flushes queued SYN, and non-GSO oversized IPv6 is rejected");
++
++    /* Forwarded UDP to an unresolved guest IP must notify once so_queued
++     * exceeds 4 so a kqueue backend stops polling EVFILT_READ, and notify
++     * again once ARP resolves and drains the queue. */
++    init_env(&env, 0);
++    probe = socket(AF_INET, SOCK_DGRAM, 0);
++    assert(probe >= 0);
++    memset(&sin, 0, sizeof(sin));
++    sin.sin_family = AF_INET;
++    sin.sin_addr = haddr;
++    slen = sizeof(sin);
++    assert(bind(probe, (struct sockaddr *)&sin, slen) == 0);
++    assert(getsockname(probe, (struct sockaddr *)&sin, &slen) == 0);
++    hport = ntohs(sin.sin_port);
++    close(probe);
++
++    assert(slirp_add_hostfwd(env.slirp, 1, haddr, hport, uncached_guest, 5555) == 0);
++    int udp_sender = socket(AF_INET, SOCK_DGRAM, 0);
++    assert(udp_sender >= 0);
++    unsigned notifies_before = env.notify_count;
++    for (int i = 0; i < 5; i++) {
++        uint8_t msg[8] = { 'u', 'd', 'p', (uint8_t)i, 0, 0, 0, 0 };
++        assert(sendto(udp_sender, msg, sizeof(msg), 0,
++                      (struct sockaddr *)&sin, sizeof(sin)) == (ssize_t)sizeof(msg));
++        pump_slirp(&env, 20);
++    }
++    assert(env.notify_count > notifies_before);
++
++    /* Verify slirp_pollfds_fill_socket stops polling once so_queued > 4. */
++    PollCtx pctx;
++    uint32_t ptmo = 100;
++    memset(&pctx, 0, sizeof(pctx));
++    slirp_pollfds_fill_socket(env.slirp, &ptmo, add_poll_cb, &pctx);
++    assert(pctx.count == 0);
++
++    /* Resolving ARP drains the first queued batchq datagram immediately,
++     * drops so_queued from 5 to 4, notifies to resume polling, and subsequent
++     * polls deliver the remaining 4 datagrams. */
++    clear_frames(&env);
++    notifies_before = env.notify_count;
++    slirp_input(env.slirp, arp_reply, (int)sizeof(arp_reply));
++    assert(env.frame_count == 1);
++    assert(env.notify_count > notifies_before);
++    memset(&pctx, 0, sizeof(pctx));
++    slirp_pollfds_fill_socket(env.slirp, &ptmo, add_poll_cb, &pctx);
++    assert(pctx.count == 1);
++    for (int i = 0; i < 4; i++) {
++        pump_slirp(&env, 0);
++    }
++    assert(env.frame_count == 5);
++
++    clear_frames(&env);
++    close(udp_sender);
++    slirp_cleanup(env.slirp);
++    puts("PASS: hostfwd active SYN advertises WSCALE, ARP flushes queued SYN/UDP, UDP queue notifies at limit, and non-GSO oversized IPv6 is rejected");
 +}
 +
 +static void test_iov_zero_copy_tx_rx(int family)
