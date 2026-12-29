@@ -291,7 +291,11 @@ fi
 
 # --- the factory's apps ---------------------------------------------------------------
 apps=("$@")
-((${#apps[@]})) || apps=(omarchy-launch-nautilus foot obsidian localsend "libreoffice --writer")
+if (($# == 0)); then
+  apps=(omarchy-launch-nautilus foot obsidian localsend)
+  pacman -Q pinta >/dev/null 2>&1 && apps+=(pinta)
+  apps+=("libreoffice --writer")
+fi
 for app in "${apps[@]}"; do
   try_app "${app%% *}" "$app"
 done
