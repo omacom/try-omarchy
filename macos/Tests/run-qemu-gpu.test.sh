@@ -633,6 +633,7 @@ assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy
 
 for conflicting_usb in \
   'vendorid=0x1050,productid=0x0407,hostbus=1,hostport=1' \
+  'vendorid=010120,productid=02007' \
   'vendorid=4176,productid=1031' \
   'vendorid=0,productid=0x0407' \
   'vendorid=0x1050,productid=0x0' \
@@ -646,6 +647,11 @@ done
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x01100000
   OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050,productid=0x0120,hostbus=0x1,hostport=1)
 output=$(launch) && fail "equivalent hex hostbus conflict was allowed"
+assert_contains "$output" "choose FIDO forwarding"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x08100000
+  OMARCHY_QEMU_GPU_USB_HOST=hostbus=010,hostport=1)
+output=$(launch) && fail "equivalent octal hostbus conflict was allowed"
 assert_contains "$output" "choose FIDO forwarding"
 
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050)

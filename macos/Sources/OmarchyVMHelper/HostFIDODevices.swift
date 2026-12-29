@@ -300,7 +300,7 @@ enum FIDODevicePolicy {
         }
         guard !raw.isEmpty, raw.count <= 10,
               raw.allSatisfy({ $0.isASCII && $0.isNumber }),
-              let value = Int(raw, radix: 10), (0...max).contains(value) else { return nil }
+              let value = Int(raw, radix: raw.hasPrefix("0") ? 8 : 10), (0...max).contains(value) else { return nil }
         return value
     }
 
