@@ -291,7 +291,11 @@ fi
 
 # --- the factory's apps ---------------------------------------------------------------
 apps=("$@")
-((${#apps[@]})) || apps=(omarchy-launch-nautilus foot obsidian localsend pinta "libreoffice --writer")
+if (($# == 0)); then
+  apps=(omarchy-launch-nautilus foot obsidian localsend)
+  pacman -Q pinta >/dev/null 2>&1 && apps+=(pinta)
+  apps+=("libreoffice --writer")
+fi
 for app in "${apps[@]}"; do
   try_app "${app%% *}" "$app"
 done
@@ -306,6 +310,14 @@ if (($# == 0)); then
 fi
 
 # --- installing apps the way Omarchy's Install menu does ---------------------------
+# Omarchy installs these through polkit, which asks no password of the active
+# desktop session. These checks run outside it, so grant the user the same.
+sudo tee /etc/polkit-1/rules.d/00-ci-installs.rules >/dev/null <<EOF
+polkit.addRule(function(action, subject) {
+  var installs = ["org.omarchy.pkg-add-curated", "org.omarchy.apply-app-setup"];
+  if (installs.indexOf(action.id) >= 0 && subject.user == "$(id -un)") return polkit.Result.YES;
+});
+EOF
 for package in cmatrix sl cowsay; do
   pacman -Si "$package" >/dev/null 2>&1 || continue
   if omarchy-pkg-add "$package" >/tmp/pkg-add.log 2>&1 && pacman -Q "$package" >/dev/null 2>&1; then
