@@ -218,7 +218,7 @@ require_qemu_device() {
   [[ $qemu_devices == *"name \"$1\""* ]] || fail "the bundled QEMU does not provide $1; run make runtime"
 }
 for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \
-  virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \
+  virtio-fs-pci virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \
   virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd; do
   require_qemu_device "$device"
 done
@@ -986,7 +986,11 @@ if [[ -n $previous_disk ]]; then
   )
 fi
 if [[ -n $shared_folder ]]; then
+  virtio_fs_queues=$((vcpu_count < 16 ? vcpu_count : 16))
+  # Expose virtio-fs for current guests and keep virtio-9p so older guest
+  # packages still mount /mnt/mac before upgrading.
   qemu_args+=(
+    -device "virtio-fs-pci,tag=mac,path=$shared_folder,guest-owner-uid=1000,guest-owner-gid=1000,num-request-queues=$virtio_fs_queues,romfile="
     -fsdev "local,id=omarchy-share,path=$shared_folder,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
     -device 'virtio-9p-pci,fsdev=omarchy-share,mount_tag=mac,romfile='
   )

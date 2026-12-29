@@ -3523,5 +3523,134 @@ fi
                     self.assertNotIn("systemctl preset try-omarchy-disk-tuning.service", lines)
 
 
+class MacShareMountTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mac-share-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.tmp / "mounts.log"
+        self.mount_point = self.tmp / "mnt/mac"
+        self.virtiofs_root = self.tmp / "sys/fs/virtiofs"
+        self.virtio_root = self.tmp / "sys/bus/virtio/drivers/9pnet_virtio"
+        self.virtio_devices = self.tmp / "sys/bus/virtio/devices"
+        self.cmdline = self.tmp / "cmdline"
+        self.cmdline.write_text("omarchy.shared_folder_name=V29yaw\n")
+        for path in (self.virtiofs_root, self.virtio_root, self.virtio_devices):
+            path.mkdir(parents=True)
+        for name, body in (
+            ("modprobe", "exit 0"),
+            ("mountpoint", "exit 1"),
+            ("install", 'mkdir -p "${@: -1}"'),
+            ("mount", 'printf "%s\\n" "$*" >>"$TEST_LOG"; if [[ ${FAIL_VIRTIOFS:-0} == 1 && $* == *"-t virtiofs "* ]]; then exit 1; fi; exit 0'),
+        ):
+            script = self.bin / name
+            script.write_text(f"#!/bin/bash\n{body}\n")
+            script.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "TEST_LOG": str(self.log),
+            "OMARCHY_MAC_SHARE_MOUNT_POINT": str(self.mount_point),
+            "OMARCHY_MAC_SHARE_VIRTIOFS_ROOT": str(self.virtiofs_root),
+            "OMARCHY_MAC_SHARE_VIRTIO_ROOT": str(self.virtio_root),
+            "OMARCHY_MAC_SHARE_VIRTIO_DEVICES_ROOT": str(self.virtio_devices),
+            "OMARCHY_MAC_SHARE_CMDLINE": str(self.cmdline),
+        }
+
+    def run_share(self, *args, extra_env=None):
+        return subprocess.run(
+            [str(FILES / "usr/bin/omarchy-native-mac-share"), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={**self.env, **(extra_env or {})},
+        )
+
+    def test_prefers_virtiofs_when_available(self):
+        (self.virtiofs_root / "0").mkdir()
+        (self.virtiofs_root / "0/tag").write_text("mac\n")
+        (self.virtio_root / "virtio1").mkdir()
+        (self.virtio_root / "virtio1/mount_tag").write_bytes(b"mac\x00")
+        self.run_share("--mount")
+        self.assertEqual(self.log.read_text().splitlines(), [f"-t virtiofs mac {self.mount_point}"])
+
+    def test_falls_back_to_9p_readahead_when_virtiofs_mount_fails(self):
+        (self.virtiofs_root / "0").mkdir()
+        (self.virtiofs_root / "0/tag").write_text("mac\n")
+        (self.virtio_root / "virtio1").mkdir()
+        (self.virtio_root / "virtio1/mount_tag").write_bytes(b"mac\x00")
+        self.run_share("--mount", extra_env={"FAIL_VIRTIOFS": "1"})
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            [
+                f"-t virtiofs mac {self.mount_point}",
+                f"-t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=readahead mac {self.mount_point}",
+            ],
+        )
+
+    def test_mounts_9p_readahead_when_only_9p_device_exists(self):
+        (self.virtio_root / "virtio1").mkdir()
+        (self.virtio_root / "virtio1/mount_tag").write_bytes(b"mac\x00")
+        self.run_share("--mount")
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            [f"-t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=readahead mac {self.mount_point}"],
+        )
+
+    def _run_upgrade_hook(self, fstype, umount_ok, has_virtiofs, old_version="0.1.0-59", new_version="0.1.0-60"):
+        calls = self.tmp / "upgrade.log"
+        calls.write_text("")
+        for name, body in (
+            ("systemctl", "exit 0"),
+            ("vercmp", '#!/usr/bin/python3\nimport re, sys\na, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\nprint((a > b) - (a < b))'),
+            ("findmnt", f'printf "%s\\n" "{fstype}"'),
+            ("umount", f'printf "umount %s\\n" "$*" >>"$UPGRADE_LOG"; exit {0 if umount_ok else 1}'),
+            ("fake-mac-share", 'printf "share %s\\n" "$*" >>"$UPGRADE_LOG"; exit 0'),
+        ):
+            script = self.bin / name
+            script.write_text(f"{body}\n" if body.startswith("#!") else f"#!/bin/bash\n{body}\n")
+            script.chmod(0o755)
+        tag_dir = self.virtiofs_root / "0"
+        if has_virtiofs:
+            tag_dir.mkdir(exist_ok=True)
+            (tag_dir / "tag").write_text("mac\n")
+        elif tag_dir.exists():
+            shutil.rmtree(tag_dir)
+        subprocess.run(
+            ["/bin/bash", "-c", 'source "$1"; post_upgrade "$2" "$3"', "bash",
+             str(PACKAGE / "try-omarchy.install"), new_version, old_version],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **self.env,
+                "UPGRADE_LOG": str(calls),
+                "OMARCHY_MAC_SHARE_BIN": str(self.bin / "fake-mac-share"),
+            },
+        )
+        return calls.read_text().splitlines()
+
+    def test_upgrade_hook_remounts_non_busy_9p_share_to_virtiofs(self):
+        self.assertEqual(
+            self._run_upgrade_hook("9p", umount_ok=True, has_virtiofs=True),
+            [f"umount {self.mount_point}", "share --mount"],
+        )
+
+    def test_upgrade_hook_keeps_busy_or_non_9p_or_legacy_app_share_alone(self):
+        self.assertEqual(
+            self._run_upgrade_hook("9p", umount_ok=False, has_virtiofs=True),
+            [f"umount {self.mount_point}"],
+        )
+        self.assertEqual(
+            self._run_upgrade_hook("9p", umount_ok=True, has_virtiofs=False),
+            [],
+        )
+        self.assertEqual(
+            self._run_upgrade_hook("virtiofs", umount_ok=True, has_virtiofs=True),
+            [],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

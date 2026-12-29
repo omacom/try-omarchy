@@ -6,7 +6,7 @@ Share one Mac folder from the launcher's **Sharing** pane. It shows up in Omarch
 
 - Omarchy can read and write it, so share only what Linux apps may change.
 - You can't share your whole home folder, `~/Library` or system folders.
-- Keep databases and apps that memory-map files on Omarchy's own disk. See [shared-folder safety](../docs/shared-folder-safety.md).
+- Keep databases and build caches on Omarchy's own disk, and never open the same SQLite database or other locked files from both macOS and Omarchy at the same time. See [shared-folder safety](../docs/shared-folder-safety.md).
 
 ## Reaching services
 

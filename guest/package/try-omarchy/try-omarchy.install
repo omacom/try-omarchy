@@ -40,6 +40,18 @@ _remove_factory_boot_entry() {
   /usr/lib/try-omarchy/factory-boot-entry || true
 }
 
+_upgrade_mac_share_to_virtiofs() {
+  local mount_point="${OMARCHY_MAC_SHARE_MOUNT_POINT:-/mnt/mac}"
+  local virtiofs_root="${OMARCHY_MAC_SHARE_VIRTIOFS_ROOT:-/sys/fs/virtiofs}"
+  local mount_bin="${OMARCHY_MAC_SHARE_BIN:-/usr/bin/omarchy-native-mac-share}"
+  if [ "$(findmnt -n -o FSTYPE "$mount_point" 2>/dev/null)" = 9p ]; then
+    modprobe virtiofs >/dev/null 2>&1 || true
+    if grep -Fxq mac "$virtiofs_root"/*/tag 2>/dev/null && umount "$mount_point" >/dev/null 2>&1; then
+      "$mount_bin" --mount >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 post_install() {
   systemctl preset $_units >/dev/null 2>&1 || true
   _enable_ntp
@@ -118,6 +130,9 @@ post_upgrade() {
   fi
   if [ "$(vercmp "$1" 0.1.0-61)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-61)" -lt 0 ]; then
     _apply_network_sysctl
+  fi
+  if [ "$(vercmp "$1" 0.1.0-62)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-62)" -lt 0 ]; then
+    _upgrade_mac_share_to_virtiofs
   fi
   _reload_logind
 }
