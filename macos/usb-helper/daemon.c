@@ -40,17 +40,29 @@ static bool matches_executable(pid_t pid, uid_t uid, const char *expected_path) 
     return realpath(actual, actual_canonical) && !strcmp(canonical, actual_canonical);
 }
 
+static bool is_descendant_of(pid_t child, pid_t ancestor, uid_t uid) {
+    pid_t cursor = child;
+    for (int hop = 0; hop < 4 && cursor > 1; ++hop) {
+        if (cursor == ancestor) return true;
+        struct proc_bsdinfo info;
+        if (proc_pidinfo(cursor, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return false;
+        if (info.pbi_uid != uid) return false;
+        pid_t parent = (pid_t)info.pbi_ppid;
+        if (parent == cursor) return false;
+        cursor = parent;
+    }
+    return cursor == ancestor;
+}
+
 static bool valid_owner_chain(pid_t peer_pid, pid_t owner_pid, pid_t app_pid, uid_t uid) {
     if (!matches_executable(app_pid, uid, helper)) return false;
-    struct proc_bsdinfo peer_info, owner_info;
+    struct proc_bsdinfo peer_info;
     if (proc_pidinfo(peer_pid, PROC_PIDTBSDINFO, 0, &peer_info, sizeof(peer_info)) != sizeof(peer_info)) return false;
     if (peer_info.pbi_uid != uid || (pid_t)peer_info.pbi_ppid != owner_pid) return false;
     if (owner_pid == app_pid) return true;
-    if (proc_pidinfo(owner_pid, PROC_PIDTBSDINFO, 0, &owner_info, sizeof(owner_info)) != sizeof(owner_info)) return false;
-    if (owner_info.pbi_uid != uid) return false;
-    if ((pid_t)owner_info.pbi_ppid == app_pid) return true;
-    // Also accept a bridge child started by the launcher script under app_pid.
-    return matches_executable(owner_pid, uid, helper);
+    // The bridge helper is launched by run-qemu-gpu.sh under app_pid: verify both
+    // the bundled helper executable and strict ancestry back to app_pid.
+    return matches_executable(owner_pid, uid, helper) && is_descendant_of(owner_pid, app_pid, uid);
 }
 
 static bool copy_verified(const char *name, const char *expected, int directory, const char *destination) {
@@ -108,7 +120,8 @@ static void stop_active_session(void) {
         kill(session_pid, SIGTERM);
         int status = 0;
         bool exited = false;
-        for (int attempt = 0; attempt < 30; ++attempt) {
+        // Allow up to 11 s so libusb Darwin's 10 s re-enumeration completes cleanly.
+        for (int attempt = 0; attempt < 110; ++attempt) {
             pid_t done = waitpid(session_pid, &status, WNOHANG);
             if (done == session_pid || (done < 0 && errno == ECHILD)) {
                 exited = true;
@@ -241,9 +254,18 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
         close(status_fd);
         return "A different USB device is connected at that port.";
     }
-    uint32_t boot_loc = usb_iokit_backing_location_for_path("/");
-    uint32_t vm_loc = (vm_root && *vm_root) ? usb_iokit_backing_location_for_path(vm_root) : 0;
-    int safety = usb_safety_check_properties(device_class, built_in, non_removable, location, boot_loc, vm_loc);
+    uint32_t boot_locs[16] = {0}, vm_locs[16] = {0};
+    size_t boot_count = 0, vm_count = 0;
+    if (!usb_iokit_backing_locations_for_path("/", boot_locs, 16, &boot_count) ||
+        (vm_root && *vm_root && !usb_iokit_backing_locations_for_path(vm_root, vm_locs, 16, &vm_count))) {
+        close(qemu_fd);
+        close(status_fd);
+        return "Could not verify protected Mac or VM disks before attaching this USB device.";
+    }
+    int safety = usb_safety_check_properties_multi(
+        device_class, built_in, non_removable, location,
+        boot_locs, boot_count, vm_locs, vm_count
+    );
     if (safety != USB_SAFETY_OK) {
         close(qemu_fd);
         close(status_fd);

@@ -11,6 +11,10 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
     /// IOKit's `locationID`: controller in top byte, then one port nibble per tier.
     var locationId: Int? = nil
     var serialNumber: String? = nil
+    /// True when this saved selection explicitly requires the device to have no
+    /// valid serial (newly saved serial-less device). Legacy pre-upgrade records
+    /// omit this field and decode as `false`, so they still match by port.
+    var expectsNoSerial: Bool = false
     /// Non-persisted runtime attributes used for picker safety and guidance.
     var deviceClass: Int? = nil
     var isBuiltIn: Bool = false
@@ -20,7 +24,7 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
     var isBlockedBootDisk: Bool = false
 
     private enum CodingKeys: String, CodingKey {
-        case vendorId, productId, name, locationId, serialNumber
+        case vendorId, productId, name, locationId, serialNumber, expectsNoSerial
     }
 
     init(
@@ -29,6 +33,7 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         name: String,
         locationId: Int? = nil,
         serialNumber: String? = nil,
+        expectsNoSerial: Bool = false,
         deviceClass: Int? = nil,
         isBuiltIn: Bool = false,
         isNonRemovable: Bool = false,
@@ -41,6 +46,7 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         self.name = name
         self.locationId = locationId
         self.serialNumber = Self.validSerial(serialNumber)
+        self.expectsNoSerial = self.serialNumber == nil ? expectsNoSerial : false
         self.deviceClass = deviceClass
         self.isBuiltIn = isBuiltIn
         self.isNonRemovable = isNonRemovable
@@ -56,6 +62,8 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         name = try container.decode(String.self, forKey: .name)
         locationId = try container.decodeIfPresent(Int.self, forKey: .locationId)
         serialNumber = Self.validSerial(try container.decodeIfPresent(String.self, forKey: .serialNumber))
+        let decodedNoSerial = try container.decodeIfPresent(Bool.self, forKey: .expectsNoSerial) ?? false
+        expectsNoSerial = serialNumber == nil ? decodedNoSerial : false
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -64,6 +72,7 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
             && lhs.name == rhs.name
             && lhs.locationId == rhs.locationId
             && lhs.serialNumber == rhs.serialNumber
+            && lhs.expectsNoSerial == rhs.expectsNoSerial
     }
 
     func hash(into hasher: inout Hasher) {
@@ -72,6 +81,7 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         hasher.combine(name)
         hasher.combine(locationId)
         hasher.combine(serialNumber)
+        hasher.combine(expectsNoSerial)
     }
 
     var identifierText: String {
@@ -123,9 +133,11 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         vendorId == other.vendorId && productId == other.productId
     }
 
-    /// Matches a saved selection. A device pinned with a unique serial survives
-    /// moving between ports; a port-pinned selection requires exact VID/PID/port
-    /// and matching serial absence/equality so a replacement twin is never swapped.
+    /// Matches a saved selection (`other`) against this connected device (or vice
+    /// versa). Serial-pinned selections survive moving ports; newly saved
+    /// serial-less selections require the connected device to also lack a valid
+    /// serial; legacy port-only records (no `serialNumber`, `expectsNoSerial == false`)
+    /// match by exact VID/PID/location so existing saved devices keep working.
     func matchesSelection(_ other: USBDeviceIdentity) -> Bool {
         guard matches(other) else { return false }
         let lhsSerial = Self.validSerial(serialNumber)
@@ -136,7 +148,23 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         if let lhsSerial, locationId == nil {
             return lhsSerial == rhsSerial
         }
-        return locationId == other.locationId && lhsSerial == rhsSerial
+        guard locationId == other.locationId else { return false }
+        if lhsSerial != nil && rhsSerial != nil {
+            return lhsSerial == rhsSerial
+        }
+        if other.expectsNoSerial {
+            return lhsSerial == nil
+        }
+        if expectsNoSerial {
+            return rhsSerial == nil
+        }
+        if other.locationId != nil && rhsSerial == nil {
+            return true
+        }
+        if locationId != nil && lhsSerial == nil {
+            return true
+        }
+        return lhsSerial == rhsSerial
     }
 
     /// Builds the saved identity to persist when the user chooses this device.
@@ -156,13 +184,21 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
                     serialNumber: serial
                 )
             }
+            return USBDeviceIdentity(
+                vendorId: vendorId,
+                productId: productId,
+                name: name,
+                locationId: locationId,
+                serialNumber: serial
+            )
         }
         return USBDeviceIdentity(
             vendorId: vendorId,
             productId: productId,
             name: name,
             locationId: locationId,
-            serialNumber: Self.validSerial(serialNumber)
+            serialNumber: nil,
+            expectsNoSerial: true
         )
     }
 
@@ -185,14 +221,30 @@ struct USBDeviceIdentity: Equatable, Hashable, Codable {
         "none", "n/a", "na", "unknown", "default", "serial", "null", "uninitialized", "placeholder",
     ]
 
+    private static func isASCIISpace(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value == 0x20 || (scalar.value >= 0x09 && scalar.value <= 0x0D)
+    }
+
+    private static func asciiLower(_ scalar: UnicodeScalar) -> UInt32 {
+        (scalar.value >= 0x41 && scalar.value <= 0x5A) ? (scalar.value + 32) : scalar.value
+    }
+
+    /// Matches `usb_valid_serial_string` in `macos/usb-helper/usb-safety.h`
+    /// identically so Swift and C never disagree on non-ASCII or whitespace strings.
     static func validSerial(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scalars = Substring.UnicodeScalarView(raw.unicodeScalars)
+        while let first = scalars.first, isASCIISpace(first) { scalars.removeFirst() }
+        while let last = scalars.last, isASCIISpace(last) { scalars.removeLast() }
+        let trimmed = String(scalars)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 128 else { return nil }
         guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { return nil }
-        let lowered = trimmed.lowercased()
-        if placeholderSerials.contains(lowered) { return nil }
-        if lowered.count == 1 || Set(lowered).count == 1 { return nil }
+        let folded = trimmed.unicodeScalars.map(asciiLower)
+        if folded.count <= 1 || Set(folded).count <= 1 { return nil }
+        if trimmed.unicodeScalars.allSatisfy({ $0.value < 0x80 }) {
+            let lowered = String(String.UnicodeScalarView(folded.compactMap { UnicodeScalar($0) }))
+            if placeholderSerials.contains(lowered) { return nil }
+        }
         return trimmed
     }
 }
@@ -219,16 +271,17 @@ enum USBSafetyPolicy {
         return nil
     }
 
-    static func backingUSBLocationID(forPath path: String) -> Int? {
-        guard !path.isEmpty else { return nil }
+    static func backingUSBLocations(forPath path: String) -> Set<Int> {
+        guard !path.isEmpty else { return [] }
         var fs = statfs()
-        guard statfs(path, &fs) == 0 else { return nil }
+        guard statfs(path, &fs) == 0 else { return [] }
         let mntFrom = withUnsafePointer(to: fs.f_mntfromname) {
             $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
         }
-        let bsdName = mntFrom.hasPrefix("/dev/") ? String(mntFrom.dropFirst(5)) : mntFrom
+        guard mntFrom.hasPrefix("/dev/") else { return [] }
+        let bsdName = String(mntFrom.dropFirst(5))
         guard !bsdName.isEmpty,
-              let session = DASessionCreate(kCFAllocatorDefault) else { return nil }
+              let session = DASessionCreate(kCFAllocatorDefault) else { return [] }
         var disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName)
         if disk == nil,
            let lastS = bsdName.lastIndex(of: "s"),
@@ -236,32 +289,73 @@ enum USBSafetyPolicy {
            bsdName[bsdName.index(after: lastS)...].allSatisfy(\.isNumber) {
             disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, String(bsdName[..<lastS]))
         }
-        guard let disk else { return nil }
+        guard let disk else { return [] }
         let media = DADiskCopyIOMedia(disk)
-        guard media != IO_OBJECT_NULL else { return nil }
+        guard media != IO_OBJECT_NULL else { return [] }
         defer { IOObjectRelease(media) }
-        return ancestorUSBLocationID(of: media)
+        return ancestorUSBLocations(of: media)
     }
 
-    private static func ancestorUSBLocationID(of entry: io_registry_entry_t) -> Int? {
-        var current = entry
-        IOObjectRetain(current)
-        for _ in 0..<64 {
-            if IOObjectConformsTo(current, "IOUSBHostDevice") != 0 {
-                let prop = IORegistryEntryCreateCFProperty(current, "locationID" as CFString, kCFAllocatorDefault, 0)
-                IOObjectRelease(current)
-                guard let number = prop?.takeRetainedValue() as? NSNumber else { return nil }
-                let value = Int(number.uint32Value)
-                return value > 0 ? value : nil
-            }
-            var parent: io_registry_entry_t = IO_OBJECT_NULL
-            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
-            IOObjectRelease(current)
-            guard kr == KERN_SUCCESS, parent != IO_OBJECT_NULL else { return nil }
-            current = parent
+    static func backingUSBLocationID(forPath path: String) -> Int? {
+        backingUSBLocations(forPath: path).first
+    }
+
+    /// Walks all parents in `kIOServicePlane` (BFS) so multi-store APFS
+    /// containers identify every backing USB disk.
+    private static func ancestorUSBLocations(of entry: io_registry_entry_t) -> Set<Int> {
+        let rootEntry = IORegistryGetRootEntry(kIOMainPortDefault)
+        defer { if rootEntry != IO_OBJECT_NULL { IOObjectRelease(rootEntry) } }
+        var queue: [(io_registry_entry_t, Int)] = []
+        var visited: Set<UInt64> = []
+        var locations: Set<Int> = []
+        IOObjectRetain(entry)
+        queue.append((entry, 0))
+        var startID: UInt64 = 0
+        if IORegistryEntryGetRegistryEntryID(entry, &startID) == KERN_SUCCESS {
+            visited.insert(startID)
         }
-        IOObjectRelease(current)
-        return nil
+        var index = 0
+        while index < queue.count {
+            let (current, depth) = queue[index]
+            index += 1
+            if IOObjectConformsTo(current, "IOUSBHostDevice") != 0 {
+                if let prop = IORegistryEntryCreateCFProperty(current, "locationID" as CFString, kCFAllocatorDefault, 0),
+                   let number = prop.takeRetainedValue() as? NSNumber {
+                    let value = Int(number.uint32Value)
+                    if value > 0 { locations.insert(value) }
+                }
+                IOObjectRelease(current)
+                continue
+            }
+            if rootEntry != IO_OBJECT_NULL && IOObjectIsEqualTo(current, rootEntry) != 0 {
+                IOObjectRelease(current)
+                continue
+            }
+            guard depth < 64 else {
+                IOObjectRelease(current)
+                continue
+            }
+            var parents: io_iterator_t = IO_OBJECT_NULL
+            let kr = IORegistryEntryGetParentIterator(current, kIOServicePlane, &parents)
+            IOObjectRelease(current)
+            guard kr == KERN_SUCCESS, parents != IO_OBJECT_NULL else { continue }
+            while case let parent = IOIteratorNext(parents), parent != IO_OBJECT_NULL {
+                var pid: UInt64 = 0
+                if IORegistryEntryGetRegistryEntryID(parent, &pid) == KERN_SUCCESS {
+                    if !visited.insert(pid).inserted {
+                        IOObjectRelease(parent)
+                        continue
+                    }
+                }
+                if queue.count < 256 {
+                    queue.append((parent, depth + 1))
+                } else {
+                    IOObjectRelease(parent)
+                }
+            }
+            IOObjectRelease(parents)
+        }
+        return locations
     }
 }
 
@@ -282,8 +376,12 @@ struct USBDevicePreference: Equatable {
     var device: USBDeviceIdentity?
     var isEnabled: Bool
     var requiresReselection: Bool = false
+    /// Minted whenever the user explicitly chooses a device in the picker.
+    /// Preserved across Off/On toggles so toggling cannot clear an ambiguity
+    /// lockout and stale bridge observations cannot lock a newer selection.
+    var selectionId: String? = nil
 
-    static let disabled = Self(device: nil, isEnabled: false, requiresReselection: false)
+    static let disabled = Self(device: nil, isEnabled: false, requiresReselection: false, selectionId: nil)
 
     var activeDevice: USBDeviceIdentity? {
         guard isEnabled, !requiresReselection, let device else { return nil }
@@ -315,7 +413,8 @@ struct USBDevicePreferenceStore {
         return USBDevicePreference(
             device: device,
             isEnabled: payload.isEnabled,
-            requiresReselection: payload.requiresReselection ?? false
+            requiresReselection: payload.requiresReselection ?? false,
+            selectionId: payload.selectionId
         )
     }
 
@@ -325,7 +424,8 @@ struct USBDevicePreferenceStore {
             schemaVersion: Self.schemaVersion,
             device: validDevice,
             isEnabled: preference.isEnabled && validDevice != nil,
-            requiresReselection: preference.requiresReselection && validDevice != nil
+            requiresReselection: preference.requiresReselection && validDevice != nil,
+            selectionId: validDevice != nil ? preference.selectionId : nil
         )
         let data = try JSONEncoder().encode(payload)
         try storage.setSettingData(data, forKey: Self.key)
@@ -339,16 +439,16 @@ struct USBDevicePreferenceStore {
            USBPassthroughPolicy.match(device, from: connected) == .ambiguous,
            let selector = USBPassthroughPolicy.wireSelector(for: device) {
             preference.requiresReselection = true
-            _ = try? recordAmbiguousIfMatching(selector: selector)
+            _ = try? recordAmbiguousIfMatching(selector: selector, selectionId: preference.selectionId)
         }
         return preference
     }
 
     /// Atomically marks `requiresReselection = true` inside the settings lock
-    /// only if the stored preference still targets `selector`, avoiding
-    /// clobbering concurrent user saves, disables, or reselections.
+    /// only if the stored preference still targets the exact `(selector, selectionId)`,
+    /// preventing stale observations from locking a newer user selection.
     @discardableResult
-    func recordAmbiguousIfMatching(selector: String) throws -> Bool {
+    func recordAmbiguousIfMatching(selector: String, selectionId: String? = nil) throws -> Bool {
         var matched = false
         try storage.updateSettingData(forKey: Self.key) { existingData in
             guard let existingData,
@@ -359,13 +459,17 @@ struct USBDevicePreferenceStore {
                   USBPassthroughPolicy.wireSelector(for: device) == selector else {
                 return nil
             }
+            if payload.selectionId != selectionId {
+                return nil
+            }
             matched = true
             if payload.requiresReselection == true { return nil }
             let updated = Payload(
                 schemaVersion: Self.schemaVersion,
                 device: device,
                 isEnabled: payload.isEnabled,
-                requiresReselection: true
+                requiresReselection: true,
+                selectionId: payload.selectionId
             )
             return try? JSONEncoder().encode(updated)
         }
@@ -377,6 +481,7 @@ struct USBDevicePreferenceStore {
         let device: USBDeviceIdentity?
         let isEnabled: Bool
         let requiresReselection: Bool?
+        let selectionId: String?
     }
 }
 
@@ -407,6 +512,25 @@ final class USBDeviceSessionStore {
         return persistent.loadAndRecordAmbiguity(connected: connected)
     }
 
+    /// Syncs a runtime bridge ambiguity marker into the session store so a
+    /// disposable VM retains its lockout even if the duplicate unplugged while
+    /// Settings was closed or before an in-app VM restart.
+    func syncRuntimeAmbiguity(_ marker: USBAmbiguityMarker) {
+        if isDisposable {
+            if let device = ephemeralPreference.device,
+               device.survivesAnyPort,
+               USBPassthroughPolicy.wireSelector(for: device) == marker.selector,
+               ephemeralPreference.selectionId == marker.selectionId {
+                ephemeralPreference.requiresReselection = true
+            }
+        } else {
+            _ = try? persistent.recordAmbiguousIfMatching(
+                selector: marker.selector,
+                selectionId: marker.selectionId
+            )
+        }
+    }
+
     func save(_ preference: USBDevicePreference) throws {
         if isDisposable {
             ephemeralPreference = preference
@@ -424,8 +548,8 @@ enum HostUSBDevices {
     static let hubDeviceClass = USBSafetyPolicy.hubDeviceClass
 
     static func connected(vmStoragePath: String? = nil) -> [USBDeviceIdentity] {
-        let bootLocation = USBSafetyPolicy.backingUSBLocationID(forPath: "/")
-        let vmLocation = vmStoragePath.flatMap { USBSafetyPolicy.backingUSBLocationID(forPath: $0) }
+        let bootLocations = USBSafetyPolicy.backingUSBLocations(forPath: "/")
+        let vmLocations = vmStoragePath.map { USBSafetyPolicy.backingUSBLocations(forPath: $0) } ?? []
         let fidoLocations = connectedFIDOLocations()
         guard let matching = IOServiceMatching("IOUSBHostDevice") else { return [] }
         var iterator: io_iterator_t = 0
@@ -447,7 +571,7 @@ enum HostUSBDevices {
             let deviceClass = (properties["bDeviceClass"] as? NSNumber)?.intValue
             if deviceClass == hubDeviceClass { continue }
             let isBuiltIn = isTruthy(properties["Built-In"]) || isTruthy(properties["BuiltIn"])
-            let isNonRemovable = isTruthy(properties["NonRemovable"]) || isTruthy(properties["kUSBDevicePropertyNonRemovable"])
+            let isNonRemovable = isTruthy(properties["non-removable"]) || isTruthy(properties["NonRemovable"])
             if isBuiltIn || isNonRemovable { continue }
 
             let locationId = (properties["locationID"] as? NSNumber).map { Int($0.uint32Value) }
@@ -466,8 +590,8 @@ enum HostUSBDevices {
                 isBuiltIn: isBuiltIn,
                 isNonRemovable: isNonRemovable,
                 hasFIDOInterface: locationId.map { fidoLocations.contains($0) } ?? false,
-                isBlockedVMDisk: locationId != nil && vmLocation != nil && locationId == vmLocation,
-                isBlockedBootDisk: locationId != nil && bootLocation != nil && locationId == bootLocation
+                isBlockedVMDisk: locationId.map { vmLocations.contains($0) } ?? false,
+                isBlockedBootDisk: locationId.map { bootLocations.contains($0) } ?? false
             )
             guard USBPassthroughPolicy.isValid(device) else { continue }
             devices.append(device)
@@ -578,6 +702,8 @@ enum USBPassthroughPolicy {
     static let environmentKey = "OMARCHY_QEMU_GPU_USB_HOST"
     /// Out-of-process `usb-redir` device selector used by the launcher and live bridge.
     static let deviceEnvironmentKey = "OMARCHY_QEMU_GPU_USB_DEVICE"
+    /// Explicit picker selection token for boot-time duplicate-serial lockout matching.
+    static let selectionIdEnvironmentKey = "OMARCHY_QEMU_GPU_USB_SELECTION_ID"
 
     static func isValid(_ device: USBDeviceIdentity) -> Bool {
         (0...0xFFFF).contains(device.vendorId) && (0...0xFFFF).contains(device.productId)
@@ -607,9 +733,11 @@ enum USBPassthroughPolicy {
         guard let location = device.locationId else { return nil }
         let base = String(format: "vid=%04x,pid=%04x,location=0x%08x",
                           device.vendorId, device.productId, UInt32(truncatingIfNeeded: location))
-        guard let serial = USBDeviceIdentity.validSerial(device.serialNumber) else { return base }
-        let hex = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
-        return "\(base),serial=\(hex)"
+        if let serial = USBDeviceIdentity.validSerial(device.serialNumber) {
+            let hex = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
+            return "\(base),serial=\(hex)"
+        }
+        return device.expectsNoSerial ? "\(base),serial=none" : base
     }
 
     static func parseWireSelector(_ raw: String) -> USBDeviceIdentity? {
@@ -630,21 +758,26 @@ enum USBPassthroughPolicy {
               let vendorId = Int(vidText, radix: 16),
               let productId = Int(pidText, radix: 16) else { return nil }
         var parsedSerial: String?
+        var expectsNoSerial = false
         if let serialHex = values["serial"] {
-            guard (2...256).contains(serialHex.count), serialHex.count.isMultiple(of: 2),
-                  serialHex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-            var bytes: [UInt8] = []
-            var idx = serialHex.startIndex
-            while idx < serialHex.endIndex {
-                let next = serialHex.index(idx, offsetBy: 2)
-                guard let byte = UInt8(serialHex[idx..<next], radix: 16) else { return nil }
-                bytes.append(byte)
-                idx = next
+            if serialHex == "none" {
+                expectsNoSerial = true
+            } else {
+                guard (2...256).contains(serialHex.count), serialHex.count.isMultiple(of: 2),
+                      serialHex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+                var bytes: [UInt8] = []
+                var idx = serialHex.startIndex
+                while idx < serialHex.endIndex {
+                    let next = serialHex.index(idx, offsetBy: 2)
+                    guard let byte = UInt8(serialHex[idx..<next], radix: 16) else { return nil }
+                    bytes.append(byte)
+                    idx = next
+                }
+                guard let decoded = String(bytes: bytes, encoding: .utf8),
+                      let trimmed = USBDeviceIdentity.validSerial(decoded),
+                      trimmed == decoded else { return nil }
+                parsedSerial = trimmed
             }
-            guard let decoded = String(bytes: bytes, encoding: .utf8),
-                  let trimmed = USBDeviceIdentity.validSerial(decoded),
-                  trimmed == decoded else { return nil }
-            parsedSerial = trimmed
         }
         if let locationText = values["location"] {
             guard locationText.hasPrefix("0x"), (3...10).contains(locationText.count),
@@ -656,10 +789,11 @@ enum USBPassthroughPolicy {
                 productId: productId,
                 name: "",
                 locationId: Int(rawLoc),
-                serialNumber: parsedSerial
+                serialNumber: parsedSerial,
+                expectsNoSerial: expectsNoSerial
             )
         }
-        guard let parsedSerial, values.count == 3 else { return nil }
+        guard let parsedSerial, !expectsNoSerial, values.count == 3 else { return nil }
         return USBDeviceIdentity(
             vendorId: vendorId,
             productId: productId,
@@ -697,6 +831,12 @@ struct USBPassthroughLaunchConfiguration: Equatable {
         var environment = baseEnvironment
         environment.removeValue(forKey: USBPassthroughPolicy.environmentKey)
         environment.removeValue(forKey: USBPassthroughPolicy.deviceEnvironmentKey)
+        environment.removeValue(forKey: USBPassthroughPolicy.selectionIdEnvironmentKey)
+        // Explicit FIDO forwarding takes precedence so a saved (even unplugged)
+        // USB device never blocks a FIDO launch.
+        if let fido = baseEnvironment[FIDODevicePolicy.environmentKey], !fido.isEmpty {
+            return Self(device: nil, environment: environment)
+        }
         guard let device = preference.activeDevice,
               USBPassthroughPolicy.hasSafeSelector(device),
               USBPassthroughPolicy.match(device, from: connected) != .ambiguous,
@@ -709,6 +849,9 @@ struct USBPassthroughLaunchConfiguration: Equatable {
             return Self(device: nil, environment: environment)
         }
         environment[USBPassthroughPolicy.deviceEnvironmentKey] = selector
+        if let selectionId = preference.selectionId, !selectionId.isEmpty {
+            environment[USBPassthroughPolicy.selectionIdEnvironmentKey] = selectionId
+        }
         return Self(device: device, environment: environment)
     }
 }
@@ -736,16 +879,24 @@ struct USBLiveStatus: Equatable, Codable {
 
 struct USBAmbiguityMarker: Equatable, Codable {
     let selector: String
+    let selectionId: String?
     let generation: UInt64
 }
 
 struct USBControlPayload: Equatable, Codable {
     var selector: String?
+    var selectionId: String?
     var name: String?
     var isEnabled: Bool
     var generation: UInt64
 
-    static let disabled = Self(selector: nil, name: nil, isEnabled: false, generation: 0)
+    static let disabled = Self(selector: nil, selectionId: nil, name: nil, isEnabled: false, generation: 0)
+
+    static func isBridgeActive(in socketDirectory: URL) -> Bool {
+        let url = socketDirectory.appendingPathComponent("usb-control.json")
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_uid == getuid()
+    }
 
     static func publish(preference: USBDevicePreference, in socketDirectory: URL) throws {
         let url = socketDirectory.appendingPathComponent("usb-control.json")
@@ -753,6 +904,7 @@ struct USBControlPayload: Equatable, Codable {
         let active = preference.activeDevice
         let payload = Self(
             selector: active.flatMap { USBPassthroughPolicy.wireSelector(for: $0) },
+            selectionId: active != nil ? preference.selectionId : nil,
             name: active?.displayName,
             isEnabled: active != nil,
             generation: previous &+ 1
@@ -801,6 +953,7 @@ struct USBDeviceMenuState: Equatable {
     let device: USBDeviceIdentity?
     let isEnabled: Bool
     let requiresReselection: Bool
+    let selectionId: String?
     let matchStatus: USBDeviceMatchStatus
     let liveStatus: USBLiveStatus?
     let environmentOverride: String?
@@ -819,6 +972,7 @@ struct USBDeviceMenuState: Equatable {
         device: nil,
         isEnabled: false,
         requiresReselection: false,
+        selectionId: nil,
         matchStatus: .absent,
         liveStatus: nil,
         environmentOverride: nil,
@@ -831,6 +985,7 @@ struct USBDeviceMenuState: Equatable {
         isConnected: Bool = false,
         hasUnsafeLocation: Bool = false,
         requiresReselection: Bool = false,
+        selectionId: String? = nil,
         matchStatus: USBDeviceMatchStatus? = nil,
         liveStatus: USBLiveStatus? = nil,
         environmentOverride: String? = nil,
@@ -839,6 +994,7 @@ struct USBDeviceMenuState: Equatable {
         self.device = device
         self.isEnabled = isEnabled
         self.requiresReselection = requiresReselection
+        self.selectionId = selectionId
         if let matchStatus {
             self.matchStatus = matchStatus
         } else if hasUnsafeLocation {
@@ -882,6 +1038,7 @@ struct USBDeviceMenuState: Equatable {
             device: preference.device,
             isEnabled: preference.isEnabled && preference.device != nil,
             requiresReselection: locked,
+            selectionId: preference.selectionId,
             matchStatus: status,
             liveStatus: liveStatus,
             environmentOverride: overrideValue,

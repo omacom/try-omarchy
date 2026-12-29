@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -19,10 +20,19 @@
 #include "usb-safety.h"
 
 static volatile sig_atomic_t g_stop = 0;
+static int g_wake_pipe[2] = {-1, -1};
+
+static void signal_wake(void) {
+    if (g_wake_pipe[1] >= 0) {
+        uint8_t byte = 1;
+        (void)write(g_wake_pipe[1], &byte, 1);
+    }
+}
 
 static void handle_stop(int sig) {
     (void)sig;
     g_stop = 1;
+    signal_wake();
 }
 
 static int connect_qemu_socket(const char *path, pid_t expected_qemu_pid) {
@@ -139,6 +149,18 @@ int main(int argc, char **argv) {
     fcntl(status_pipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC);
 
+    if (pipe(g_wake_pipe) != 0) {
+        close(qemu_fd);
+        close(status_pipe[0]);
+        close(status_pipe[1]);
+        return 1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        fcntl(g_wake_pipe[i], F_SETFD, FD_CLOEXEC);
+        int wf = fcntl(g_wake_pipe[i], F_GETFL, 0);
+        if (wf >= 0) fcntl(g_wake_pipe[i], F_SETFL, wf | O_NONBLOCK);
+    }
+
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -149,7 +171,10 @@ int main(int argc, char **argv) {
     xpc_connection_t connection = xpc_connection_create_mach_service(
         USB_SERVICE_NAME, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
-        if (xpc_get_type(event) == XPC_TYPE_ERROR) g_stop = 1;
+        if (xpc_get_type(event) == XPC_TYPE_ERROR) {
+            g_stop = 1;
+            signal_wake();
+        }
     });
     xpc_connection_resume(connection);
 
@@ -193,19 +218,35 @@ int main(int argc, char **argv) {
 
     char buf[512];
     while (!g_stop) {
-        ssize_t n = read(status_pipe[0], buf, sizeof(buf));
-        if (n > 0) {
-            (void)fwrite(buf, 1, (size_t)n, stdout);
-            fflush(stdout);
-        } else if (n == 0) {
+        struct pollfd fds[2];
+        fds[0].fd = status_pipe[0];
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = g_wake_pipe[0];
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        int ready = poll(fds, 2, 250);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
             break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
+        }
+        if (g_stop || (fds[1].revents & POLLIN)) break;
+        if (fds[0].revents & POLLIN) {
+            ssize_t n = read(status_pipe[0], buf, sizeof(buf));
+            if (n > 0) {
+                (void)fwrite(buf, 1, (size_t)n, stdout);
+                fflush(stdout);
+            } else if (n == 0 || errno != EINTR) {
+                break;
+            }
+        } else if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
             break;
         }
     }
     close(status_pipe[0]);
+    close(g_wake_pipe[0]);
+    close(g_wake_pipe[1]);
+    g_wake_pipe[0] = g_wake_pipe[1] = -1;
 
     xpc_object_t stop_req = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_string(stop_req, "operation", "stop");
@@ -215,7 +256,7 @@ int main(int argc, char **argv) {
         dispatch_semaphore_signal(stopped);
     });
     xpc_release(stop_req);
-    (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+    (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC));
     xpc_connection_cancel(connection);
     xpc_release(connection);
     return 0;

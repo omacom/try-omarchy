@@ -20,6 +20,7 @@ final class USBDeviceEditor: NSObject {
     private let didClose: () -> Void
     private var lastConnected: [USBDeviceIdentity] = []
     private var lastExplicitSelection: USBDeviceIdentity?
+    private var stopServiceObserver: (() -> Void)?
     private var serviceBusy = false
     private var serviceMessage: String?
 
@@ -71,6 +72,9 @@ final class USBDeviceEditor: NSObject {
         for row in rows { row.widthAnchor.constraint(equalToConstant: 430).isActive = true }
 
         reload(connected: connected, preferredSelection: preference.device, allowAutoSelect: true)
+        stopServiceObserver = service.observe? { [weak self] in
+            self?.serviceChanged()
+        }
         alert.accessoryView = stack
         alert.layout()
     }
@@ -91,9 +95,23 @@ final class USBDeviceEditor: NSObject {
         preferredSelection: USBDeviceIdentity? = nil,
         allowAutoSelect: Bool = false
     ) {
-        let desired = preferredSelection ?? selectedDevice ?? lastExplicitSelection ?? savedPreference.device
         lastConnected = connected
         devices.removeAllItems()
+
+        if let saved = savedPreference.device,
+           saved.survivesAnyPort,
+           USBPassthroughPolicy.match(saved, from: connected) == .ambiguous {
+            savedPreferenceLockedAmbiguous = true
+        }
+
+        // When locked by duplicate serials, never auto-select from savedPreference
+        // until the user explicitly chooses a physical device in the popup.
+        let desired: USBDeviceIdentity?
+        if savedPreferenceLockedAmbiguous {
+            desired = lastExplicitSelection
+        } else {
+            desired = preferredSelection ?? selectedDevice ?? lastExplicitSelection ?? savedPreference.device
+        }
 
         var selectable: [USBDeviceIdentity] = []
         for device in connected {
@@ -106,13 +124,8 @@ final class USBDeviceEditor: NSObject {
         }
 
         if let saved = savedPreference.device,
-           saved.survivesAnyPort,
-           USBPassthroughPolicy.match(saved, from: connected) == .ambiguous {
-            savedPreferenceLockedAmbiguous = true
-        }
-        if let saved = savedPreference.device,
            !savedPreferenceLockedAmbiguous,
-           !selectable.contains(where: { $0.matchesSelection(saved) }) {
+           !connected.contains(where: { $0.matchesSelection(saved) }) {
             addDevice(saved, title: "Not connected: \(saved.selectionName)", enabled: true)
             selectable.append(saved)
         }
@@ -129,6 +142,11 @@ final class USBDeviceEditor: NSObject {
                 if let placeholder = devices.itemArray.last {
                     devices.select(placeholder)
                 }
+            }
+        } else if savedPreferenceLockedAmbiguous {
+            addDevice(nil, title: "Choose a USB device…", enabled: false)
+            if let placeholder = devices.itemArray.last {
+                devices.select(placeholder)
             }
         } else if allowAutoSelect || lastExplicitSelection == nil,
                   let firstEnabled = devices.itemArray.first(where: { $0.isEnabled }) {
@@ -158,7 +176,7 @@ final class USBDeviceEditor: NSObject {
                 lines.append("This looks like a USB security key. For on-demand sharing without losing Mac access, use Security Key instead.")
             }
             lines.append("Omarchy takes this device while attached, and returns it to macOS automatically when you turn it off, quit, or sleep your Mac.")
-            lines.append("Mounted USB drives are cleanly unmounted on macOS before attaching and remount automatically when returned.")
+            lines.append("Mounted USB drives unmount on macOS before attaching and remount when returned. Eject drives inside Omarchy before turning passthrough off, switching, quitting, or sleeping your Mac so Linux flushes pending writes.")
             detail.stringValue = lines.joined(separator: "\n\n")
         } else if devices.numberOfItems == 0 {
             detail.stringValue = "No external USB devices are connected to this Mac. Plug one in — it will appear here automatically."
@@ -232,12 +250,19 @@ final class USBDeviceEditor: NSObject {
 
     func beginSheet(for window: NSWindow) {
         alert.beginSheetModal(for: window) { [self] response in
+            stopServiceObserver?()
+            stopServiceObserver = nil
             var saveError: String?
             if response == .alertFirstButtonReturn, let chosen = selectedDevice {
                 let toSave = lastConnected.contains(where: { $0.matchesSelection(chosen) })
                     ? chosen.savedSelection(among: lastConnected)
                     : chosen
-                saveError = save(USBDevicePreference(device: toSave, isEnabled: true))
+                saveError = save(USBDevicePreference(
+                    device: toSave,
+                    isEnabled: true,
+                    requiresReselection: false,
+                    selectionId: UUID().uuidString
+                ))
             }
             didClose()
             if let saveError {

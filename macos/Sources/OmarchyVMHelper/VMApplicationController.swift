@@ -531,7 +531,9 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
         do {
-            try publishLiveUSBControl(.disabled)
+            if let socketDirectory = activeSocketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
+                try publishLiveUSBControl(.disabled)
+            }
             try? usbDeviceStore.reset()
         } catch {
             fputs("[usb] Could not publish USB reset to running VM: \(error.localizedDescription)\n", stderr)
@@ -808,6 +810,13 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
 
     private func usbDeviceMenuState() -> USBDeviceMenuState {
         let connected = HostUSBDevices.connected(vmStoragePath: currentVMStoragePath())
+        if let socketDirectory = activeSocketDirectory,
+           let marker = USBPrivateJSONFile.read(
+               USBAmbiguityMarker.self,
+               from: socketDirectory.appendingPathComponent("usb-ambiguous.json")
+           ) {
+            usbDeviceStore.syncRuntimeAmbiguity(marker)
+        }
         let liveStatus: USBLiveStatus? = activeSocketDirectory.flatMap {
             USBPrivateJSONFile.read(USBLiveStatus.self, from: $0.appendingPathComponent("usb-status.json"))
         }
@@ -822,11 +831,21 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private func saveUSBDevice(_ preference: USBDevicePreference) -> String? {
         let previous = usbDeviceStore.load()
         do {
-            try publishLiveUSBControl(preference)
+            if let socketDirectory = activeSocketDirectory {
+                if !USBControlPayload.isBridgeActive(in: socketDirectory) {
+                    if preference.isEnabled {
+                        return "USB device passthrough is disabled for this session while Security Key or OMARCHY_QEMU_GPU_USB_HOST is active. Restart Omarchy without it to share a USB device."
+                    }
+                } else {
+                    try publishLiveUSBControl(preference)
+                }
+            }
             do {
                 try usbDeviceStore.save(preference)
             } catch {
-                try? publishLiveUSBControl(previous)
+                if let socketDirectory = activeSocketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
+                    try? publishLiveUSBControl(previous)
+                }
                 throw error
             }
             return nil

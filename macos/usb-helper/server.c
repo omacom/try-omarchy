@@ -201,6 +201,42 @@ static bool any_kernel_driver_active(libusb_device *dev, libusb_device_handle *h
     return active;
 }
 
+static int read_usb_serial_utf8(libusb_device_handle *handle, uint8_t index, char *out, size_t out_len) {
+    if (!out || out_len == 0) return LIBUSB_ERROR_INVALID_PARAM;
+    out[0] = '\0';
+    if (index == 0) return 0;
+
+    uint16_t langid = 0x0409;
+    unsigned char lang_buf[8] = {0};
+    int lrc = libusb_get_string_descriptor(handle, 0, 0, lang_buf, sizeof(lang_buf));
+    if (lrc >= 4 && lang_buf[1] == LIBUSB_DT_STRING) {
+        langid = (uint16_t)(lang_buf[2] | ((uint16_t)lang_buf[3] << 8));
+    }
+
+    unsigned char raw[256] = {0};
+    int rc = libusb_get_string_descriptor(handle, index, langid, raw, sizeof(raw));
+    if (rc < 2 || raw[1] != LIBUSB_DT_STRING) {
+        return rc < 0 ? rc : LIBUSB_ERROR_IO;
+    }
+    size_t desc_len = (size_t)raw[0];
+    if (desc_len > (size_t)rc) desc_len = (size_t)rc;
+    if (desc_len <= 2) return 0;
+    size_t utf16_bytes = (desc_len - 2) & ~(size_t)1;
+    if (utf16_bytes == 0) return 0;
+
+    CFStringRef str = CFStringCreateWithBytes(
+        kCFAllocatorDefault,
+        raw + 2,
+        (CFIndex)utf16_bytes,
+        kCFStringEncodingUTF16LE,
+        false
+    );
+    if (!str) return LIBUSB_ERROR_IO;
+    bool ok = CFStringGetCString(str, out, (CFIndex)out_len, kCFStringEncodingUTF8);
+    CFRelease(str);
+    return ok ? (int)strlen(out) : LIBUSB_ERROR_OVERFLOW;
+}
+
 static bool parse_u32(const char *raw, uint32_t *out) {
     if (!raw || !*raw) return false;
     char *end = NULL;
@@ -308,9 +344,17 @@ int main(int argc, char **argv) {
         emit_status(status_fd, "STATUS:ABSENT\n");
         return EXIT_ABSENT;
     }
-    uint32_t boot_loc = usb_iokit_backing_location_for_path("/");
-    uint32_t vm_loc = (vm_root && vm_root[0] == '/') ? usb_iokit_backing_location_for_path(vm_root) : 0;
-    int safety = usb_safety_check_properties(device_class, built_in, non_removable, location, boot_loc, vm_loc);
+    uint32_t boot_locs[16] = {0}, vm_locs[16] = {0};
+    size_t boot_count = 0, vm_count = 0;
+    if (!usb_iokit_backing_locations_for_path("/", boot_locs, 16, &boot_count) ||
+        (vm_root && vm_root[0] == '/' && !usb_iokit_backing_locations_for_path(vm_root, vm_locs, 16, &vm_count))) {
+        emit_status(status_fd, "STATUS:BLOCKED:Could not verify protected Mac or VM disks before attaching this USB device.\n");
+        return EXIT_BLOCKED;
+    }
+    int safety = usb_safety_check_properties_multi(
+        device_class, built_in, non_removable, location,
+        boot_locs, boot_count, vm_locs, vm_count
+    );
     if (safety != USB_SAFETY_OK) {
         char line[256];
         snprintf(line, sizeof(line), "STATUS:BLOCKED:%s\n", usb_safety_reason(safety));
@@ -417,9 +461,8 @@ int main(int argc, char **argv) {
             return EXIT_ABSENT;
         }
         if (desc.iSerialNumber != 0) {
-            unsigned char raw_buf[160] = {0};
-            int slen = libusb_get_string_descriptor_ascii(handle, desc.iSerialNumber, raw_buf, sizeof(raw_buf) - 1);
-            if (slen <= 0) {
+            int slen = read_usb_serial_utf8(handle, desc.iSerialNumber, actual_serial, sizeof(actual_serial));
+            if (slen < 0) {
                 libusb_close(handle);
                 libusb_unref_device(device);
                 libusb_exit(state.usb_ctx);
@@ -431,8 +474,6 @@ int main(int argc, char **argv) {
                 emit_status(status_fd, "STATUS:ABSENT\n");
                 return EXIT_ABSENT;
             }
-            raw_buf[slen] = '\0';
-            snprintf(actual_serial, sizeof(actual_serial), "%s", (const char *)raw_buf);
         }
         if (!usb_serial_matches_spec(actual_serial, serial_spec)) {
             libusb_close(handle);

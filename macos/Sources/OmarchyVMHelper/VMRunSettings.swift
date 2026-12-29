@@ -265,7 +265,7 @@ final class VMRunSettingsWindow {
             resetSettings: { [settings] in
                 SharedFolderPreferenceStore(storage: settings).save(.disabled)
                 do {
-                    if let socketDirectory = self.socketDirectory {
+                    if let socketDirectory = self.socketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
                         try USBControlPayload.publish(preference: .disabled, in: socketDirectory)
                     }
                     try? USBDevicePreferenceStore(storage: settings).save(.disabled)
@@ -314,12 +314,18 @@ final class VMRunSettingsWindow {
                 let previous = usbDeviceStore.load()
                 do {
                     if let socketDirectory = self?.socketDirectory {
-                        try USBControlPayload.publish(preference: preference, in: socketDirectory)
+                        if !USBControlPayload.isBridgeActive(in: socketDirectory) {
+                            if preference.isEnabled {
+                                return "USB device passthrough is disabled for this session while Security Key or OMARCHY_QEMU_GPU_USB_HOST is active. Restart Omarchy without it to share a USB device."
+                            }
+                        } else {
+                            try USBControlPayload.publish(preference: preference, in: socketDirectory)
+                        }
                     }
                     do {
                         try usbDeviceStore.save(preference)
                     } catch {
-                        if let socketDirectory = self?.socketDirectory {
+                        if let socketDirectory = self?.socketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
                             try? USBControlPayload.publish(preference: previous, in: socketDirectory)
                         }
                         throw error

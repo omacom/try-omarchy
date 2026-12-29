@@ -392,8 +392,12 @@ fi
 # reinterpreted as further QEMU options.
 usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
 usb_device=${OMARCHY_QEMU_GPU_USB_DEVICE:-}
+usb_selection_id=${OMARCHY_QEMU_GPU_USB_SELECTION_ID:-}
 if [[ -n $usb_host_properties && -n $usb_device ]]; then
   fail "choose either OMARCHY_QEMU_GPU_USB_HOST or OMARCHY_QEMU_GPU_USB_DEVICE"
+fi
+if [[ -n $usb_selection_id && ! $usb_selection_id =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
+  fail "OMARCHY_QEMU_GPU_USB_SELECTION_ID is invalid"
 fi
 if [[ -n $usb_host_properties ]]; then
   [[ $usb_host_properties =~ ^[a-z]+=[0-9A-Fa-fx.]+(,[a-z]+=[0-9A-Fa-fx.]+)*$ ]] ||
@@ -1054,6 +1058,20 @@ echo "[qemu-gpu] Port forwarding: $port_forwarding_summary" >&2
 [[ -z $shared_folder ]] || echo "[qemu-gpu] Shared folder: $shared_folder (guest ~/$shared_folder_name)" >&2
 [[ -z $previous_disk ]] || echo "[qemu-gpu] Previous VM attached read-only: $previous_disk" >&2
 echo '[qemu-gpu] Launch phase: starting' >&2
+# Write the initial live USB control file before QEMU reports Ready. QMP so a
+# runtime settings save right after readiness is never overwritten.
+if [[ -z $usb_host_properties && -z $fido_device ]]; then
+  if [[ -n $usb_device ]]; then
+    if [[ -n $usb_selection_id ]]; then
+      printf '{"isEnabled":true,"selector":"%s","selectionId":"%s","generation":1}\n' "$usb_device" "$usb_selection_id" >"$usb_control_file"
+    else
+      printf '{"isEnabled":true,"selector":"%s","generation":1}\n' "$usb_device" >"$usb_control_file"
+    fi
+  else
+    printf '{"isEnabled":false,"generation":0}\n' >"$usb_control_file"
+  fi
+  chmod 600 "$usb_control_file"
+fi
 "$qemu_exec" "${qemu_args[@]}" &
 qemu_pid=$!
 printf '%s\n' "$qemu_pid" >"$work_dir/.qemu.pid"
@@ -1083,12 +1101,6 @@ bridge_names+=(guest-status)
 [[ -z $fido_device ]] || bridge_names+=(fido)
 [[ $QEMU_NETWORK_MODE != bridged ]] || bridge_names+=(network-link)
 if [[ -z $usb_host_properties && -z $fido_device ]]; then
-  if [[ -n $usb_device ]]; then
-    printf '{"isEnabled":true,"selector":"%s","generation":1}\n' "$usb_device" >"$usb_control_file"
-  else
-    printf '{"isEnabled":false,"generation":0}\n' >"$usb_control_file"
-  fi
-  chmod 600 "$usb_control_file"
   bridge_names+=(usb)
 fi
 bridge_restarts=()

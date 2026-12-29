@@ -107,7 +107,8 @@ final class NativeUSBBridge: @unchecked Sendable {
     private var activeChildLocation: Int?
     private var currentControl: USBControlPayload = .disabled
     private var blockedUntilReplugGeneration: UInt64?
-    private var ambiguousLockedGeneration: [String: UInt64] = [:]
+    private var retryNotBefore: ContinuousClock.Instant?
+    private var ambiguousLock: USBAmbiguityMarker?
     private var wakeCooldownUntil: ContinuousClock.Instant?
 
     convenience init(
@@ -221,9 +222,10 @@ final class NativeUSBBridge: @unchecked Sendable {
             return
         }
         signalWake(writeFD)
-        // macOS allows up to 30 s for sleep acknowledgement; 12 s exceeds both
-        // child termination (5 s) and daemon cleanup (4 s) so release completes first.
-        _ = sem.wait(timeout: .now() + .seconds(12))
+        // macOS allows up to 30 s for sleep acknowledgement; 16 s exceeds
+        // client/daemon release (12 s / 11 s, covering libusb Darwin's 10 s
+        // re-enumeration) plus child reap (13 s) so release completes first.
+        _ = sem.wait(timeout: .now() + .seconds(16))
         acknowledge()
     }
 
@@ -245,22 +247,50 @@ final class NativeUSBBridge: @unchecked Sendable {
         return false
     }
 
-    private func recordAmbiguity(selector: String, generation: UInt64) {
-        ambiguousLockedGeneration[selector] = generation
-        try? USBPrivateJSONFile.write(USBAmbiguityMarker(selector: selector, generation: generation), to: ambiguityURL)
+    private func setRetryBackoff(milliseconds: Int) {
+        let target = ContinuousClock.now.advanced(by: .milliseconds(milliseconds))
+        lock.lock()
+        if let existing = retryNotBefore, existing > target {
+            // Keep the longer backoff.
+        } else {
+            retryNotBefore = target
+        }
+        lock.unlock()
+    }
+
+    private func isInRetryBackoff() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let deadline = retryNotBefore else { return false }
+        if ContinuousClock.now < deadline { return true }
+        retryNotBefore = nil
+        return false
+    }
+
+    private func clearRetryBackoff() {
+        lock.lock()
+        retryNotBefore = nil
+        lock.unlock()
+    }
+
+    private func recordAmbiguity(selector: String, selectionId: String?, generation: UInt64) {
+        let marker = USBAmbiguityMarker(selector: selector, selectionId: selectionId, generation: generation)
+        ambiguousLock = marker
+        try? USBPrivateJSONFile.write(marker, to: ambiguityURL)
         if let vmRootPath, !vmRootPath.isEmpty {
             let rootURL = URL(fileURLWithPath: vmRootPath)
             let settings = LauncherSettingsFile.vmSettings(legacy: nil, legacyIsWritable: false, adoptsLegacy: { false }) { rootURL }
             let store = USBDevicePreferenceStore(storage: settings)
-            _ = try? store.recordAmbiguousIfMatching(selector: selector)
+            _ = try? store.recordAmbiguousIfMatching(selector: selector, selectionId: selectionId)
         }
     }
 
-    private func isAmbiguityLocked(selector: String, generation: UInt64) -> Bool {
-        if let lockedGen = ambiguousLockedGeneration[selector], lockedGen == generation {
-            return true
+    private func isAmbiguityLocked(for control: USBControlPayload, selector: String) -> Bool {
+        guard let marker = ambiguousLock, marker.selector == selector else { return false }
+        if let markerSel = marker.selectionId, let controlSel = control.selectionId {
+            return markerSel == controlSel
         }
-        return false
+        return marker.selectionId == control.selectionId && marker.generation == control.generation
     }
 
     private func writeStatus(_ status: USBLiveStatus) {
@@ -270,7 +300,7 @@ final class NativeUSBBridge: @unchecked Sendable {
     private func terminateChild(_ child: Process?) {
         guard let child, child.isRunning else { return }
         child.terminate()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(13))
         while child.isRunning && ContinuousClock.now < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
@@ -324,7 +354,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         defer { watcher.stop() }
 
         if let marker = USBPrivateJSONFile.read(USBAmbiguityMarker.self, from: ambiguityURL) {
-            ambiguousLockedGeneration[marker.selector] = marker.generation
+            ambiguousLock = marker
         }
 
         writeStatus(.idle)
@@ -344,15 +374,25 @@ final class NativeUSBBridge: @unchecked Sendable {
 
             let control = USBPrivateJSONFile.read(USBControlPayload.self, from: controlURL) ?? .disabled
             if control != currentControl {
-                // An explicit new generation from the user clears any prior ambiguity lock.
-                if let sel = control.selector,
-                   let lockedGen = ambiguousLockedGeneration[sel],
-                   control.generation > lockedGen {
-                    ambiguousLockedGeneration.removeValue(forKey: sel)
-                    unlink(ambiguityURL.path)
+                // Only an explicit new picker selection (different selector or new selectionId)
+                // clears a prior ambiguity lock; toggling Off/On keeps selectionId and stays locked.
+                if let marker = ambiguousLock,
+                   let sel = control.selector {
+                    let clearedByDifferentSelector = sel != marker.selector
+                    let clearedByExplicitReselection: Bool = {
+                        if let markerSel = marker.selectionId, let controlSel = control.selectionId {
+                            return markerSel != controlSel
+                        }
+                        return control.selectionId != nil && marker.selectionId == nil
+                    }()
+                    if clearedByDifferentSelector || clearedByExplicitReselection {
+                        ambiguousLock = nil
+                        unlink(ambiguityURL.path)
+                    }
                 }
                 currentControl = control
                 blockedUntilReplugGeneration = nil
+                clearRetryBackoff()
                 stopActiveChild()
             }
 
@@ -365,7 +405,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                 continue
             }
 
-            if isAmbiguityLocked(selector: rawSelector, generation: control.generation) {
+            if isAmbiguityLocked(for: control, selector: rawSelector) {
                 stopActiveChild()
                 writeStatus(USBLiveStatus(
                     state: .ambiguous,
@@ -386,7 +426,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             switch match {
             case .ambiguous:
                 if desired.survivesAnyPort {
-                    recordAmbiguity(selector: rawSelector, generation: control.generation)
+                    recordAmbiguity(selector: rawSelector, selectionId: control.selectionId, generation: control.generation)
                 }
                 stopActiveChild()
                 writeStatus(USBLiveStatus(
@@ -413,11 +453,16 @@ final class NativeUSBBridge: @unchecked Sendable {
             case .absent:
                 stopActiveChild()
                 blockedUntilReplugGeneration = nil
+                clearRetryBackoff()
                 writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: control.name))
                 waitInterruptibly(milliseconds: 500)
                 continue
             case .connected(let matched):
                 if blockedUntilReplugGeneration == control.generation {
+                    waitInterruptibly(milliseconds: 500)
+                    continue
+                }
+                if isInRetryBackoff() {
                     waitInterruptibly(milliseconds: 500)
                     continue
                 }
@@ -452,7 +497,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                 device: device,
                 desired: desired,
                 rawSelector: rawSelector,
-                controlGeneration: control.generation,
+                control: control,
                 locationId: locationId,
                 displayName: displayName
             )
@@ -462,7 +507,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             case .needsHelper:
                 break
             case .volumeBusy(let msg):
-                blockedUntilReplugGeneration = control.generation
+                setRetryBackoff(milliseconds: 5000)
                 writeStatus(USBLiveStatus(state: .volumeBusy, detail: msg, deviceName: displayName))
                 return
             case .blocked(let msg):
@@ -475,6 +520,9 @@ final class NativeUSBBridge: @unchecked Sendable {
                 return
             case .absent:
                 writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: displayName))
+                waitInterruptibly(milliseconds: 1000)
+                return
+            case .canceled:
                 return
             case .failed(let msg):
                 writeStatus(USBLiveStatus(state: .error, detail: msg, deviceName: displayName))
@@ -506,6 +554,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         let helperOutcome = runPrivilegedClient(
             clientURL: clientURL,
             device: device,
+            desired: desired,
             locationId: locationId,
             displayName: displayName
         )
@@ -513,7 +562,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         case .running:
             return
         case .volumeBusy(let msg):
-            blockedUntilReplugGeneration = control.generation
+            setRetryBackoff(milliseconds: 5000)
             writeStatus(USBLiveStatus(state: .volumeBusy, detail: msg, deviceName: displayName))
         case .blocked(let msg):
             blockedUntilReplugGeneration = control.generation
@@ -530,6 +579,9 @@ final class NativeUSBBridge: @unchecked Sendable {
             waitInterruptibly(milliseconds: 2000)
         case .absent:
             writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: displayName))
+            waitInterruptibly(milliseconds: 1000)
+        case .canceled:
+            return
         case .failed(let msg):
             writeStatus(USBLiveStatus(state: .error, detail: msg, deviceName: displayName))
             waitInterruptibly(milliseconds: 1000)
@@ -543,6 +595,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         case blocked(String)
         case busy(String)
         case absent
+        case canceled
         case failed(String)
     }
 
@@ -570,7 +623,7 @@ final class NativeUSBBridge: @unchecked Sendable {
 
     private func reapChild(_ pid: pid_t) -> Int32 {
         kill(pid, SIGTERM)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(13))
         var status: Int32 = 0
         while ContinuousClock.now < deadline {
             if waitpid(pid, &status, WNOHANG) != 0 { return status }
@@ -583,10 +636,40 @@ final class NativeUSBBridge: @unchecked Sendable {
         return status
     }
 
-    private static func serialSpec(for device: USBDeviceIdentity) -> String {
+    private static func serialSpec(for device: USBDeviceIdentity, desired: USBDeviceIdentity) -> String? {
+        if let serial = USBDeviceIdentity.validSerial(desired.serialNumber) {
+            let hex = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
+            return "hex:\(hex)"
+        }
+        if desired.expectsNoSerial { return "none" }
+        // Legacy port-only saved records omit serial constraints; pin to the
+        // currently observed serial of the matched device to prevent mid-attach swap.
         guard let serial = USBDeviceIdentity.validSerial(device.serialNumber) else { return "none" }
         let hex = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
         return "hex:\(hex)"
+    }
+
+    private func handleRuntimeStatusLine(_ line: String, displayName: String) {
+        if line == "STATUS:DISCONNECTED" {
+            writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: displayName))
+            return
+        }
+        if line.hasPrefix("STATUS:ERROR:") {
+            let msg = String(line.dropFirst("STATUS:ERROR:".count))
+            setRetryBackoff(milliseconds: 2500)
+            writeStatus(USBLiveStatus(state: .error, detail: msg, deviceName: displayName))
+            return
+        }
+        if line == "STATUS:BUSY" {
+            setRetryBackoff(milliseconds: 2000)
+            writeStatus(USBLiveStatus(state: .busy, detail: "The USB device is in use by another Mac app.", deviceName: displayName))
+            return
+        }
+        if line.hasPrefix("STATUS:BLOCKED:") {
+            let msg = String(line.dropFirst("STATUS:BLOCKED:".count))
+            setRetryBackoff(milliseconds: 2500)
+            writeStatus(USBLiveStatus(state: .blocked, detail: msg, deviceName: displayName))
+        }
     }
 
     private func runUnprivilegedServer(
@@ -594,7 +677,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         device: USBDeviceIdentity,
         desired: USBDeviceIdentity,
         rawSelector: String,
-        controlGeneration: UInt64,
+        control: USBControlPayload,
         locationId: Int,
         displayName: String
     ) -> AttachOutcome {
@@ -640,9 +723,11 @@ final class NativeUSBBridge: @unchecked Sendable {
             "--location", String(format: "0x%08x", UInt32(truncatingIfNeeded: locationId)),
             "--owner-pid", "\(getpid())",
             "--qemu-pid", "\(qemuPID)",
-            "--serial", Self.serialSpec(for: device),
             "--detach", "0",
         ]
+        if let spec = Self.serialSpec(for: device, desired: desired) {
+            argvStrings += ["--serial", spec]
+        }
         if let vmRootPath, !vmRootPath.isEmpty {
             argvStrings += ["--vm-root", vmRootPath]
         }
@@ -659,14 +744,16 @@ final class NativeUSBBridge: @unchecked Sendable {
             return .failed("Could not start USB server.")
         }
 
-        let firstLine = readFirstStatusLine(fd: statusPipe[0], timeoutSeconds: 10)
+        let (firstLine, canceled) = readFirstStatusLine(fd: statusPipe[0], timeoutSeconds: 10)
+        if canceled {
+            _ = reapChild(childPID)
+            return .canceled
+        }
         if firstLine == "STATUS:ATTACHED" {
             writeStatus(USBLiveStatus(state: .attached, detail: nil, deviceName: displayName))
             let handle = ChildProcessWatcher(pid: childPID, readFD: dup(statusPipe[0])) { [weak self] line in
                 guard let self else { return }
-                if line == "STATUS:DISCONNECTED" {
-                    self.writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: displayName))
-                }
+                self.handleRuntimeStatusLine(line, displayName: displayName)
                 self.lock.lock()
                 let fd = self.wakePipeWrite
                 self.lock.unlock()
@@ -677,7 +764,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                 watcher: handle,
                 desired: desired,
                 rawSelector: rawSelector,
-                controlGeneration: controlGeneration,
+                control: control,
                 locationId: locationId
             )
             return .running
@@ -690,6 +777,7 @@ final class NativeUSBBridge: @unchecked Sendable {
     private func runPrivilegedClient(
         clientURL: URL,
         device: USBDeviceIdentity,
+        desired: USBDeviceIdentity,
         locationId: Int,
         displayName: String
     ) -> AttachOutcome {
@@ -703,7 +791,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             String(format: "0x%08x", UInt32(truncatingIfNeeded: locationId)),
             "\(qemuPID)",
             "\(appPID)",
-            Self.serialSpec(for: device),
+            Self.serialSpec(for: device, desired: desired) ?? "",
         ]
         if let vmRootPath, !vmRootPath.isEmpty { args.append(vmRootPath) }
         process.arguments = args
@@ -726,15 +814,33 @@ final class NativeUSBBridge: @unchecked Sendable {
         lock.unlock()
 
         let readFD = stdoutPipe.fileHandleForReading.fileDescriptor
-        let firstLine = readFirstStatusLine(fd: readFD, timeoutSeconds: 15)
-        if firstLine == "STATUS:ATTACHED" {
+        let (firstLine, canceled) = readFirstStatusLine(fd: readFD, timeoutSeconds: 15)
+        if !canceled && firstLine == "STATUS:ATTACHED" {
             writeStatus(USBLiveStatus(state: .attached, detail: nil, deviceName: displayName))
-            // Drain both pipes asynchronously so neither pipe buffer can ever stall the client.
+            // Drain stderr asynchronously so its pipe buffer can never stall the client.
             DispatchQueue.global(qos: .utility).async {
                 _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             }
+            // Read subsequent status lines line-by-line so QEMU rejections or
+            // disconnects update usb-status.json and apply retry backoff.
+            let dupOutFD = dup(readFD)
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                if dupOutFD >= 0 {
+                    var buffer = Data()
+                    var byte: UInt8 = 0
+                    while Darwin.read(dupOutFD, &byte, 1) == 1 {
+                        if byte == UInt8(ascii: "\n") {
+                            if let line = String(data: buffer, encoding: .utf8) {
+                                self?.handleRuntimeStatusLine(line, displayName: displayName)
+                            }
+                            buffer.removeAll(keepingCapacity: true)
+                        } else if buffer.count < 1024 {
+                            buffer.append(byte)
+                        }
+                    }
+                    Darwin.close(dupOutFD)
+                }
+                stdoutPipe.fileHandleForReading.closeFile()
                 process.waitUntilExit()
                 guard let self else { return }
                 self.lock.lock()
@@ -753,6 +859,9 @@ final class NativeUSBBridge: @unchecked Sendable {
             activeChildLocation = nil
         }
         lock.unlock()
+        if canceled {
+            return .canceled
+        }
         let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         let errText = String(decoding: errData.prefix(2_048), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -776,24 +885,29 @@ final class NativeUSBBridge: @unchecked Sendable {
         watcher: ChildProcessWatcher,
         desired: USBDeviceIdentity,
         rawSelector: String,
-        controlGeneration: UInt64,
+        control: USBControlPayload,
         locationId: Int
     ) {
+        var reaped = false
         defer {
-            _ = reapChild(pid)
+            if !reaped { _ = reapChild(pid) }
             watcher.stop()
         }
         while !hasStopped, processAlive() {
             if isHostSleeping { break }
             var status: Int32 = 0
-            if waitpid(pid, &status, WNOHANG) != 0 { break }
+            let done = waitpid(pid, &status, WNOHANG)
+            if done == pid || (done < 0 && errno == ECHILD) {
+                reaped = true
+                break
+            }
             let latest = USBPrivateJSONFile.read(USBControlPayload.self, from: controlURL) ?? .disabled
             if latest != currentControl { break }
             let connected = HostUSBDevices.connected(vmStoragePath: vmRootPath)
             let match = USBPassthroughPolicy.match(desired, from: connected)
             if match == .ambiguous && desired.survivesAnyPort {
                 // Record ambiguity before child teardown so a transient duplicate cannot slip past.
-                recordAmbiguity(selector: rawSelector, generation: controlGeneration)
+                recordAmbiguity(selector: rawSelector, selectionId: control.selectionId, generation: control.generation)
                 break
             }
             guard case .connected(let matched) = match,
@@ -802,10 +916,14 @@ final class NativeUSBBridge: @unchecked Sendable {
         }
     }
 
-    private func readFirstStatusLine(fd: Int32, timeoutSeconds: Int) -> String? {
+    private func readFirstStatusLine(fd: Int32, timeoutSeconds: Int) -> (line: String?, canceled: Bool) {
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeoutSeconds))
         var accumulated = Data()
         while !hasStopped, !isHostSleeping, ContinuousClock.now < deadline {
+            let latest = USBPrivateJSONFile.read(USBControlPayload.self, from: controlURL) ?? .disabled
+            if latest != currentControl {
+                return (nil, true)
+            }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let rc = Darwin.poll(&pfd, 1, 100)
             if rc > 0 {
@@ -813,7 +931,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                 let n = Darwin.read(fd, &byte, 1)
                 if n <= 0 { break }
                 if byte == UInt8(ascii: "\n") {
-                    return String(data: accumulated, encoding: .utf8)
+                    return (String(data: accumulated, encoding: .utf8), false)
                 }
                 accumulated.append(byte)
                 if accumulated.count > 1024 { break }
@@ -821,7 +939,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                 break
             }
         }
-        return accumulated.isEmpty ? nil : String(data: accumulated, encoding: .utf8)
+        return (accumulated.isEmpty ? nil : String(data: accumulated, encoding: .utf8), hasStopped || isHostSleeping)
     }
 
     private func classifyStatus(line: String?, exitStatus: Int32) -> AttachOutcome {

@@ -62,9 +62,57 @@ struct USBPassthroughTests {
         #expect(!savedDup.survivesAnyPort)
         #expect(savedDup.locationId == 0x0110_0000)
 
-        for placeholder in ["", "   ", "00000000", "FFFFFFFF", "None", "UNKNOWN", "default", "bad\nserial"] {
+        for placeholder in ["", "   ", "00000000", "FFFFFFFF", "None", "UNKNOWN", "default", "bad\nserial", "é", "éé"] {
             #expect(USBDeviceIdentity.validSerial(placeholder) == nil)
         }
+        #expect(USBDeviceIdentity.validSerial("café-123") == "café-123")
+        #expect(USBDeviceIdentity.validSerial("Éé") == "Éé")
+    }
+
+    @Test("legacy port-only saved USB devices still match adapters that report a serial number")
+    func legacySavedDeviceStillMatchesSerialDevice() throws {
+        // Pre-upgrade settings.json stored only VID, PID, name, and locationId.
+        let legacyJSON = Data("""
+        {"schemaVersion":1,"isEnabled":true,"device":{"vendorId":1452,"productId":4776,"name":"iPhone","locationId":17825792}}
+        """.utf8)
+        let suite = "omarchy-usb-legacy-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(legacyJSON, forKey: USBDevicePreferenceStore.key)
+
+        let store = USBDevicePreferenceStore(defaults: defaults)
+        let loaded = store.load()
+        let saved = try #require(loaded.device)
+        #expect(saved.serialNumber == nil)
+        #expect(!saved.expectsNoSerial)
+
+        let connectedWithSerial = USBDeviceIdentity(
+            vendorId: 0x05AC, productId: 0x12A8, name: "iPhone",
+            locationId: 0x0110_0000, serialNumber: "SERIAL012345"
+        )
+        #expect(USBPassthroughPolicy.match(saved, from: [connectedWithSerial]) == .connected(connectedWithSerial))
+
+        // By contrast, a newly saved serial-less device pins expectsNoSerial and rejects a serial-bearing swap.
+        let newlySavedNoSerial = iPhone.savedSelection(among: [iPhone])
+        #expect(newlySavedNoSerial.expectsNoSerial)
+        #expect(USBPassthroughPolicy.match(newlySavedNoSerial, from: [connectedWithSerial]) == .absent)
+        #expect(USBPassthroughPolicy.match(newlySavedNoSerial, from: [iPhone]) == .connected(iPhone))
+        let wire = try #require(USBPassthroughPolicy.wireSelector(for: newlySavedNoSerial))
+        #expect(wire == "vid=05ac,pid=12a8,location=0x01100000,serial=none")
+        #expect(USBPassthroughPolicy.parseWireSelector(wire)?.expectsNoSerial == true)
+    }
+
+    @Test("explicit Security Key environment suppresses saved USB device passthrough so launch succeeds")
+    func fidoEnvironmentSuppressesSavedUSBDevice() {
+        let config = USBPassthroughLaunchConfiguration.make(
+            baseEnvironment: [FIDODevicePolicy.environmentKey: "0x2a"],
+            preference: USBDevicePreference(device: iPhone, isEnabled: true, selectionId: "sel-1"),
+            connected: []
+        )
+        #expect(config.device == nil)
+        #expect(config.environment[USBPassthroughPolicy.deviceEnvironmentKey] == nil)
+        #expect(config.environment[USBPassthroughPolicy.selectionIdEnvironmentKey] == nil)
+        #expect(config.environment[FIDODevicePolicy.environmentKey] == "0x2a")
     }
 
     @Test("wire selector validation rejects malformed selectors")
@@ -334,7 +382,7 @@ struct USBPassthroughTests {
         #expect(persistent.load().device == iPhone)
     }
 
-    @Test("atomic ambiguity recording never clobbers a concurrent disable or different selection")
+    @Test("atomic ambiguity recording checks selectionId so stale observations never lock a newer selection")
     func atomicAmbiguityRecordingDoesNotClobber() throws {
         let suite = "omarchy-usb-atomic-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -348,29 +396,56 @@ struct USBPassthroughTests {
         let selector = try #require(USBPassthroughPolicy.wireSelector(for: serialDevice))
 
         // Different device saved: recording ambiguity for the old selector must not touch it.
-        try store.save(USBDevicePreference(device: iPhone, isEnabled: true))
-        let matchedDifferent = try store.recordAmbiguousIfMatching(selector: selector)
+        try store.save(USBDevicePreference(device: iPhone, isEnabled: true, selectionId: "sel-1"))
+        let matchedDifferent = try store.recordAmbiguousIfMatching(selector: selector, selectionId: "sel-1")
         #expect(!matchedDifferent)
-        #expect(store.load() == USBDevicePreference(device: iPhone, isEnabled: true))
+        #expect(store.load() == USBDevicePreference(device: iPhone, isEnabled: true, selectionId: "sel-1"))
 
-        // Matching device saved: recording ambiguity sets requiresReselection without losing enabled state.
-        try store.save(USBDevicePreference(device: serialDevice, isEnabled: true))
-        let matchedSame = try store.recordAmbiguousIfMatching(selector: selector)
+        // Same selector but newer selectionId (user explicitly reselected): stale observation must not lock it.
+        try store.save(USBDevicePreference(device: serialDevice, isEnabled: true, selectionId: "sel-new"))
+        let matchedStale = try store.recordAmbiguousIfMatching(selector: selector, selectionId: "sel-old")
+        #expect(!matchedStale)
+        #expect(!store.load().requiresReselection)
+
+        // Matching selector AND selectionId: recording ambiguity sets requiresReselection.
+        let matchedSame = try store.recordAmbiguousIfMatching(selector: selector, selectionId: "sel-new")
         #expect(matchedSame)
         #expect(store.load().requiresReselection)
         #expect(store.load().activeDevice == nil)
     }
 
-    @Test("private JSON control publishing increments generation monotonically and throws on unwritable path")
+    @Test("disposable session store retains runtime ambiguity markers across toggles and restarts")
+    func disposableSessionStoreSyncsRuntimeAmbiguity() throws {
+        let suite = "omarchy-usb-disp-ambig-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let persistent = USBDevicePreferenceStore(defaults: defaults)
+        let disposable = USBDeviceSessionStore(persistent: persistent, isDisposable: true)
+
+        let serialDevice = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Flash",
+            locationId: nil, serialNumber: "SER88888"
+        )
+        let selector = try #require(USBPassthroughPolicy.wireSelector(for: serialDevice))
+        try disposable.save(USBDevicePreference(device: serialDevice, isEnabled: true, selectionId: "sel-disp-1"))
+        disposable.syncRuntimeAmbiguity(USBAmbiguityMarker(selector: selector, selectionId: "sel-disp-1", generation: 1))
+        #expect(disposable.load().requiresReselection)
+        #expect(disposable.load().activeDevice == nil)
+    }
+
+    @Test("private JSON control publishing checks bridge presence, increments generation, and throws on unwritable path")
     func controlPublishIncrementsGeneration() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-ctl-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        try USBControlPayload.publish(preference: USBDevicePreference(device: iPhone, isEnabled: true), in: dir)
+        #expect(!USBControlPayload.isBridgeActive(in: dir))
+        try USBControlPayload.publish(preference: USBDevicePreference(device: iPhone, isEnabled: true, selectionId: "sel-a"), in: dir)
+        #expect(USBControlPayload.isBridgeActive(in: dir))
         let first = try #require(USBPrivateJSONFile.read(USBControlPayload.self, from: dir.appendingPathComponent("usb-control.json")))
         #expect(first.generation == 1)
         #expect(first.isEnabled)
+        #expect(first.selectionId == "sel-a")
         #expect(first.selector == "vid=05ac,pid=12a8,location=0x01100000")
 
         try USBControlPayload.publish(preference: .disabled, in: dir)

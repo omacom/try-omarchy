@@ -47,7 +47,7 @@ Choose one external USB device in the launcher's **Sharing** pane — or in **Se
 - **Changes apply live.** You can attach, switch, turn off, unplug, and replug devices while Omarchy is running without restarting or stalling the VM.
 - **Driverless devices work right away.** Debug probes, SDR receivers, and custom boards attach without extra setup.
 - **macOS-managed devices use the USB helper.** Drives, serial adapters, audio interfaces, webcams, and phones need a one-time approval of the USB helper in System Settings (use **Set Up / Repair USB Helper…** inside the USB Device picker).
-- **Drives unmount safely.** Mounted USB drives are cleanly unmounted on macOS before Omarchy takes them, and remount on macOS automatically when you turn passthrough off, quit Omarchy, or sleep your Mac. If a file is open on macOS, close it and try again.
+- **Drives unmount safely.** Mounted USB drives unmount on macOS before Omarchy takes them and remount automatically when returned. If a file is open on macOS, close it and Omarchy retries automatically. Eject or unmount drives inside Omarchy before turning passthrough off, switching devices, quitting Omarchy, or sleeping your Mac so Linux flushes pending writes before macOS remounts the drive.
 - **Devices with a serial number follow across ports.** Devices without a unique serial number stay tied to the USB port you selected.
 - **Safety limits.** Hubs, built-in Mac hardware, the macOS boot disk, and any drive holding your Omarchy VM cannot be passed through.
 - **Security keys.** For FIDO2/WebAuthn keys, prefer the dedicated **Security Key** integration so your Mac keeps access when Omarchy isn't using the key.

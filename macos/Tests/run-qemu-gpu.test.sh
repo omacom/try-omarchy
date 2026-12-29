@@ -52,7 +52,7 @@ case $1 in
   --host-timezone) echo America/Sao_Paulo ;;
   --sparsify) exit 0 ;;
   --validate-usb-device)
-    [[ $# == 2 && $2 =~ ^vid=[0-9a-f]{4},pid=[0-9a-f]{4},(location=0x[0-9a-f]{8}(,serial=([0-9a-f]{2})+)?|serial=([0-9a-f]{2})+)$ && $2 != *location=0x??000000* ]] && exit 0
+    [[ $# == 2 && $2 =~ ^vid=[0-9a-f]{4},pid=[0-9a-f]{4},(location=0x[0-9a-f]{8}(,serial=(none|([0-9a-f]{2})+))?|serial=([0-9a-f]{2})+)$ && $2 != *location=0x??000000* ]] && exit 0
     exit 1
     ;;
   *) exit 1 ;;

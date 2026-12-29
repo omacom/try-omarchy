@@ -31,7 +31,7 @@ The USB helper follows the same trust model as the bridged networking daemon:
 - **Blocklist:** USB hubs, built-in Mac devices, non-removable devices, the disk holding macOS (`/`), and the disk holding the active Omarchy VM workspace are blocked in both the Swift picker/bridge and the C server/daemon.
 - **Identity:** A device with a unique valid serial number is saved by vendor ID, product ID, and serial number so it follows across USB ports. Devices without a valid serial (or with duplicate connected serials) are pinned to their exact IOKit `locationID` (controller bus and contiguous port chain). If two connected devices ever share a saved serial number, forwarding locks out until the user explicitly chooses a device again.
 - **Disposable VMs:** Ephemeral launches keep their USB selection in memory for that session and never modify the persistent workspace's saved device.
-- **Sleep and wake:** Before macOS sleeps, the bridge synchronously terminates and reaps the active USB server so the device is cleanly released back to macOS before `IOAllowPowerChange`. After wake, it waits 1.5 seconds for USB re-enumeration before reattaching.
+- **Sleep and wake:** Before macOS sleeps, the bridge synchronously terminates and reaps the active USB server (allowing up to 16 seconds, covering libusb Darwin's 10-second re-enumeration window) so the device is cleanly released back to macOS before `IOAllowPowerChange`. Eject or unmount drives inside Omarchy before detaching or sleeping so Linux flushes pending writes before macOS remounts them. After wake, the bridge waits 1.5 seconds for USB re-enumeration before reattaching.
 
 ## Legacy developer override
 

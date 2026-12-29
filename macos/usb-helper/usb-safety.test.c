@@ -40,12 +40,20 @@ int main(void) {
     assert(usb_safety_check_properties(0, false, true, 0x01100000, 0, 0) == USB_SAFETY_NON_REMOVABLE);
     assert(usb_safety_check_properties(0, false, false, 0x02100000, 0x02100000, 0) == USB_SAFETY_BOOT_DISK);
     assert(usb_safety_check_properties(0, false, false, 0x03100000, 0, 0x03100000) == USB_SAFETY_VM_DISK);
+    uint32_t multi_vm[2] = {0x02100000, 0x04100000};
+    assert(usb_safety_check_properties_multi(0, false, false, 0x04100000, NULL, 0, multi_vm, 2) == USB_SAFETY_VM_DISK);
+    assert(usb_safety_check_properties_multi(0, false, false, 0x05100000, NULL, 0, multi_vm, 2) == USB_SAFETY_OK);
 
     assert(usb_valid_serial_string("ABC12345"));
+    assert(usb_valid_serial_string("caf\xc3\xa9-123"));
+    assert(usb_valid_serial_string("\xc3\x89\xc3\xa9"));
+    assert(!usb_valid_serial_string("\xc3\xa9"));
+    assert(!usb_valid_serial_string("\xc3\xa9\xc3\xa9"));
     assert(!usb_valid_serial_string("00000000"));
     assert(!usb_valid_serial_string("None"));
     assert(!usb_valid_serial_string("bad\nserial"));
     assert(usb_serial_matches_spec("ABC12345", "hex:4142433132333435"));
+    assert(usb_serial_matches_spec("caf\xc3\xa9-123", "hex:636166c3a92d313233"));
     assert(!usb_serial_matches_spec("XYZ99999", "hex:4142433132333435"));
     assert(!usb_serial_matches_spec("", "hex:4142433132333435"));
     assert(usb_serial_matches_spec("", "none"));

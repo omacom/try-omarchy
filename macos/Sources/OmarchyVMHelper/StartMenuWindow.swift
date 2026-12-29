@@ -452,6 +452,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         // Returning from Settings or a system prompt must not rebuild the
         // launcher, probe VM storage, or disturb an open sheet or its draft.
         refreshPermissionStatus()
+        usbDeviceEditor?.serviceChanged()
     }
 
     private func updatePermissionState() {
@@ -848,7 +849,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             preference: USBDevicePreference(
                 device: usbState.device,
                 isEnabled: usbState.isEnabled,
-                requiresReselection: usbState.requiresReselection
+                requiresReselection: usbState.requiresReselection,
+                selectionId: usbState.selectionId
             ),
             connected: connectedUSBDevices(),
             service: usbService,
@@ -869,7 +871,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         if let error = saveUSBDevice(USBDevicePreference(
             device: device,
             isEnabled: isEnabled,
-            requiresReselection: usbState.requiresReselection
+            requiresReselection: usbState.requiresReselection,
+            selectionId: usbState.selectionId
         )) {
             let alert = NSAlert()
             alert.alertStyle = .warning

@@ -198,6 +198,21 @@ struct USBServiceControls {
     let isReady: @MainActor () -> Bool
     let repair: (@MainActor () async throws -> Void)?
     let remove: (@MainActor () async throws -> Void)?
+    let observe: (@MainActor (@escaping @MainActor () -> Void) -> () -> Void)?
+
+    init(
+        status: @escaping @MainActor () -> String,
+        isReady: @escaping @MainActor () -> Bool,
+        repair: (@MainActor () async throws -> Void)?,
+        remove: (@MainActor () async throws -> Void)?,
+        observe: (@MainActor (@escaping @MainActor () -> Void) -> () -> Void)? = nil
+    ) {
+        self.status = status
+        self.isReady = isReady
+        self.repair = repair
+        self.remove = remove
+        self.observe = observe
+    }
 
     static var thisApp: Self {
         Self(
@@ -214,17 +229,31 @@ struct USBServiceControls {
             let text = "Only driverless USB devices are available in \(productName)."
             return Self(status: { text }, isReady: { false }, repair: nil, remove: nil)
         }
-        // Cache helper status off the main actor so opening or refreshing
-        // Settings never stalls on an unresponsive launch daemon.
+        // Cache helper status off the main actor and notify open pickers once
+        // the check completes so status never stays stuck on "Checking…".
         final class CachedStatus: @unchecked Sendable {
             private let lock = NSLock()
             private var text = "Checking USB helper…"
             private var ready = false
             private var checking = false
+            private var observers: [UUID: @MainActor () -> Void] = [:]
 
             func snapshot() -> (String, Bool) {
                 lock.lock(); defer { lock.unlock() }
                 return (text, ready)
+            }
+
+            func addObserver(_ handler: @escaping @MainActor () -> Void) -> () -> Void {
+                let id = UUID()
+                lock.lock()
+                observers[id] = handler
+                lock.unlock()
+                return { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    self.observers.removeValue(forKey: id)
+                    self.lock.unlock()
+                }
             }
 
             func refresh(layout: USBServiceLayout, productName: String) {
@@ -245,7 +274,12 @@ struct USBServiceControls {
                         self.ready = false
                     }
                     self.checking = false
+                    let callbacks = Array(self.observers.values)
                     self.lock.unlock()
+                    guard !callbacks.isEmpty else { return }
+                    Task { @MainActor in
+                        for callback in callbacks { callback() }
+                    }
                 }
             }
         }
@@ -258,7 +292,12 @@ struct USBServiceControls {
             },
             isReady: { cache.snapshot().1 },
             repair: nil,
-            remove: nil
+            remove: nil,
+            observe: { handler in
+                let cancel = cache.addObserver(handler)
+                cache.refresh(layout: layout, productName: productName)
+                return cancel
+            }
         )
     }
 }

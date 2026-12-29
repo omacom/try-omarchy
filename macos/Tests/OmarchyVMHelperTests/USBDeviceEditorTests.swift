@@ -85,23 +85,23 @@ struct USBDeviceEditorTests {
         #expect(editor.saveEnabled)
     }
 
-    @Test("blocked VM and boot disks appear disabled and cannot be selected")
+    @Test("blocked VM and boot disks appear once, disabled, even when previously saved")
     func blockedDiskIsDisabled() throws {
         _ = NSApplication.shared
         let vmDisk = USBDeviceIdentity(
             vendorId: 0x1058, productId: 0x2620, name: "External SSD",
             locationId: 0x0130_0000, isBlockedVMDisk: true
         )
-        let editor = makeEditor(connected: [vmDisk])
+        let editor = makeEditor(saved: vmDisk, connected: [vmDisk])
         let popup = try popup(in: editor)
-        #expect(popup.numberOfItems == 1)
+        #expect(!popup.itemTitles.contains { $0.hasPrefix("Not connected:") })
         #expect(popup.item(at: 0)?.isEnabled == false)
         #expect(popup.item(at: 0)?.title.contains("Contains this VM") == true)
         #expect(editor.selectedDevice == nil)
         #expect(!editor.saveEnabled)
     }
 
-    @Test("a saved serial that becomes ambiguous while the sheet is open stays locked out")
+    @Test("a saved serial that becomes ambiguous refuses auto-selection and Save until an explicit choice is made")
     func ambiguousSerialCannotBeSavedAsNotConnected() throws {
         _ = NSApplication.shared
         let saved = USBDeviceIdentity(
@@ -116,8 +116,13 @@ struct USBDeviceEditorTests {
             vendorId: 0x1234, productId: 0x5678, name: "Adapter",
             locationId: 0x0210_0000, serialNumber: "DUPSER01"
         )
+        // Opening directly while ambiguous or requiring reselection must NOT auto-select unitA.
+        let lockedEditor = makeEditor(saved: saved, requiresReselection: true, connected: [unitA, unitB])
+        #expect(lockedEditor.selectedDevice == nil)
+        #expect(!lockedEditor.saveEnabled)
+
+        // Becoming ambiguous while open and then unplugging must not offer "Not connected:".
         let editor = makeEditor(saved: saved, connected: [unitA])
-        // Second identical-serial device plugs in, then both unplug.
         editor.reload(connected: [unitA, unitB])
         editor.reload(connected: [])
         let popup = try popup(in: editor)

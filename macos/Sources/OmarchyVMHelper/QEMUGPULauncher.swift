@@ -37,6 +37,7 @@ enum QEMUGPURuntimeEnvironment {
             SharedFolderPolicy.environmentKey,
             USBPassthroughPolicy.environmentKey,
             USBPassthroughPolicy.deviceEnvironmentKey,
+            USBPassthroughPolicy.selectionIdEnvironmentKey,
             FIDODevicePolicy.environmentKey,
             PortForwardPolicy.environmentKey,
             VMResourceLaunchConfiguration.cpuEnvironmentKey,
