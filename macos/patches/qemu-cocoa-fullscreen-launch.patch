@@ -228,7 +228,7 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      if (isAbsoluteEnabled && isMouseGrabbed) {
 +        NSWindow *window = [self window];
 +        if ([self usesImmersivePointerTracking] && [self coversNotch] &&
-+            [NSApp isActive] && [window isKeyWindow] &&
++            [NSApp isActive] && [self vmHasTheKeyboard] &&
 +            [window level] == NSStatusWindowLevel && !menuTracking &&
 +            !notchLeaving && !head->full_screen_entering && !keyboard_released) {
 +            NSScreen *screen = [window screen];
