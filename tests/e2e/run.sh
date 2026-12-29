@@ -331,7 +331,7 @@ boot_start=$SECONDS
 # real host supervisor stays waiting cleanly while fido-check.py exercises the
 # live guest bridge, UHID device, udev ACLs, and on-demand acquire/release.
 fido_simulated=0
-if ((!run_mode)) && [[ -z ${OMARCHY_QEMU_GPU_FIDO_DEVICE:-} ]]; then
+if [[ -z ${OMARCHY_QEMU_GPU_FIDO_DEVICE:-} ]]; then
   fido_simulated=1
   launch_env+=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=ffff,pid=ffff,location=0x01100000)
 fi
