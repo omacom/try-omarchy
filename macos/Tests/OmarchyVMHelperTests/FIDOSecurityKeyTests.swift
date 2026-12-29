@@ -1373,29 +1373,57 @@ struct FIDOSecurityKeyTests {
 
     @Test("pre-init toggle re-reads the initialized workspace instead of overwriting a bridge lockout")
     func preInitToggleDoesNotOverwriteLockoutWhenWorkspaceInitializesConcurrently() throws {
+        final class InitInjectingStorage: LauncherSettingsStorage {
+            let wrapped: LauncherSettingsFile
+            let onFirstUpdate: () throws -> Void
+            var armed = false
+            var fired = false
+
+            init(_ wrapped: LauncherSettingsFile, onFirstUpdate: @escaping () throws -> Void) {
+                self.wrapped = wrapped
+                self.onFirstUpdate = onFirstUpdate
+            }
+
+            func settingData(forKey key: String) -> Data? { wrapped.settingData(forKey: key) }
+            func setSettingData(_ data: Data, forKey key: String) throws { try wrapped.setSettingData(data, forKey: key) }
+            func removeSetting(forKey key: String) throws { try wrapped.removeSetting(forKey: key) }
+            var untrustedReason: String? { wrapped.untrustedReason }
+
+            func updateSettingData(forKey key: String, _ change: (Data?) throws -> Data?) throws {
+                try wrapped.updateSettingData(forKey: key) { current in
+                    if self.armed && !self.fired {
+                        self.fired = true
+                        try self.onFirstUpdate()
+                    }
+                    return try change(current)
+                }
+            }
+        }
+
         let fixture = try LauncherSettingsFixture()
         let launcherSettings = fixture.vmSettings()
-        let launcher = SecurityKeyPreferenceStore(storage: launcherSettings)
-        let bridge = SecurityKeyPreferenceStore(storage: fixture.vmSettings(writable: false, adopts: false))
+        let bridgeSettings = fixture.vmSettings(writable: false, adopts: false)
         let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+
+        // Simulate workspace initialization + another process's bridge lockout occurring
+        // between the pre-init read and the post-write readiness check inside setEnabled().
+        let spy = InitInjectingStorage(launcherSettings) {
+            try fixture.markWorkspace()
+            try bridgeSettings.updateSettingData(forKey: SecurityKeyPreferenceStore.key) { current in
+                guard let current,
+                      var object = try JSONSerialization.jsonObject(with: current) as? [String: Any] else {
+                    return nil
+                }
+                object["requiresReselection"] = true
+                return try JSONSerialization.data(withJSONObject: object)
+            }
+        }
+        let launcher = SecurityKeyPreferenceStore(storage: spy)
         try launcher.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
         let originalID = try #require(launcher.load().selectionID)
 
-        // Simulate workspace initialization + bridge lockout occurring after pre-init read and before write.
-        var simulatedInit = false
-        try launcherSettings.updateSettingData(forKey: SecurityKeyPreferenceStore.key) { current in
-            if !simulatedInit {
-                simulatedInit = true
-                try fixture.markWorkspace()
-                #expect(bridge.recordAmbiguousIfMatching(savedKey.selector, selectionID: originalID))
-            }
-            guard let current,
-                  var object = try JSONSerialization.jsonObject(with: current) as? [String: Any] else {
-                return nil
-            }
-            object["isEnabled"] = false
-            return try JSONSerialization.data(withJSONObject: object)
-        }
+        spy.armed = true
+        try launcher.setEnabled(false, expectedSelector: savedKey.selector)
 
         let finalPreference = SecurityKeyPreferenceStore(storage: fixture.vmSettings(legacy: false)).load()
         #expect(finalPreference.selectionID == originalID)
@@ -1676,5 +1704,333 @@ struct FIDOSecurityKeyTests {
         #expect(disconnectingPopup.item(at: 0)?.title.hasPrefix("Disconnected:") == true)
         #expect(disconnectingDetail.stringValue.contains("No supported USB security keys are connected"))
         #expect(!disconnectingEditor.saveEnabled)
+    }
+
+    @Test("switching VMs mid-read never migrates or deletes another VM's staged security key")
+    func switchingVMMidReadDoesNotMoveStagedKeyBetweenVMs() throws {
+        let suite = "dev.tryomarchy.test.fido-switch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let vmA = base.appendingPathComponent("vm-a", isDirectory: true)
+        let vmB = base.appendingPathComponent("vm-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: vmA, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: vmB, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let markerA = vmA.appendingPathComponent(StorageLocationPolicy.rootMarkerName)
+        FileManager.default.createFile(
+            atPath: markerA.path,
+            contents: Data((StorageLocationPolicy.rootMarkerContent + "\n").utf8),
+            attributes: [.posixPermissions: 0o600]
+        )
+
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        // Stage a security key for uninitialized VM B.
+        let storeB = SecurityKeyPreferenceStore(storage: LauncherSettingsFile.vmSettings(
+            legacy: defaults, legacyIsWritable: true, adoptsLegacy: { false }, root: { vmB }
+        ))
+        try storeB.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+        #expect(storeB.load().activeKey == savedKey)
+
+        // Simulate switching from VM A to VM B right after the first root lookup during a read.
+        var rootLookups = 0
+        let switchingSettings = LauncherSettingsFile.vmSettings(
+            legacy: defaults,
+            legacyIsWritable: true,
+            adoptsLegacy: { false },
+            root: {
+                rootLookups += 1
+                return rootLookups == 1 ? vmA : vmB
+            }
+        )
+        let switchingStore = SecurityKeyPreferenceStore(storage: switchingSettings)
+        #expect(switchingStore.load() == .disabled)
+        #expect(rootLookups == 1)
+
+        // VM A must not have adopted VM B's key, and VM B's staged key must still be intact.
+        let storeA = SecurityKeyPreferenceStore(storage: LauncherSettingsFile.vmSettings(
+            legacy: defaults, legacyIsWritable: true, adoptsLegacy: { false }, root: { vmA }
+        ))
+        #expect(storeA.load() == .disabled)
+        #expect(storeB.load().activeKey == savedKey)
+    }
+
+    @Test("matching FIDO environment override keeps the saved selection ID for lockout while unrelated overrides do not")
+    func matchingOverridePreservesSelectionIDForLockoutWhileUnrelatedOverrideDoesNot() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let store = SecurityKeyPreferenceStore(storage: fixture.vmSettings())
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try store.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+        let saved = store.load()
+        let savedID = try #require(saved.selectionID)
+
+        // Unrelated override must not carry the saved VM's selection ID.
+        let unrelatedSelector = FIDODeviceSelector.serial(vendorId: 0x1050, productId: 0x0407, serial: "OTHER999")
+        let unrelatedLaunch = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [FIDODevicePolicy.environmentKey: unrelatedSelector.wireValue],
+            preference: saved,
+            connected: [yubiKey]
+        )
+        #expect(unrelatedLaunch.environment[SecurityKeyPreferenceStore.selectionEnvironmentKey] == nil)
+
+        // Matching serial override carries the saved selection ID so a bridge lockout persists for later launches.
+        let matchingLaunch = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [FIDODevicePolicy.environmentKey: savedKey.selector.wireValue],
+            preference: saved,
+            connected: [yubiKey]
+        )
+        #expect(matchingLaunch.environment[SecurityKeyPreferenceStore.selectionEnvironmentKey] == savedID.uuidString)
+
+        let bridge = SecurityKeyPreferenceStore(storage: fixture.vmSettings(writable: false, adopts: false))
+        let envID = try #require(matchingLaunch.environment[SecurityKeyPreferenceStore.selectionEnvironmentKey].flatMap(UUID.init(uuidString:)))
+        #expect(bridge.recordAmbiguousIfMatching(savedKey.selector, selectionID: envID))
+
+        // Next ordinary launch without the override refuses to forward the remaining twin.
+        let twin = FIDODeviceIdentity(
+            registryID: 0x709,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0240_0000
+        )
+        let ordinaryLaunch = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [:],
+            preference: store.load(),
+            connected: [twin]
+        )
+        #expect(ordinaryLaunch.key == nil)
+        #expect(ordinaryLaunch.environment[FIDODevicePolicy.environmentKey] == nil)
+    }
+
+    @Test("explicit pre-boot state root allows staging save and reset while offline VM folders stay protected")
+    func newExplicitStateRootAllowsPreBootSaveAndResetWhileOfflineFolderStaysProtected() throws {
+        let suite = "dev.tryomarchy.test.fido-explicit-root-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("omarchy-explicit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let newRoot = parent.appendingPathComponent("first-boot-vm", isDirectory: true)
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+
+        // Explicit OMARCHY_QEMU_GPU_STATE_ROOT before first boot: Save and Reset both succeed.
+        let explicitSettings = LauncherSettingsFile.vmSettings(
+            legacy: defaults,
+            legacyIsWritable: true,
+            adoptsLegacy: { false },
+            allowsMissingRoot: true,
+            root: { newRoot }
+        )
+        let explicitStore = SecurityKeyPreferenceStore(storage: explicitSettings)
+        try explicitStore.save(.disabled)
+        try explicitStore.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+        #expect(explicitStore.load().activeKey == savedKey)
+        try explicitStore.save(.disabled)
+        #expect(explicitStore.load() == .disabled)
+
+        // An unmounted /Volumes/... path stays rejected even with allowsMissingFolder.
+        let offlineVolume = URL(fileURLWithPath: "/Volumes/UnmountedOmarchyDrive-\(UUID().uuidString)/vm", isDirectory: true)
+        #expect(!StorageLocationPolicy.canStageSettings(in: offlineVolume, environment: [:], allowsMissingFolder: true))
+
+        // A missing custom VM folder without explicit state-root override stays protected.
+        let offlineCustomSettings = LauncherSettingsFile.vmSettings(
+            legacy: defaults,
+            legacyIsWritable: true,
+            adoptsLegacy: { false },
+            allowsMissingRoot: false,
+            root: { newRoot }
+        )
+        let offlineStore = SecurityKeyPreferenceStore(storage: offlineCustomSettings)
+        #expect(throws: (any Error).self) { try offlineStore.save(SecurityKeyPreference(key: savedKey, isEnabled: true)) }
+        #expect(throws: (any Error).self) { try offlineStore.save(.disabled) }
+    }
+
+    @Test("security key picker disables autoenablesItems so disabled rows stay disabled after menu validation and mixed hotplug")
+    func securityKeyEditorDisablesAutoenablesItemsAcrossMenuValidationAndMixedHotplug() throws {
+        _ = NSApplication.shared
+        let noSerialOrPort = FIDODeviceIdentity(
+            registryID: 0x610,
+            name: "Mystery Key",
+            isSupported: true,
+            vendorId: 0x1050,
+            productId: 0x0407,
+            serialNumber: nil,
+            locationId: nil
+        )
+        let editor = SecurityKeyEditor(
+            preference: .disabled,
+            connected: [unsupportedKey, noSerialOrPort, yubiKey],
+            save: { _ in nil },
+            didClose: {}
+        )
+        let popup = try #require(Mirror(reflecting: editor).children.first { $0.label == "devices" }?.value as? NSPopUpButton)
+        #expect(!popup.autoenablesItems)
+        popup.menu?.update()
+        #expect(popup.numberOfItems == 3)
+        #expect(popup.item(at: 0)?.isEnabled == false)
+        #expect(popup.item(at: 1)?.isEnabled == false)
+        #expect(popup.item(at: 2)?.isEnabled == true)
+        #expect(editor.selectedKey?.matches(yubiKey) == true)
+        #expect(editor.saveEnabled)
+
+        // Hotplug unplugging the selectable key leaves only disabled rows + Disconnected placeholder.
+        editor.reload(connected: [unsupportedKey, noSerialOrPort])
+        popup.menu?.update()
+        #expect(popup.numberOfItems == 3)
+        #expect(popup.item(at: 0)?.isEnabled == false)
+        #expect(popup.item(at: 1)?.isEnabled == false)
+        #expect(popup.item(at: 2)?.isEnabled == false)
+        #expect(popup.item(at: 2)?.title.hasPrefix("Disconnected:") == true)
+        #expect(editor.selectedKey == nil)
+        #expect(!editor.saveEnabled)
+
+        // Hotplugging a different selectable key keeps disabled rows disabled while enabling the new key.
+        editor.reload(connected: [unsupportedKey, portOnlyKey])
+        popup.menu?.update()
+        #expect(popup.item(at: 0)?.isEnabled == false)
+        #expect(popup.item(at: 1)?.isEnabled == true)
+        #expect(popup.item(at: 2)?.isEnabled == false)
+        #expect(!editor.saveEnabled)
+    }
+
+    @Test("sleep release timeout acknowledges sleep and recovers on wake even when close() itself stalls")
+    func sleepTimeoutAcknowledgesEvenWhenDeviceCloseStalls() throws {
+        final class StalledCloseDevice: FIDOReportDevice, @unchecked Sendable {
+            let writeStarted = DispatchSemaphore(value: 0)
+            let releaseWrite = DispatchSemaphore(value: 0)
+            let closeStarted = DispatchSemaphore(value: 0)
+            let releaseClose = DispatchSemaphore(value: 0)
+            let shouldStall: Bool
+            let onEcho: (([UInt8]) -> Void)?
+
+            init(shouldStall: Bool, onEcho: (([UInt8]) -> Void)? = nil) {
+                self.shouldStall = shouldStall
+                self.onEcho = onEcho
+            }
+
+            func write(_ report: [UInt8]) throws {
+                if shouldStall {
+                    writeStarted.signal()
+                    _ = releaseWrite.wait(timeout: .now() + .seconds(5))
+                } else {
+                    onEcho?(report)
+                }
+            }
+
+            func close() {
+                if shouldStall {
+                    closeStarted.signal()
+                    _ = releaseClose.wait(timeout: .now() + .seconds(5))
+                }
+            }
+        }
+
+        final class Shared: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var connects = 0
+            var peerSockets: [Int32] = []
+            var firstDevice: StalledCloseDevice?
+            let firstCreated = DispatchSemaphore(value: 0)
+            let secondEchoed = DispatchSemaphore(value: 0)
+        }
+        let shared = Shared()
+        defer {
+            shared.lock.lock()
+            let fds = shared.peerSockets
+            let stalled = shared.firstDevice
+            shared.lock.unlock()
+            stalled?.releaseWrite.signal()
+            stalled?.releaseClose.signal()
+            for fd in fds { Darwin.close(fd) }
+        }
+
+        let stalledPacket = FIDOSimulatedFixtures.report(channel: 0x4444_5555)
+        let wakePacket = FIDOSimulatedFixtures.report(channel: 0x6666_7777)
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+        let supervisor = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.alive
+            },
+            matchDevice: { .connected(yubiKey) },
+            connect: {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+                    throw HelperError.io("socketpair failed")
+                }
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                shared.lock.lock()
+                shared.connects += 1
+                let count = shared.connects
+                shared.peerSockets.append(pair[0])
+                shared.lock.unlock()
+                let nonce = Array(repeating: UInt8(count), count: 16)
+                let packet = count == 1 ? stalledPacket : wakePacket
+                let wire = FIDOFrame.hello(nonce).bytes + FIDOFrame.report(packet).bytes
+                _ = wire.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+                return pair[1]
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 20,
+            sleepReleaseTimeout: .milliseconds(80),
+            sleepAbortTimeout: .milliseconds(80),
+            openDevice: { _, received, _ in
+                shared.lock.lock()
+                let isFirst = shared.firstDevice == nil
+                shared.lock.unlock()
+                if isFirst {
+                    let dev = StalledCloseDevice(shouldStall: true)
+                    shared.lock.lock()
+                    shared.firstDevice = dev
+                    shared.lock.unlock()
+                    shared.firstCreated.signal()
+                    return dev
+                }
+                return StalledCloseDevice(shouldStall: false) { report in
+                    received(report)
+                    if report == wakePacket { shared.secondEchoed.signal() }
+                }
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try supervisor.run() } catch { Issue.record("Unexpected supervisor error: \(error)") }
+            done.signal()
+        }
+        #expect(shared.firstCreated.wait(timeout: .now() + .seconds(2)) == .success)
+        let stalledDevice = try #require({
+            shared.lock.lock(); defer { shared.lock.unlock() }
+            return shared.firstDevice
+        }())
+        #expect(stalledDevice.writeStarted.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Trigger sleep while BOTH write() and close() are wedged: acknowledge() must still fire promptly.
+        let ack = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            supervisor.handleSystemSleep { ack.signal() }
+        }
+        #expect(stalledDevice.closeStarted.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(ack.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Wake recovers on a fresh channel even while both old write() and old close() stay blocked.
+        supervisor.handleSystemWake()
+        #expect(shared.secondEchoed.wait(timeout: .now() + .seconds(3)) == .success)
+
+        stalledDevice.releaseWrite.signal()
+        stalledDevice.releaseClose.signal()
+        shared.lock.lock()
+        shared.alive = false
+        shared.lock.unlock()
+        supervisor.stop()
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
     }
 }

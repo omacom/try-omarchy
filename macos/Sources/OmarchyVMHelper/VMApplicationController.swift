@@ -118,7 +118,8 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         )
         let inheritsStateRoot = baseEnvironment[StorageLocationPolicy.environmentKey]?.isEmpty == false
         let vmSettings = LauncherSettingsFile.vmSettings(legacy: legacyPreferences,
-                                                         adoptsLegacy: { !inheritsStateRoot }) {
+                                                         adoptsLegacy: { !inheritsStateRoot },
+                                                         allowsMissingRoot: inheritsStateRoot) {
             guard inheritsStateRoot || storageLocationStore.problem() == nil else { return nil }
             return QEMUGPUStorageSpaceEstimate.storageRootURL(environment: baseEnvironment,
                                                               preference: storageLocationStore.load())

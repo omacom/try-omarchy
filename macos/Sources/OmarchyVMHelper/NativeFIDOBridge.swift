@@ -130,6 +130,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
     private let openDevice: DeviceOpener
     private let now: () -> ContinuousClock.Instant
     private let sleepReleaseTimeout: Duration
+    private let sleepAbortTimeout: Duration
     private let stateLock = NSLock()
     private var stopped = false
     private var finished = false
@@ -155,12 +156,14 @@ final class NativeFIDOBridge: @unchecked Sendable {
          now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
          initialHostSleeping: Bool = false,
          sleepReleaseTimeout: Duration = .seconds(2),
+         sleepAbortTimeout: Duration = .milliseconds(500),
          openDevice: @escaping DeviceOpener) throws {
         self.descriptor = descriptor
         self.processAlive = processAlive
         self.now = now
         self.hostSleeping = initialHostSleeping
         self.sleepReleaseTimeout = sleepReleaseTimeout
+        self.sleepAbortTimeout = sleepAbortTimeout
         self.openDevice = openDevice
         do {
             let pipe = try makeWakePipe()
@@ -210,8 +213,20 @@ final class NativeFIDOBridge: @unchecked Sendable {
         }
         let writeFD = wakeWrite
         stateLock.unlock()
-        stalledSession?.abort()
+        _ = abortStalledSessionBounded(stalledSession)
         signalWakePipe(writeFD)
+    }
+
+    private func abortStalledSessionBounded(_ stalledSession: FIDOForwardingSession?) -> Bool {
+        guard let stalledSession else { return true }
+        let abortDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            stalledSession.abort()
+            abortDone.signal()
+        }
+        let timeoutNanoseconds = Int64(sleepAbortTimeout.components.seconds) * 1_000_000_000
+            + Int64(sleepAbortTimeout.components.attoseconds / 1_000_000_000)
+        return abortDone.wait(timeout: .now() + .nanoseconds(Int(max(1_000_000, timeoutNanoseconds)))) == .success
     }
 
     private var isStoppedOrDetached: Bool {
@@ -312,9 +327,13 @@ final class NativeFIDOBridge: @unchecked Sendable {
             }
             let wakeFD = wakeWrite
             stateLock.unlock()
-            stalledSession?.abort()
+            let abortFinished = abortStalledSessionBounded(stalledSession)
             onForceRelease?()
-            fputs("[fido-bridge] Timed out waiting for clean FIDO release before sleep; force-closed the FIDO interface.\n", stderr)
+            if abortFinished {
+                fputs("[fido-bridge] Timed out waiting for clean FIDO release before sleep; force-closed the FIDO interface.\n", stderr)
+            } else {
+                fputs("[fido-bridge] Timed out waiting for clean FIDO release before sleep; force-close did not finish before sleep acknowledgement.\n", stderr)
+            }
             signalWakePipe(wakeFD)
         }
         acknowledge()
@@ -594,6 +613,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
     private let busyBackoffMilliseconds: Int32
     private let absentPollMilliseconds: Int32
     private let sleepReleaseTimeout: Duration
+    private let sleepAbortTimeout: Duration
     private let tracker = HostFIDODeviceTracker()
     private final class BridgeRunCompletion: @unchecked Sendable {
         enum Outcome {
@@ -700,6 +720,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         busyBackoffMilliseconds: Int32 = 1000,
         absentPollMilliseconds: Int32 = 2000,
         sleepReleaseTimeout: Duration = .seconds(2),
+        sleepAbortTimeout: Duration = .milliseconds(500),
         startWatcher: @escaping WatcherStarter = { _ in {} },
         initiallyAmbiguousLocked: Bool = false,
         initiallyAmbiguousPersisted: Bool = false,
@@ -716,6 +737,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         self.busyBackoffMilliseconds = busyBackoffMilliseconds
         self.absentPollMilliseconds = absentPollMilliseconds
         self.sleepReleaseTimeout = sleepReleaseTimeout
+        self.sleepAbortTimeout = sleepAbortTimeout
         self.startWatcher = startWatcher
         self.ambiguousSerialObserved = initiallyAmbiguousLocked && selector.isSerialSelector
         self.ambiguousSerialPersisted = self.ambiguousSerialObserved && initiallyAmbiguousPersisted
@@ -898,6 +920,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 now: now,
                 initialHostSleeping: isHostSleeping,
                 sleepReleaseTimeout: sleepReleaseTimeout,
+                sleepAbortTimeout: sleepAbortTimeout,
                 openDevice: { [self] received, failed in
                     guard self.isActiveGeneration(bridgeGeneration) else {
                         throw FIDODeviceOpenError.hostSleeping

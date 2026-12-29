@@ -79,15 +79,18 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     private let legacy: UserDefaults?
     private let legacyIsWritable: Bool
     private let adoptsLegacy: () -> Bool
+    private let allowsMissingRoot: Bool
     private let legacyKeys: [String]
 
     private init(fileName: String, location: Location, legacy: UserDefaults?, legacyIsWritable: Bool,
-                 adoptsLegacy: @escaping () -> Bool, legacyKeys: [String], directory: @escaping () -> URL?) {
+                 adoptsLegacy: @escaping () -> Bool, allowsMissingRoot: Bool = false,
+                 legacyKeys: [String], directory: @escaping () -> URL?) {
         self.fileName = fileName
         self.location = location
         self.legacy = legacy
         self.legacyIsWritable = legacyIsWritable
         self.adoptsLegacy = adoptsLegacy
+        self.allowsMissingRoot = allowsMissingRoot
         self.legacyKeys = legacyKeys
         self.directory = directory
     }
@@ -98,10 +101,12 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         legacy: UserDefaults?,
         legacyIsWritable: Bool = true,
         adoptsLegacy: @escaping () -> Bool = { true },
+        allowsMissingRoot: Bool = false,
         root: @escaping () -> URL?
     ) -> LauncherSettingsFile {
         LauncherSettingsFile(fileName: vmSettingsFileName, location: .workspace, legacy: legacy,
                              legacyIsWritable: legacyIsWritable, adoptsLegacy: adoptsLegacy,
+                             allowsMissingRoot: allowsMissingRoot,
                              legacyKeys: vmSettingKeys, directory: root)
     }
 
@@ -129,7 +134,8 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     }
 
     func updateSettingData(forKey key: String, _ change: (Data?) throws -> Data?) throws {
-        if let folder = readyFolder(creating: false) {
+        let root = directory()?.standardizedFileURL
+        if let root, let folder = readyFolder(for: root, creating: false) {
             try updateLocked(in: folder, key: key, change)
             return
         }
@@ -137,16 +143,16 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
             throw HelperError.io("The settings folder is unavailable.")
         }
         if Self.workspaceScopedOnlyKeys.contains(key) {
-            guard let scoped = scopedPreInitKey(for: key),
-                  let folder = directory()?.standardizedFileURL,
-                  StorageLocationPolicy.canStageSettings(in: folder) else {
+            guard let root,
+                  let scoped = scopedPreInitKey(for: key, folder: root),
+                  StorageLocationPolicy.canStageSettings(in: root, allowsMissingFolder: allowsMissingRoot) else {
                 throw HelperError.io("The settings folder is unavailable.")
             }
             let updated = try change(legacy.data(forKey: scoped))
             if let updated {
                 legacy.set(updated, forKey: scoped)
             }
-            if let folder = readyFolder(creating: false) {
+            if let folder = readyFolder(for: root, creating: false) {
                 try updateLocked(in: folder, key: key, change)
             }
             return
@@ -158,7 +164,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         if let updated {
             legacy.set(updated, forKey: key)
         }
-        if let folder = readyFolder(creating: false) {
+        if let root, let folder = readyFolder(for: root, creating: false) {
             try updateLocked(in: folder, key: key, change)
         }
     }
@@ -174,7 +180,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
             }
             let current = try settings[key].map {
                 try JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed])
-            } ?? legacyData(forKey: key)
+            } ?? legacyData(forKey: key, folder: folder)
             guard let updated = try change(current) else { return }
             settings[key] = try JSONSerialization.jsonObject(with: updated, options: [.fragmentsAllowed])
             object["settings"] = settings
@@ -183,15 +189,20 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     }
 
     func settingData(forKey key: String) -> Data? {
-        guard let folder = readyFolder(creating: movesLegacySettings) else { return legacyData(forKey: key) }
-        if movesLegacySettings { try? withLock(folder) { try adoptLegacySettings(in: folder) } }
+        let root = directory()?.standardizedFileURL
+        guard let root else { return legacyData(forKey: key, folder: nil) }
+        let shouldAdopt = movesLegacySettings(in: root)
+        guard let folder = readyFolder(for: root, creating: shouldAdopt) else {
+            return legacyData(forKey: key, folder: root)
+        }
+        if shouldAdopt { try? withLock(folder) { try adoptLegacySettings(in: folder) } }
         let settings: [String: Any]
         switch try? contents(in: folder) {
         case .settings(_, let stored)?: settings = stored
         case .absent?, .unreadable?: settings = [:]
         case nil: return nil
         }
-        guard let value = settings[key] else { return legacyData(forKey: key) }
+        guard let value = settings[key] else { return legacyData(forKey: key, folder: folder) }
         guard !(value is NSNull) else { return nil }
         return try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
     }
@@ -209,7 +220,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         guard let folder = directory()?.standardizedFileURL else { return nil }
         var information = stat()
         guard lstat(folder.path, &information) == 0 else { return nil }
-        guard let ready = readyFolder(creating: false) else {
+        guard let ready = readyFolder(for: folder, creating: false) else {
             return location == .folder ? "\(folder.path) is not a private folder." : nil
         }
         do {
@@ -223,37 +234,42 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
     }
 
     func adoptLegacySettings() {
-        guard movesLegacySettings, let folder = readyFolder(creating: true) else { return }
+        guard let root = directory()?.standardizedFileURL,
+              movesLegacySettings(in: root),
+              let folder = readyFolder(for: root, creating: true) else { return }
         try? withLock(folder) { try adoptLegacySettings(in: folder) }
     }
 
-    private func scopedPreInitKey(for key: String) -> String? {
-        guard let path = directory()?.standardizedFileURL.path, !path.isEmpty else { return nil }
+    private func scopedPreInitKey(for key: String, folder: URL) -> String? {
+        let path = folder.standardizedFileURL.path
+        guard !path.isEmpty else { return nil }
         return "\(key)::\(path)"
     }
 
-    private func legacyData(forKey key: String) -> Data? {
+    private func legacyData(forKey key: String, folder: URL?) -> Data? {
         if Self.workspaceScopedOnlyKeys.contains(key) {
-            guard let scoped = scopedPreInitKey(for: key) else { return nil }
+            guard let folder, let scoped = scopedPreInitKey(for: key, folder: folder) else { return nil }
             return legacy?.data(forKey: scoped)
         }
         return adoptsLegacy() ? legacy?.data(forKey: key) : nil
     }
 
-    private var movesLegacySettings: Bool {
+    private func movesLegacySettings(in folder: URL) -> Bool {
         guard legacyIsWritable, let legacy else { return false }
         let hasLegacy = adoptsLegacy() && legacyKeys.contains { legacy.object(forKey: $0) != nil }
         let hasScoped = Self.workspaceScopedOnlyKeys.contains { key in
-            scopedPreInitKey(for: key).map { legacy.object(forKey: $0) != nil } ?? false
+            scopedPreInitKey(for: key, folder: folder).map { legacy.object(forKey: $0) != nil } ?? false
         }
         return hasLegacy || hasScoped
     }
 
     private func update(key: String, value: Any) throws {
-        guard let folder = readyFolder(creating: true) else {
+        let root = directory()?.standardizedFileURL
+        guard let root, let folder = readyFolder(for: root, creating: true) else {
             if Self.workspaceScopedOnlyKeys.contains(key) {
-                guard let legacy, legacyIsWritable, let scoped = scopedPreInitKey(for: key),
-                      let folder = directory()?.standardizedFileURL, StorageLocationPolicy.canStageSettings(in: folder) else {
+                guard let legacy, legacyIsWritable, let root,
+                      let scoped = scopedPreInitKey(for: key, folder: root),
+                      StorageLocationPolicy.canStageSettings(in: root, allowsMissingFolder: allowsMissingRoot) else {
                     fputs("[settings] The settings folder is unavailable; \(key) was not saved.\n", stderr)
                     throw HelperError.io("The settings folder is unavailable.")
                 }
@@ -279,7 +295,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         }
         do {
             try withLock(folder) {
-                if movesLegacySettings { try adoptLegacySettings(in: folder) }
+                if movesLegacySettings(in: folder) { try adoptLegacySettings(in: folder) }
                 var (object, settings) = try storedObject(in: folder)
                 settings[key] = value
                 object["settings"] = settings
@@ -306,7 +322,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
             }
         }
         for key in Self.workspaceScopedOnlyKeys where settings[key] == nil {
-            guard let scoped = scopedPreInitKey(for: key),
+            guard let scoped = scopedPreInitKey(for: key, folder: folder),
                   let data = legacy.data(forKey: scoped),
                   let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
             else { continue }
@@ -321,7 +337,7 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
             for key in legacyKeys where settings[key] != nil { legacy.removeObject(forKey: key) }
         }
         for key in Self.workspaceScopedOnlyKeys where settings[key] != nil {
-            if let scoped = scopedPreInitKey(for: key) { legacy.removeObject(forKey: scoped) }
+            if let scoped = scopedPreInitKey(for: key, folder: folder) { legacy.removeObject(forKey: scoped) }
         }
     }
 
@@ -407,8 +423,8 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
         try body()
     }
 
-    private func readyFolder(creating: Bool) -> URL? {
-        guard let folder = directory()?.standardizedFileURL else { return nil }
+    private func readyFolder(for folder: URL, creating: Bool) -> URL? {
+        let folder = folder.standardizedFileURL
         var information = stat()
         switch location {
         case .workspace:

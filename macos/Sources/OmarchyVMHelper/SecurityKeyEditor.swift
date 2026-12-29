@@ -28,6 +28,7 @@ final class SecurityKeyEditor: NSObject {
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
 
+        devices.autoenablesItems = false
         devices.setAccessibilityLabel("Security key")
         devices.target = self
         devices.action = #selector(selectionChanged)
@@ -94,7 +95,7 @@ final class SecurityKeyEditor: NSObject {
                 }
             }
         } else if allowAutoSelect || lastExplicitSelection == nil,
-                  let firstEnabled = devices.itemArray.first(where: { $0.isEnabled }) {
+                  let firstEnabled = devices.itemArray.first(where: { $0.isEnabled && $0.representedObject != nil }) {
             devices.select(firstEnabled)
             lastExplicitSelection = firstEnabled.representedObject as? SavedSecurityKey
         }

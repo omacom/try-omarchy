@@ -608,9 +608,16 @@ struct SecurityKeyPreferenceStore: @unchecked Sendable {
     func save(_ preference: SecurityKeyPreference) throws {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
-        let previous = decode(storage.settingData(forKey: Self.key)).selectionID
         let data = try encode(preference, selectionID: preference.key?.selector.isSerialSelector == true ? UUID() : nil)
-        try storage.setSettingData(data, forKey: Self.key)
+        var previous: UUID?
+        do {
+            try storage.updateSettingData(forKey: Self.key) { current in
+                previous = decode(current).selectionID
+                return data
+            }
+        } catch HelperError.io(let message) where message == "The settings file is unreadable." {
+            try storage.setSettingData(data, forKey: Self.key)
+        }
         PendingKeyLockout.clear(previous)
     }
 
@@ -703,6 +710,12 @@ struct SecurityKeyLaunchConfiguration: Equatable {
         var environment = baseEnvironment
         environment.removeValue(forKey: SecurityKeyPreferenceStore.selectionEnvironmentKey)
         if let override = baseEnvironment[FIDODevicePolicy.environmentKey], !override.isEmpty {
+            if let overrideSelector = FIDODeviceSelector.parse(override),
+               overrideSelector.isSerialSelector,
+               preference.key?.selector == overrideSelector,
+               let selectionID = preference.selectionID {
+                environment[SecurityKeyPreferenceStore.selectionEnvironmentKey] = selectionID.uuidString
+            }
             return Self(key: nil, environment: environment)
         }
         environment.removeValue(forKey: FIDODevicePolicy.environmentKey)

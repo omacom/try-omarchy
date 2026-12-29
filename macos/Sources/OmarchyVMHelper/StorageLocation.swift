@@ -234,13 +234,47 @@ enum StorageLocationPolicy {
         return Darwin.lstat(marker.path, &information) == 0
     }
 
-    static func canStageSettings(in folder: URL) -> Bool {
+    static func canStageSettings(
+        in folder: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        allowsMissingFolder: Bool = false
+    ) -> Bool {
+        let standardized = folder.standardizedFileURL
         var info = stat()
-        if lstat(folder.path, &info) != 0 {
-            return errno == ENOENT && folder == QEMUGPUStorageSpaceEstimate.storageRootURL(environment: [:])
+        if lstat(standardized.path, &info) != 0 {
+            guard errno == ENOENT else { return false }
+            if standardized == QEMUGPUStorageSpaceEstimate.storageRootURL(environment: [:]) {
+                return true
+            }
+            let matchesExplicitOverride = environment[environmentKey]?.isEmpty == false
+                && standardized == QEMUGPUStorageSpaceEstimate.storageRootURL(environment: environment)
+            guard allowsMissingFolder || matchesExplicitOverride else { return false }
+            return canCreateMissingRoot(standardized)
         }
         return info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
-            && !hasRootMarkerEntry(in: folder) && isEffectivelyEmpty(folder, fileManager: .default)
+            && !hasRootMarkerEntry(in: standardized) && isEffectivelyEmpty(standardized, fileManager: .default)
+    }
+
+    private static func canCreateMissingRoot(_ folder: URL) -> Bool {
+        guard !unsafeRoots.contains(folder.path) else { return false }
+        var cursor = folder.deletingLastPathComponent().standardizedFileURL
+        while true {
+            var info = stat()
+            if stat(cursor.path, &info) == 0 {
+                guard (info.st_mode & S_IFMT) == S_IFDIR else { return false }
+                let resolved = cursor.resolvingSymlinksInPath().path
+                if resolved == "/Volumes" || resolved == "/" { return false }
+                if resolved.hasPrefix("/Volumes/") {
+                    var rootInfo = stat()
+                    guard stat("/", &rootInfo) == 0, info.st_dev != rootInfo.st_dev else { return false }
+                }
+                return access(cursor.path, W_OK | X_OK) == 0
+            }
+            guard errno == ENOENT else { return false }
+            let parent = cursor.deletingLastPathComponent().standardizedFileURL
+            if parent.path == cursor.path { return false }
+            cursor = parent
+        }
     }
 
     private static func isEffectivelyEmpty(_ container: URL, fileManager: FileManager) -> Bool {
