@@ -15,8 +15,9 @@ from vm import CFLAGS, GUEST_SETTINGS, HERE, HOME, ROOT, reply
 
 sys.path.insert(0, str(ROOT / "scripts"))
 profile = importlib.import_module("profile-process")
-CASES = ("cpu", "parallel", "archive", "copy", "chase", "sqlite", "files", "shared", "write", "read",
+CASES = ("cpu", "parallel", "archive", "copy", "chase", "sqlite", "files", "shared", "git", "git_shared", "write", "read",
          "tcp", "bulk", "draw", "upload")
+SHARED = {"shared": "files", "git_shared": "git"}
 GRAPHICS = {"draw", "upload"}
 
 
@@ -100,8 +101,8 @@ class Host:
             if start["identity"] != end["identity"]:
                 raise RuntimeError(f"{name} restarted during the benchmark")
             cpu[name] = end["cpu_seconds"] - start["cpu_seconds"]
-            if name == "launcher":
-                cpu["launcher_children"] = end["reaped_cpu_seconds"] - start["reaped_cpu_seconds"]
+            if name in ("launcher", "native"):
+                cpu[name + "_children"] = end["reaped_cpu_seconds"] - start["reaped_cpu_seconds"]
             footprint[name] = end["physical_footprint_mib"]
             for key in counters:
                 totals[key] += end[key] - start[key]
@@ -193,19 +194,23 @@ def parse_trial(case, line):
 
 
 def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
-    args = ["files" if case == "shared" else case]
+    operation = SHARED.get(case, case)
+    args = [operation]
     if case in ("tcp", "bulk"):
         args += ["10.0.2.2" if vm else "127.0.0.1", str(port)]
     if vm:
-        cwd = "/mnt/mac" if case == "shared" else HOME
-        command = vm.user(f"cd {cwd} && exec {HOME}/worker " + " ".join(args))
+        cwd = "/mnt/mac" if case in SHARED else HOME
+        worker = f"python3 {HOME}/git-diff.py" if operation == "git" else f"{HOME}/worker " + " ".join(args)
+        command = vm.user(f"cd {cwd} && exec {worker}")
+    elif operation == "git":
+        command = [sys.executable, HERE / "git-diff.py"]
     else:
         command = [directory / "worker", *args]
     with subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           bufsize=0) as worker:
         try:
             selected = pids if vm else {"native": worker.pid}
-            header = reply(worker.stdout)
+            header = reply(worker.stdout, timeout=90 if operation == "git" else 30)
             if not re.fullmatch(r"ready [a-zA-Z0-9+:.(),_ /-]{1,160}", header):
                 raise ValueError(f"Invalid {case} worker header")
             trials = []
@@ -218,6 +223,8 @@ def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
                 worker.stdin.write(b"\n")
                 trial = parse_trial(case, reply(worker.stdout))
                 interval = host.interval(before, host.snapshot(selected))
+                if operation == "git" and not vm:
+                    interval["footprint_mib_by_process"] = {}
                 if expected is not None and trial["check"] != expected:
                     raise ValueError(f"{case} changed its result between trials")
                 expected = trial["check"]
@@ -240,7 +247,7 @@ def run_suite(host, label, repeats, directory, pids=None, vm=None, monitor=None)
     print(label, end="", flush=True)
     with echo_server() as port:
         for case in CASES:
-            if case == "shared" and not vm:
+            if case in SHARED and not vm:
                 continue
             if vm:
                 host.check_window(pids["qemu"], vm.fullscreen)

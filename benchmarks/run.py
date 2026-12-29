@@ -18,11 +18,11 @@ import time
 
 from measure import Host, compile_native, idle, profile, run_suite
 from report import combined_markdown, compare, markdown, summarize
-from vm import HERE, ROOT, VM, processes
+from vm import HERE, ROOT, VM, WORKERS, processes
 
 
 def environment(directory, app):
-    sources = [HERE / name for name in ("workload.c", "workload.h", "graphics.c")]
+    sources = [HERE / name for name in WORKERS]
     host = {
         "chip": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "macos": platform.mac_ver()[0],

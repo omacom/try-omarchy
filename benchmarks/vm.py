@@ -13,6 +13,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+WORKERS = ("workload.c", "workload.h", "graphics.c", "git-diff.py")
 CFLAGS = ["cc", "-std=gnu11", "-O3", "-march=armv8-a", "-Wall", "-Wextra", "-Werror",
           "-pthread", "workload.c", "graphics.c", "-lsqlite3", "-lz"]
 USER = "omarchy-ci"
@@ -105,7 +106,7 @@ class VM:
 
     def prepare(self):
         archive = subprocess.check_output(["/usr/bin/tar", "--no-xattrs", "--no-mac-metadata", "-cf", "-",
-                                           "workload.h", "workload.c", "graphics.c", "guest.py"], cwd=HERE)
+                                           *WORKERS, "guest.py"], cwd=HERE)
         compile_cmd = shlex.join([*CFLAGS, "-lEGL", "-lGL", "-o", "worker"])
         subprocess.run(self.user("tar -xf - && " + compile_cmd), input=archive, check=True, timeout=90)
 

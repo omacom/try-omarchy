@@ -69,7 +69,7 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
             "copy": 1375731729, "chase": 18688187, "sqlite": 16250325000, "files": 31316,
             "write": 64 * 2**20, "read": 146395, "tcp": 16000, "bulk": 32 * 2**20,
         }
-        self.assertEqual(set(expected) | measure.GRAPHICS | {"shared"}, set(measure.CASES))
+        self.assertEqual(set(expected) | measure.GRAPHICS | set(measure.SHARED) | {"git"}, set(measure.CASES))
         with tempfile.TemporaryDirectory() as scratch, measure.echo_server() as port:
             directory = Path(scratch)
             worker = directory / "worker"
@@ -95,6 +95,19 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                 interval = host.interval(before, host.snapshot({"launcher": os.getpid()}))
                 self.assertGreater(interval["cpu_seconds_by_process"]["launcher_children"], 0)
                 self.assertGreater(interval["footprint_mib_by_process"]["launcher"], 0)
+
+    def test_git_finds_the_same_edits_without_using_the_callers_repository(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            env = dict(os.environ, GIT_DIR=scratch + "/must-not-touch", GIT_CONFIG_GLOBAL="/missing/config")
+            output = subprocess.check_output([sys.executable, vm.HERE / "git-diff.py"], input="\n\n",
+                                             text=True, cwd=scratch, env=env, timeout=90)
+            header, first, second = output.splitlines()
+            self.assertTrue(header.startswith("ready git version "))
+            for line in (first, second):
+                result = measure.parse_trial("git", line)
+                self.assertEqual(result["check"], 16)
+                self.assertGreater(result["cpu_ns"], 0)
+            self.assertEqual(os.listdir(scratch), [])
 
     def test_rejects_bad_timings_and_incomplete_frames(self):
         valid = "120 40 3" + " 1" * 120
@@ -218,9 +231,12 @@ def run_fixture():
     for key, times in (("before", [8, 10, 60]), ("after", [9, 12, 100]), ("try", [21, 22, 23])):
         run[key] = {}
         for case in measure.CASES:
-            if key != "try" and case == "shared":
+            if key != "try" and case in measure.SHARED:
                 continue
             trials = [trial(ms) for ms in times]
+            if key != "try" and case == "git":
+                for t in trials:
+                    t["host"]["footprint_mib_by_process"] = {}
             if case in measure.GRAPHICS:
                 for t in trials:
                     interval, remainder = divmod(t["wall_ns"], 120)
@@ -249,6 +265,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["cpu"]["throughput_percent_of_native"], 50)
         self.assertAlmostEqual(result["cpu"]["drift_percent"], 20)
         self.assertEqual(result["shared"], result["files"])
+        self.assertEqual(result["git_shared"], result["git"])
+        self.assertIsNone(result["git"]["native"]["host_footprint_mib"])
         self.assertEqual(result["draw"]["native"]["frame_p95_ms"], 0.833333)
         self.assertIsNone(result["cpu"]["native"]["host_gpu_ms"])
         json.dumps(result, allow_nan=False)
@@ -273,6 +291,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("7.00%", text)
         self.assertNotIn("Extra time", text)
         self.assertNotIn("shared", run["summary"]["work"])
+        self.assertNotIn("git_shared", run["summary"]["work"])
 
     def test_compare_reports_separates_native_and_try_changes(self):
         baseline = run_fixture()

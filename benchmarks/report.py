@@ -3,7 +3,7 @@
 import math
 from statistics import mean, median
 
-from measure import CASES, GRAPHICS, validate_trial
+from measure import CASES, GRAPHICS, SHARED, validate_trial
 from vm import GUEST_SETTINGS
 
 LABELS = {
@@ -15,6 +15,8 @@ LABELS = {
     "sqlite": "SQLite, 100 commits",
     "files": "256 file cycles",
     "shared": "256 cycles on Mac share",
+    "git": "Git diff on guest disk",
+    "git_shared": "Git diff on Mac share",
     "write": "Write 64 MiB + fsync",
     "read": "Read 1 GiB cached",
     "tcp": "2,000 TCP round trips",
@@ -79,6 +81,7 @@ def idle_summary(window):
 
 def distribution(trials):
     times = [t["wall_ns"] / 1e6 for t in trials]
+    footprints = [t["host"]["footprint_mib_by_process"] for t in trials]
     result = {
         "median_ms": median(times),
         "p25_ms": percentile(times, 0.25),
@@ -87,7 +90,7 @@ def distribution(trials):
         "host_cpu_ms": median(t["host"]["cpu_ms"] for t in trials),
         "process_cpu_ms": median(t["cpu_ns"] / 1e6 for t in trials),
         "host_gpu_ms": complete([t["host"]["gpu_ms"] for t in trials], median),
-        "host_footprint_mib": median(sum(t["host"]["footprint_mib_by_process"].values()) for t in trials),
+        "host_footprint_mib": complete([sum(p.values()) if p else None for p in footprints], median),
     }
     frames = [n / 1e6 for trial in trials for n in trial["frames_ns"]]
     if frames:
@@ -119,9 +122,9 @@ def summarize(run):
             raise ValueError(f"Incomplete {key} sample")
         result["idle"][key] = idle_summary(run[key])
     for case in CASES:
-        if case == "shared" and "try" not in run:
+        if case in SHARED and "try" not in run:
             continue
-        native = "files" if case == "shared" else case
+        native = SHARED.get(case, case)
         phases = [run["before"][native]["trials"]]
         if "try" in run:
             phases.extend([run["after"][native]["trials"], run["try"][case]["trials"]])
@@ -190,7 +193,8 @@ def markdown(run):
         lines += ["| Native workload | Median ms | p95 ms |", "| --- | ---: | ---: |"]
         for key, entry in work.items():
             n = entry["native"]
-            lines.append(f'| {LABELS[key]} | {n["median_ms"]:.2f} | {n["p95_ms"]:.2f} |')
+            label = "Git diff" if key == "git" else LABELS[key]
+            lines.append(f'| {label} | {n["median_ms"]:.2f} | {n["p95_ms"]:.2f} |')
         return "\n".join(lines) + "\n"
 
     guest = run["try_idle"]["guest_start"]
@@ -241,13 +245,14 @@ def markdown(run):
     lines += ["",
               "## Resources for equal work", "",
               "Mac columns show median CPU time across cores and median footprint at the end of each trial. "
-              "Try includes the desktop and memory retained from earlier work. The Linux column measures just the guest worker.", "",
+              "Try includes the desktop and memory retained from earlier work. The Linux column measures the worker and any Git child. "
+              "Native Git exits before its footprint can be sampled.", "",
               "| Work | Native CPU ms | Try CPU ms | Linux CPU ms | Native MiB | Try MiB |",
               "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for key, entry in work.items():
         n, t = entry["native"], entry["try"]
         lines.append(f'| {LABELS[key]} | {n["host_cpu_ms"]:.1f} | {t["host_cpu_ms"]:.1f} '
-                     f'| {t["process_cpu_ms"]:.1f} | {n["host_footprint_mib"]:.1f} | {t["host_footprint_mib"]:.1f} |')
+                     f'| {t["process_cpu_ms"]:.1f} | {number(n["host_footprint_mib"])} | {number(t["host_footprint_mib"])} |')
     lines += [
         "", "## Offscreen graphics", "",
         f'{run["before"]["draw"]["detail"]} and {run["try"]["draw"]["detail"]}. '
@@ -280,7 +285,7 @@ def differences_between(before, after):
     differences += [key for key in ("app", "fullscreen", "idle_seconds", "settle_seconds", "trials", "factory_sha256")
                     if before[key] != after[key]]
     for phase, label in (("before", "native"), ("try", "guest")):
-        for case in ("archive", "sqlite", "draw"):
+        for case in ("archive", "sqlite", "git", "draw", "upload"):
             if before[phase][case]["detail"] != after[phase][case]["detail"]:
                 differences.append(f"{label} {case} backend")
     if before["try_idle"]["mac_locked"] != after["try_idle"]["mac_locked"]:
@@ -339,7 +344,7 @@ def combine(runs):
             for key in ("try_idle", "try_after")}
     work = {}
     for key in CASES:
-        case = "files" if key == "shared" else key
+        case = SHARED.get(key, key)
         native = distribution([t for r in runs for phase in ("before", "after") for t in r[phase][case]["trials"]])
         guest = distribution([t for r in runs for t in r["try"][key]["trials"]])
         sessions = [s["work"][key] for s in summaries]
