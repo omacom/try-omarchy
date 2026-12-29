@@ -268,10 +268,10 @@ int main(int argc, char **argv)
     assert(iout.max_write == 1024 * 1024);
     assert(iout.max_pages == 256);
 
-    /* 2. FUSE_FLUSH, FUSE_ACCESS, FUSE_GETXATTR return -ENOSYS (Linux 38). */
+    /* 2. FUSE_FLUSH and FUSE_ACCESS return -ENOSYS (Linux 38). */
     send_op(core, FUSE_FLUSH, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
     assert(err == -38);
-    send_op(core, FUSE_GETXATTR, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+    send_op(core, FUSE_ACCESS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
     assert(err == -38);
 
     /* 3. Root GETATTR remaps host uid/gid to 1000:1000. */
@@ -874,6 +874,185 @@ int main(int argc, char **argv)
                 assert(err == 0);
             }
             free(fhs);
+        }
+
+        /* 14b. O_RDONLY | O_TRUNC succeeds on writable file in both OPEN and CREATE. */
+        {
+            struct fuse_open_in oi_ro_trunc = { .flags = 0U /* RDONLY */ | (1U << 9) /* O_TRUNC */ };
+            send_op(core, FUSE_OPEN, fe.nodeid, &oi_ro_trunc, sizeof(oi_ro_trunc), resp, sizeof(resp), &err);
+            assert(err == 0);
+            memcpy(&oo, resp + sizeof(struct fuse_out_header), sizeof(oo));
+            struct stat st_z;
+            assert(stat(host_final, &st_z) == 0 && st_z.st_size == 0);
+            rel.fh = oo.fh;
+            send_op(core, FUSE_RELEASE, fe.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            int rfd2 = open(host_final, O_WRONLY);
+            assert(rfd2 >= 0 && write(rfd2, "repopulated", 11) == 11 && close(rfd2) == 0);
+            struct fuse_create_in c_ro_trunc = {
+                .flags = 0U /* RDONLY */ | (1U << 6) /* CREAT */ | (1U << 9) /* TRUNC */,
+                .mode = 0100600,
+            };
+            send_op_two(core, FUSE_CREATE, FUSE_ROOT_ID, &c_ro_trunc, sizeof(c_ro_trunc),
+                        "final", 6, resp, sizeof(resp), &err);
+            assert(err == 0);
+            memcpy(&oo, resp + sizeof(struct fuse_out_header) + sizeof(struct fuse_entry_out), sizeof(oo));
+            assert(stat(host_final, &st_z) == 0 && st_z.st_size == 0);
+            rel.fh = oo.fh;
+            send_op(core, FUSE_RELEASE, fe.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+        }
+
+        /* 14c. user.* xattrs pass through, non-user.* returns -EOPNOTSUPP, com.apple.* filtered. */
+        {
+            uint32_t sx_hdr[2] = { 5, 1 /* LINUX_XATTR_CREATE */ };
+            uint8_t sx_body[64];
+            size_t sx_n = sizeof(sx_hdr);
+            memcpy(sx_body, sx_hdr, sizeof(sx_hdr));
+            memcpy(sx_body + sx_n, "user.tag", 9); sx_n += 9;
+            memcpy(sx_body + sx_n, "hello", 5); sx_n += 5;
+            send_op(core, FUSE_SETXATTR, fe.nodeid, sx_body, sx_n, resp, sizeof(resp), &err);
+            assert(err == 0);
+            /* Duplicate XATTR_CREATE returns -EEXIST (-17). */
+            send_op(core, FUSE_SETXATTR, fe.nodeid, sx_body, sx_n, resp, sizeof(resp), &err);
+            assert(err == -17);
+            /* XATTR_REPLACE updates cleanly. */
+            sx_hdr[1] = 2; /* LINUX_XATTR_REPLACE */
+            memcpy(sx_body, sx_hdr, sizeof(sx_hdr));
+            memcpy(sx_body + sizeof(sx_hdr) + 9, "world", 5);
+            send_op(core, FUSE_SETXATTR, fe.nodeid, sx_body, sx_n, resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            struct fuse_getxattr_in gxi = { .size = 0 };
+            send_op_two(core, FUSE_GETXATTR, fe.nodeid, &gxi, sizeof(gxi), "user.tag", 9, resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_getxattr_out gxo;
+            memcpy(&gxo, resp + sizeof(struct fuse_out_header), sizeof(gxo));
+            assert(gxo.size == 5);
+
+            gxi.size = 16;
+            n = send_op_two(core, FUSE_GETXATTR, fe.nodeid, &gxi, sizeof(gxi), "user.tag", 9, resp, sizeof(resp), &err);
+            assert(err == 0 && n == sizeof(struct fuse_out_header) + 5);
+            assert(memcmp(resp + sizeof(struct fuse_out_header), "world", 5) == 0);
+
+            /* Missing user.* xattr returns -ENODATA (-61); security.* returns -EOPNOTSUPP (-95). */
+            send_op_two(core, FUSE_GETXATTR, fe.nodeid, &gxi, sizeof(gxi), "user.missing", 13, resp, sizeof(resp), &err);
+            assert(err == -61);
+            send_op_two(core, FUSE_GETXATTR, fe.nodeid, &gxi, sizeof(gxi), "security.capability", 20, resp, sizeof(resp), &err);
+            assert(err == -95);
+
+            /* LISTXATTR returns only user.* entries (excludes com.apple.*). */
+            gxi.size = 0;
+            send_op(core, FUSE_LISTXATTR, fe.nodeid, &gxi, sizeof(gxi), resp, sizeof(resp), &err);
+            assert(err == 0);
+            memcpy(&gxo, resp + sizeof(struct fuse_out_header), sizeof(gxo));
+            assert(gxo.size == 9); /* "user.tag\\0" */
+            gxi.size = 64;
+            n = send_op(core, FUSE_LISTXATTR, fe.nodeid, &gxi, sizeof(gxi), resp, sizeof(resp), &err);
+            assert(err == 0 && n == sizeof(struct fuse_out_header) + 9);
+            assert(memcmp(resp + sizeof(struct fuse_out_header), "user.tag", 9) == 0);
+
+            send_op(core, FUSE_REMOVEXATTR, fe.nodeid, "user.tag", 9, resp, sizeof(resp), &err);
+            assert(err == 0);
+            send_op_two(core, FUSE_GETXATTR, fe.nodeid, &gxi, sizeof(gxi), "user.tag", 9, resp, sizeof(resp), &err);
+            assert(err == -61);
+        }
+
+        /* 14d. chmod 000 dir -> chmod 755 dir succeeds, and open rmdir'd dir keeps GETATTR. */
+        {
+            struct fuse_mkdir_in md = { .mode = 0700 };
+            send_op_two(core, FUSE_MKDIR, FUSE_ROOT_ID, &md, sizeof(md), "dir000", 7, resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_entry_out d0;
+            memcpy(&d0, resp + sizeof(struct fuse_out_header), sizeof(d0));
+
+            struct fuse_setattr_in s0 = { .valid = FATTR_MODE, .mode = 0000 };
+            send_op(core, FUSE_SETATTR, d0.nodeid, &s0, sizeof(s0), resp, sizeof(resp), &err);
+            assert(err == 0);
+            s0.mode = 0755;
+            send_op(core, FUSE_SETATTR, d0.nodeid, &s0, sizeof(s0), resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            /* Open dir000, rmdir it while open, then GETATTR still succeeds via open_dirs. */
+            send_op(core, FUSE_OPENDIR, d0.nodeid, &oi, sizeof(oi), resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_open_out d0_dh;
+            memcpy(&d0_dh, resp + sizeof(struct fuse_out_header), sizeof(d0_dh));
+            send_op(core, FUSE_RMDIR, FUSE_ROOT_ID, "dir000", 7, resp, sizeof(resp), &err);
+            assert(err == 0);
+            gin.getattr_flags = 0;
+            send_op(core, FUSE_GETATTR, d0.nodeid, &gin, sizeof(gin), resp, sizeof(resp), &err);
+            assert(err == 0);
+            rel.fh = d0_dh.fh;
+            send_op(core, FUSE_RELEASEDIR, d0.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+        }
+
+        /* 14e. Subdirectory moved outside the shared folder becomes unreachable (-ESTALE). */
+        {
+            struct fuse_mkdir_in md = { .mode = 0755 };
+            send_op_two(core, FUSE_MKDIR, FUSE_ROOT_ID, &md, sizeof(md), "movable", 8, resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_entry_out mv;
+            memcpy(&mv, resp + sizeof(struct fuse_out_header), sizeof(mv));
+
+            struct fuse_create_in cm = { .flags = 1U | (1U << 6) | (1U << 7), .mode = 0100600 };
+            send_op_two(core, FUSE_CREATE, mv.nodeid, &cm, sizeof(cm), "inside", 7, resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_open_out mo;
+            memcpy(&mo, resp + sizeof(struct fuse_out_header) + sizeof(struct fuse_entry_out), sizeof(mo));
+            rel.fh = mo.fh;
+            send_op(core, FUSE_RELEASE, mv.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            char src_mv[PATH_MAX], dst_mv[PATH_MAX];
+            snprintf(src_mv, sizeof(src_mv), "%s/movable", share_dir);
+            snprintf(dst_mv, sizeof(dst_mv), "%s.moved_outside", outside_file);
+            assert(rename(src_mv, dst_mv) == 0);
+
+            /* Cached dirfd for movable must now be rejected with -ESTALE. */
+            send_op(core, FUSE_LOOKUP, mv.nodeid, "inside", 7, resp, sizeof(resp), &err);
+            assert(err == -116); /* -ESTALE */
+
+            char dst_in[PATH_MAX];
+            snprintf(dst_in, sizeof(dst_in), "%s/inside", dst_mv);
+            unlink(dst_in);
+            rmdir(dst_mv);
+        }
+
+        /* 14f. Repeated case-variant lookups stay bounded and succeed cleanly. */
+        {
+            struct fuse_create_in cc = { .flags = 1U | (1U << 6) | (1U << 7), .mode = 0100600 };
+            send_op_two(core, FUSE_CREATE, FUSE_ROOT_ID, &cc, sizeof(cc), "casefile", 9, resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_entry_out ce;
+            struct fuse_open_out co;
+            memcpy(&ce, resp + sizeof(struct fuse_out_header), sizeof(ce));
+            memcpy(&co, resp + sizeof(struct fuse_out_header) + sizeof(ce), sizeof(co));
+            struct fuse_write_in cw = { .fh = co.fh, .offset = 0, .size = 4 };
+            send_op_two(core, FUSE_WRITE, ce.nodeid, &cw, sizeof(cw), "data", 4, resp, sizeof(resp), &err);
+            assert(err == 0);
+            rel.fh = co.fh;
+            send_op(core, FUSE_RELEASE, ce.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            /* SYNCFS flushes previously-closed dirty file too. */
+            send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            for (int mask = 0; mask < 100; mask++) {
+                char variant[9] = "casefile";
+                for (int bit = 0; bit < 8; bit++) {
+                    if (mask & (1 << bit)) {
+                        variant[bit] = (char)(variant[bit] - 'a' + 'A');
+                    }
+                }
+                send_op(core, FUSE_LOOKUP, FUSE_ROOT_ID, variant, 9, resp, sizeof(resp), &err);
+                if (mask == 0) {
+                    assert(err == 0);
+                }
+            }
         }
     }
 
