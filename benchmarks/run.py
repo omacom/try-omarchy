@@ -150,6 +150,8 @@ def main():
         try:
             with tempfile.TemporaryDirectory(prefix="benchmark-", dir=ROOT / ".build") as directory:
                 result = collect(args, Path(directory))
+            if not args.native_only and build_digest(args.app / "Contents") != result["build_sha256"]:
+                raise RuntimeError("The app build changed during the benchmark")
             if awake.poll() is not None:
                 raise RuntimeError("Could not keep the Mac awake")
         finally:

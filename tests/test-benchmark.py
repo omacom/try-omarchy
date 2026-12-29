@@ -167,6 +167,23 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
             with self.assertRaisesRegex(RuntimeError, "Could not check"):
                 host.check_session()
 
+    def test_rebuilt_app_invalidates_the_run_before_publication(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            output = root / "report"
+            helper = root / "Contents/MacOS/omarchy-vm-helper"
+            helper.parent.mkdir(parents=True)
+            helper.write_bytes(b"first")
+            result = {"build_sha256": driver.build_digest(root / "Contents")}
+            helper.write_bytes(b"second")
+            args = ["run.py", "--app", scratch, "--out", str(output)]
+            with patch.object(driver, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch("platform.system", return_value="Darwin"), patch("platform.machine", return_value="arm64"), \
+                    patch("run.subprocess.Popen"), patch.object(driver, "collect", return_value=result):
+                with self.assertRaisesRegex(RuntimeError, "app build changed"):
+                    driver.main()
+            self.assertFalse(output.exists())
+
     def test_idle_only_samples_one_settled_window_and_closes_the_vm(self):
         args = SimpleNamespace(app=ROOT, native_only=False, idle_only=True, fullscreen=False,
                                trials=12, settle=30, seconds=600)
