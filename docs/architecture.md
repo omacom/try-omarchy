@@ -173,6 +173,8 @@ During shutdown the launcher verifies child ownership before sending signals, fa
 
 An opt-in [FIDO bridge](fido.md) temporarily assigns one explicitly selected USB FIDO interface to the guest through `dev.tryomarchy.fido.v2`. It uses a private host socket and a temporary guest UHID device, and releases the interface when the lease ends. It is disabled by default and does not promise simultaneous Mac FIDO use.
 
+Opt-in [USB device passthrough](usb-passthrough.md) connects one selected external Mac USB device to QEMU's `usb-redir` device through an out-of-process host bridge (`--bridge-native-usb`) and `omarchy-usb-server`. Devices attach and detach live while Omarchy runs, release back to macOS before Mac sleep, and use an optional `SMAppService` USB helper (`dev.tryomarchy.usb`) when macOS holds a kernel driver for the device.
+
 A further virtio-serial port (`dev.tryomarchy.battery`) mirrors the Mac's
 battery into the guest. A Swift bridge watches IOKit power sources and sends
 complete JSON snapshots — percentage, charge state, AC presence, time

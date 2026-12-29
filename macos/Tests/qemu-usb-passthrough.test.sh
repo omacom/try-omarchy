@@ -46,15 +46,35 @@ grep -Fq '^[a-z]+=[0-9A-Fa-fx.]+(,[a-z]+=[0-9A-Fa-fx.]+)*$' "$launcher" || {
   fail 'the launcher must validate OMARCHY_QEMU_GPU_USB_HOST before using it'
 }
 
-# The opt-in is useless unless the staged QEMU actually carries libusb.
+# The opt-in is useless unless the staged QEMU carries both libusb and usbredir.
 grep -Fxq '      --enable-libusb \' "$runtime_builder" || {
   fail 'the runtime build must enable libusb'
+}
+grep -Fxq '      --enable-usb-redir \' "$runtime_builder" || {
+  fail 'the runtime build must enable usb-redir'
 }
 grep -Fq 'PINNED_LIBUSB_ARCHIVE=libusb--1.0.30.arm64_sequoia.bottle.tar.gz' "$bottles" || {
   fail 'the pinned bottle set must carry libusb'
 }
 grep -Fxq 'lib/libusb-1.0.0.dylib' "$runtime_manifest" || {
   fail 'the runtime manifest must stage libusb beside QEMU'
+}
+grep -Fxq 'lib/libusbredirparser.1.dylib' "$runtime_manifest" || {
+  fail 'the runtime manifest must stage libusbredirparser beside QEMU'
+}
+grep -Fxq 'bin/omarchy-usb-server' "$runtime_manifest" || {
+  fail 'the runtime manifest must stage omarchy-usb-server'
+}
+
+# The out-of-process USB redirection channel must be wired and validated.
+grep -Fxq 'usb_device=${OMARCHY_QEMU_GPU_USB_DEVICE:-}' "$launcher" || {
+  fail 'the launcher must read OMARCHY_QEMU_GPU_USB_DEVICE'
+}
+grep -Fq 'usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev' "$launcher" || {
+  fail 'the launcher must attach the usb-redir device to the xHCI controller'
+}
+grep -Fq 'OMARCHY_QEMU_GPU_USB_DEVICE=$OMARCHY_QEMU_GPU_USB_DEVICE' "$wrapper" || {
+  fail 'the development wrapper must forward OMARCHY_QEMU_GPU_USB_DEVICE'
 }
 
 # The app pins hostbus=0 for devices behind the first controller, which

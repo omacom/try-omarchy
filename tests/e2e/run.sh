@@ -352,6 +352,12 @@ guest test -e /var/lib/omarchy/provisioning/pending && miss "first-boot setup is
 hypr() { guest "ls /run/user/$uid/hypr/*/.socket.sock" >/dev/null 2>&1; }
 for _ in $(seq 1 90); do hypr && break; sleep 1; done
 hypr && pass "the desktop starts again on the second boot ($((SECONDS - boot_start)) s)" || miss "no desktop on the second boot"
+usb_redir_sock="${qmp%/*}/usb-redir.sock"
+if [[ -S $usb_redir_sock ]] && /usr/bin/python3 "$repo/tests/e2e/usb-redir-check.py" "$usb_redir_sock" 2>&1 | record; then
+  pass "QEMU accepts a live usbredir handshake on the USB redirection channel"
+else
+  miss "QEMU did not complete a usbredir handshake on $usb_redir_sock"
+fi
 desktop_drawing "$out/launch-2.log"
 guest journalctl -b --no-pager >"$out/journal-2.txt" 2>&1 || true
 

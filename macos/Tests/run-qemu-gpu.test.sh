@@ -51,6 +51,10 @@ case $1 in
   --host-display-pixels) printf '%s\n' "${FAKE_DISPLAY_PIXELS-3024x1964}" ;;
   --host-timezone) echo America/Sao_Paulo ;;
   --sparsify) exit 0 ;;
+  --validate-usb-device)
+    [[ $# == 2 && $2 =~ ^vid=[0-9a-f]{4},pid=[0-9a-f]{4},(location=0x[0-9a-f]{8}(,serial=([0-9a-f]{2})+)?|serial=([0-9a-f]{2})+)$ && $2 != *location=0x??000000* ]] && exit 0
+    exit 1
+    ;;
   *) exit 1 ;;
 esac
 SH
@@ -64,7 +68,7 @@ write_qemu() { # extra-markers...
 if [[ "\$*" == "-device help" ]]; then
   for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \\
     virtio-fs-pci virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
-    virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host; do
+    virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host usb-redir; do
     printf 'name "%s", bus PCI\n' "\$device"
   done
   exit 0
@@ -221,6 +225,7 @@ for forbidden in -no-reboot -no-shutdown ' -gdb ' ' -s '; do
 done
 assert_contains "$output" "-device qemu-xhci,id=omarchy-usb,streams=off"
 assert_contains "$output" "-device usb-kbd,bus=omarchy-usb.0,id=omarchy-boot-keyboard"
+assert_contains "$output" "-device usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev"
 assert_not_contains "$output" "usb-host"
 # Unset keeps the app's defaults: brightness, Mission Control, Spotlight,
 # Dictation, Do Not Disturb.
@@ -467,11 +472,25 @@ output=$(launch --reset-storage)
 [[ -f $state/shell/disk.img ]] || fail "reset-and-launch did not create a new VM"
 
 # --- USB passthrough ------------------------------------------------------------------
-# The app's exact-port form (USBPassthrough.swift).
+# Out-of-process usbredir device selector (the default app path).
+launch_env=(OMARCHY_QEMU_GPU_USB_DEVICE=vid=05ac,pid=12a8,location=0x01210000)
+output=$(launch)
+assert_contains "$output" "-device usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev"
+assert_not_contains "$output" "usb-host"
+launch_env=(OMARCHY_QEMU_GPU_USB_DEVICE=vid=05ac,pid=12a8,location=0x01000000 OMARCHY_QEMU_GPU_STATE_ROOT="$test_root/untouched")
+output=$(launch) && fail "an invalid USB device selector launched"
+assert_contains "$output" "OMARCHY_QEMU_GPU_USB_DEVICE is not a valid USB device selector"
+[[ ! -e $test_root/untouched ]] || fail "invalid USB device selector touched storage"
+launch_env=(OMARCHY_QEMU_GPU_USB_DEVICE=vid=05ac,pid=12a8,location=0x01210000 OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x05ac)
+output=$(launch) && fail "USB device selector and legacy usb-host launched together"
+assert_contains "$output" "choose either OMARCHY_QEMU_GPU_USB_HOST or OMARCHY_QEMU_GPU_USB_DEVICE"
+
+# The legacy developer override (usb-host).
 launch_env=(OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x05ac,productid=0x12a8,hostbus=1,hostport=2.1)
 output=$(launch)
 assert_contains "$output" "-device qemu-xhci,id=omarchy-usb,streams=off"
 assert_contains "$output" "-device usb-host,bus=omarchy-usb.0,id=omarchy-usb-host,vendorid=0x05ac,productid=0x12a8,hostbus=1,hostport=2.1"
+assert_not_contains "$output" "usb-redir"
 write_qemu ''
 output=$(launch) && fail "a QEMU without exact USB bus matching was accepted"
 assert_contains "$output" "exact USB bus matching"
@@ -603,6 +622,9 @@ assert_contains "$output" "socket,id=omarchy-fido-bridge,path="
 assert_not_contains "$output" "usb-host"
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050)
 output=$(launch) && fail "FIDO and whole-device capture were enabled together"
+assert_contains "$output" "choose FIDO forwarding"
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_DEVICE=vid=1050,pid=0407,location=0x01100000)
+output=$(launch) && fail "FIDO and USB device passthrough were enabled together"
 assert_contains "$output" "choose FIDO forwarding"
 for selection in 0x0 42 '0x2a --anything' 0x10000000000000000; do
   launch_env=("OMARCHY_QEMU_GPU_FIDO_DEVICE=$selection")
@@ -807,7 +829,7 @@ cat >"$live_res/runtime/bin/Try Omarchy" <<SH
 if [[ "\$*" == "-device help" ]]; then
   for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \\
     virtio-fs-pci virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
-    virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host; do
+    virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host usb-redir; do
     printf 'name "%s", bus PCI\\n' "\$device"
   done
   exit 0
@@ -826,7 +848,7 @@ exec python3 - "\$sock_dir" <<'PY'
 import os, signal, socket, sys, time
 sock_dir = sys.argv[1]
 sockets = []
-for name in ("qmp.sock", "guest.sock", "settings.sock"):
+for name in ("qmp.sock", "guest.sock", "settings.sock", "usb-redir.sock"):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(os.path.join(sock_dir, name))
     s.listen(1)

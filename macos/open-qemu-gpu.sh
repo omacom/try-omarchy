@@ -78,11 +78,14 @@ camera_usage=$(/usr/libexec/PlistBuddy -c 'Print :NSCameraUsageDescription' "$in
 }
 [[ -n $camera_usage ]] || fail "built app has an empty camera usage description"
 
-# `open` starts the app from the launchd session, not this shell, so the
-# experimental USB opt-in only reaches the VM when it is forwarded explicitly.
+# `open` starts the app from the launchd session, not this shell, so USB
+# overrides only reach the VM when forwarded explicitly.
 usb_environment=()
 if [[ -n ${OMARCHY_QEMU_GPU_USB_HOST:-} ]]; then
   usb_environment=(--env "OMARCHY_QEMU_GPU_USB_HOST=$OMARCHY_QEMU_GPU_USB_HOST")
+fi
+if [[ -n ${OMARCHY_QEMU_GPU_USB_DEVICE:-} ]]; then
+  usb_environment+=(--env "OMARCHY_QEMU_GPU_USB_DEVICE=$OMARCHY_QEMU_GPU_USB_DEVICE")
 fi
 
 fido_environment=()

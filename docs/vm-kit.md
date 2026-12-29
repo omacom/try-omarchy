@@ -22,7 +22,7 @@ CI builds a kit on macOS 15, 26 and 27 from the runtime and a stand-in for the g
 
 `TryOmarchyKit.zip` holds one folder, `TryOmarchyKit.bundle`. An app unpacks it and finds, inside that folder:
 
-- the helper at `Contents/MacOS/omarchy-vm-helper`, and the networking daemon beside it ([bridged networking](#bridged-networking));
+- the helper at `Contents/MacOS/omarchy-vm-helper`, with the networking and USB daemons beside it ([bridged networking](#bridged-networking), [USB helper](#usb-helper));
 - the manifest at `Contents/Resources/kit.json`;
 - the runtime, firmware, scripts and guest files beside the manifest, in `Contents/Resources`.
 
@@ -46,7 +46,7 @@ macOS attributes a helper's permission requests to the app that started it, so i
 
 Every Mach-O in a kit, and the bundle, carry the code-signing identifier `dev.tryomarchy.kit`, which is not a bundle identifier, and one signer. A release kit is signed by this repository's team, `RZC79MPD34`, with the hardened runtime and a secure timestamp, and notarized. QEMU carries the hypervisor and microphone entitlements, the helper the camera and microphone, and the rest none. A kit from `make kit` or CI is signed ad hoc, without the hardened runtime, because the hardened runtime refuses libraries that have no team.
 
-An app that embeds the kit re-signs every Mach-O in it as itself, except the networking server, supervisor and client, which the daemon pins ([what the embedding app does](#what-the-embedding-app-does)). An app that fetches a newer kit runs it as the release signed it. Either way macOS asks for Accessibility, Microphone and Camera in the app's name, because the app starts the kit.
+An app that embeds the kit re-signs every Mach-O in it as itself, except the networking and USB clients and payloads that their daemons pin ([what the embedding app does](#what-the-embedding-app-does)). An app that fetches a newer kit runs it as the release signed it. Either way macOS asks for Accessibility, Microphone and Camera in the app's name, because the app starts the kit.
 
 ## The kit's version
 
@@ -157,6 +157,16 @@ In the settings window, the network section shows what the start found, without 
 4. To repair, it unregisters and registers again; to remove, it unregisters. Either interrupts a bridged session, so it shuts Omarchy down first.
 
 A fetched kit lives outside the embedding app's bundle, and the registered daemon serves only the kit beside it. So a fetched kit starts a stored bridged choice with shared networking and the notice. Bridged networking from a fetched kit needs the daemon to trust signatures it can check on a kit outside the bundle, instead of pinned bytes.
+
+## USB helper
+
+USB passthrough for driverless devices runs unprivileged inside the kit without registering a daemon. Devices claimed by a macOS kernel driver (drives, serial adapters, webcams, audio interfaces, phones) use a separate launch daemon that follows the same byte-pinned design as bridged networking:
+
+- `Contents/MacOS/omarchy-usb-daemon`, beside the helper;
+- `omarchy-usb-client` and `omarchy-usb-server` in `Contents/Resources/usb`;
+- the daemon's job, `Contents/Resources/usb/launchd.plist`, whose label and Mach service are `dev.tryomarchy.kit.usb` and whose `BundleProgram` names the daemon relative to the kit.
+
+An embedding app registers `dev.tryomarchy.kit.usb.plist` the same way as `dev.tryomarchy.kit.network.plist`, re-signing `omarchy-usb-daemon` as itself while leaving `omarchy-usb-client` and `omarchy-usb-server` untouched. `omarchy-usb-daemon check` verifies the runtime beside it and prints `dev.tryomarchy.kit.usb`.
 
 ## Sharing a VM
 

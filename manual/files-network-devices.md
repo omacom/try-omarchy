@@ -40,11 +40,14 @@ By default, Omarchy shares the Mac's connection (NAT). **Bridged** gives Omarchy
 - If you copy a VM to run beside the original, generate a new MAC address for the copy first.
 - Only one bridged VM can run at a time.
 
-## USB devices (experimental)
+## USB devices
 
-Choose one USB device in the launcher's **Sharing** pane, and Omarchy gets it at the next launch.
+Choose one external USB device in the launcher's **Sharing** pane — or in **Setup → Try Omarchy Settings** while Omarchy is running — to attach it directly to Omarchy.
 
-- **Only devices with no macOS driver work.** These are things like SDR receivers, debug probes and custom boards. macOS keeps drives, keyboards, audio interfaces and docks.
-- **Hubs can't be passed through.**
-- **The device is tied to its port.** If you move it to another port, choose it again.
-- **Keep it plugged in while Omarchy runs.** Unplugging it can freeze the window for up to 30 seconds.
+- **Changes apply live.** You can attach, switch, turn off, unplug, and replug devices while Omarchy is running without restarting or stalling the VM.
+- **Driverless devices work right away.** Debug probes, SDR receivers, and custom boards attach without extra setup.
+- **macOS-managed devices use the USB helper.** Drives, serial adapters, audio interfaces, webcams, and phones need a one-time approval of the USB helper in System Settings (use **Set Up / Repair USB Helper…** inside the USB Device picker).
+- **Drives unmount safely.** Mounted USB drives are cleanly unmounted on macOS before Omarchy takes them, and remount on macOS automatically when you turn passthrough off, quit Omarchy, or sleep your Mac. If a file is open on macOS, close it and try again.
+- **Devices with a serial number follow across ports.** Devices without a unique serial number stay tied to the USB port you selected.
+- **Safety limits.** Hubs, built-in Mac hardware, the macOS boot disk, and any drive holding your Omarchy VM cannot be passed through.
+- **Security keys.** For FIDO2/WebAuthn keys, prefer the dedicated **Security Key** integration so your Mac keeps access when Omarchy isn't using the key.

@@ -290,10 +290,12 @@ int main(int argc, char **argv) {
         return EXIT_BLOCKED;
     }
 
+    bool unmounted_volumes = false;
     if (allow_detach) {
         char unmount_err[256] = {0};
-        int um = usb_unmount_device_volumes(location, unmount_err, sizeof(unmount_err));
+        int um = usb_unmount_device_volumes(location, &unmounted_volumes, unmount_err, sizeof(unmount_err));
         if (um != USB_UNMOUNT_OK) {
+            if (unmounted_volumes) usb_remount_device_volumes(location);
             char line[320];
             snprintf(line, sizeof(line), "STATUS:VOLUME_BUSY:%s\n",
                      unmount_err[0] ? unmount_err : "Close files or apps using this drive on your Mac, then try again.");
@@ -333,6 +335,7 @@ int main(int argc, char **argv) {
     libusb_device *device = find_exact_device(state.usb_ctx, (uint16_t)vid, (uint16_t)pid,
                                               target_bus, target_ports, target_port_count);
     if (!device) {
+        if (unmounted_volumes) usb_remount_device_volumes(location);
         emit_status(status_fd, "STATUS:ABSENT\n");
         libusb_exit(state.usb_ctx);
         return EXIT_ABSENT;
@@ -343,6 +346,7 @@ int main(int argc, char **argv) {
     if (open_rc != 0 || !handle) {
         libusb_unref_device(device);
         libusb_exit(state.usb_ctx);
+        if (unmounted_volumes) usb_remount_device_volumes(location);
         if (open_rc == LIBUSB_ERROR_ACCESS && !allow_detach) {
             emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
             return EXIT_NEEDS_HELPER;
@@ -396,6 +400,7 @@ int main(int argc, char **argv) {
     if (!state.host) {
         // usbredirhost_open_full closes handle on failure.
         libusb_exit(state.usb_ctx);
+        if (unmounted_volumes) usb_remount_device_volumes(location);
         if (!allow_detach) {
             emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
             return EXIT_NEEDS_HELPER;

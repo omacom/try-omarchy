@@ -279,6 +279,28 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     }
     args[argc] = NULL;
 
+    // Move both FDs above 4 first so dup2(qemu_fd, 3) can never clobber status_fd.
+    if (qemu_fd < 5) {
+        int moved = fcntl(qemu_fd, F_DUPFD_CLOEXEC, 5);
+        close(qemu_fd);
+        if (moved < 0) {
+            close(status_fd);
+            cleanup_stage(stage);
+            return "Cannot prepare the USB channel descriptor.";
+        }
+        qemu_fd = moved;
+    }
+    if (status_fd < 5) {
+        int moved = fcntl(status_fd, F_DUPFD_CLOEXEC, 5);
+        close(status_fd);
+        if (moved < 0) {
+            close(qemu_fd);
+            cleanup_stage(stage);
+            return "Cannot prepare the USB status descriptor.";
+        }
+        status_fd = moved;
+    }
+
     char *environment[] = {"PATH=/usr/bin:/bin", NULL};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -286,8 +308,8 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, qemu_fd, 3);
     posix_spawn_file_actions_adddup2(&actions, status_fd, 4);
-    if (qemu_fd != 3 && qemu_fd != 4) posix_spawn_file_actions_addclose(&actions, qemu_fd);
-    if (status_fd != 3 && status_fd != 4) posix_spawn_file_actions_addclose(&actions, status_fd);
+    posix_spawn_file_actions_addclose(&actions, qemu_fd);
+    posix_spawn_file_actions_addclose(&actions, status_fd);
 
     posix_spawnattr_t attributes;
     int error = posix_spawnattr_init(&attributes);

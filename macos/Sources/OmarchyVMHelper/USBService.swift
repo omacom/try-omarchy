@@ -1,0 +1,224 @@
+import AppKit
+import Darwin
+import Foundation
+import ServiceManagement
+
+struct USBServiceLayout: Equatable {
+    static let fullAppJobName = "dev.tryomarchy.usb.plist"
+    static let kitJobName = "launchd.plist"
+    static let daemonName = "omarchy-usb-daemon"
+    static let clientName = "omarchy-usb-client"
+    static let serverName = "omarchy-usb-server"
+
+    enum Registration: Equatable {
+        case thisApp
+        case embeddingApp
+        case unavailable
+    }
+
+    let bundleURL: URL
+    let resources: URL?
+    let executableDirectory: URL?
+
+    init(bundleURL: URL, resources: URL?, executableDirectory: URL?) {
+        self.bundleURL = bundleURL
+        self.resources = resources
+        self.executableDirectory = executableDirectory
+    }
+
+    init(bundle: Bundle) {
+        self.init(
+            bundleURL: bundle.bundleURL,
+            resources: bundle.resourceURL,
+            executableDirectory: bundle.executableURL?.deletingLastPathComponent()
+        )
+    }
+
+    var fullAppJob: URL {
+        bundleURL.appendingPathComponent("Contents/Library/LaunchDaemons/\(Self.fullAppJobName)")
+    }
+    var payloads: URL? { resources?.appendingPathComponent("usb", isDirectory: true) }
+    var server: URL? { payloads?.appendingPathComponent(Self.serverName) }
+    var client: URL? { payloads?.appendingPathComponent(Self.clientName) }
+    var kitJob: URL? { payloads?.appendingPathComponent(Self.kitJobName) }
+    var daemon: URL? { executableDirectory?.appendingPathComponent(Self.daemonName) }
+
+    var registration: Registration {
+        if Self.isRegularFile(fullAppJob) { return .thisApp }
+        let kit = [kitJob, client, server, daemon].compactMap { $0 }
+        return kit.count == 4 && kit.allSatisfy(Self.isRegularFile) ? .embeddingApp : .unavailable
+    }
+
+    func availability(
+        productName: String,
+        check: (_ client: URL, _ resources: URL) -> String? = USBServiceCheck.run
+    ) -> USBHelperAvailability {
+        switch registration {
+        case .thisApp:
+            guard let client, let resources else {
+                return .unavailable("USB helper is missing from this app.")
+            }
+            if let problem = check(client, resources) {
+                return .unavailable(problem)
+            }
+            return .available
+        case .embeddingApp:
+            guard let client, let resources else {
+                return .unavailable("USB helper is not available in \(productName).")
+            }
+            if let problem = check(client, resources) {
+                fputs("[usb] \(problem)\n", stderr)
+                return .unavailable("\(productName) has not set up its USB helper, or macOS has not approved it.")
+            }
+            return .available
+        case .unavailable:
+            return .unavailable("USB helper is not available in \(productName).")
+        }
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        var information = stat()
+        return lstat(url.path, &information) == 0 && information.st_mode & S_IFMT == S_IFREG
+    }
+}
+
+enum USBHelperAvailability: Equatable {
+    case available
+    case unavailable(String)
+}
+
+enum USBServiceCheck {
+    static func run(client: URL, resources: URL) -> String? {
+        let process = Process()
+        process.executableURL = client
+        process.arguments = ["check", resources.path]
+        process.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        process.standardError = errors
+        do {
+            try process.run()
+        } catch {
+            return "The USB helper client could not start: \(error.localizedDescription)"
+        }
+        let detail = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus != 0 else { return nil }
+        let text = String(decoding: detail.prefix(4_096), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? "USB helper did not respond." : text
+    }
+}
+
+@MainActor
+enum USBService {
+    static let service = SMAppService.daemon(plistName: USBServiceLayout.fullAppJobName)
+    private static var layout: USBServiceLayout { USBServiceLayout(bundle: .main) }
+
+    static var statusText: String {
+        switch service.status {
+        case .enabled: return "USB helper approved (drives, serial adapters, webcams, audio, and phones supported)"
+        case .requiresApproval: return "USB helper needs approval in System Settings"
+        case .notRegistered: return "USB helper not set up (optional — only needed for macOS-managed devices)"
+        case .notFound: return "USB helper has not been registered with macOS"
+        @unknown default: return "USB helper status is unavailable"
+        }
+    }
+
+    static func prepare() throws {
+        if service.status == .notRegistered || service.status == .notFound {
+            guard layout.registration == .thisApp else {
+                throw HelperError.io("USB helper is missing from this app.")
+            }
+            do {
+                try service.register()
+            } catch {
+                if service.status != .requiresApproval && service.status != .enabled {
+                    let detail = error as NSError
+                    throw HelperError.io("macOS could not register the USB helper (\(detail.domain), \(detail.code)): \(detail.localizedDescription)")
+                }
+            }
+        }
+        guard service.status == .enabled else {
+            if service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+                throw HelperError.io("Approve Try Omarchy’s USB helper in System Settings → General → Login Items & Extensions, then try again. This approval is needed once.")
+            }
+            throw HelperError.io(statusText)
+        }
+    }
+
+    static func verifyConnection() throws {
+        guard let client = layout.client, let resources = layout.resources else {
+            throw HelperError.io("USB helper is missing from this app.")
+        }
+        if let problem = USBServiceCheck.run(client: client, resources: resources) {
+            throw HelperError.io(problem)
+        }
+    }
+
+    static func remove() async throws {
+        if service.status != .notRegistered && service.status != .notFound {
+            try await service.unregister()
+        }
+    }
+
+    static func repair() async throws {
+        try await repair(
+            isEnabled: service.status == .enabled,
+            prepare: prepare,
+            verify: verifyConnection,
+            remove: remove
+        )
+    }
+
+    static func repair(
+        isEnabled: Bool,
+        prepare: () throws -> Void,
+        verify: () throws -> Void,
+        remove: () async throws -> Void
+    ) async throws {
+        if isEnabled {
+            do {
+                try verify()
+                return
+            } catch {
+                try await remove()
+            }
+        }
+        try prepare()
+        try verify()
+    }
+}
+
+struct USBServiceControls {
+    let status: @MainActor () -> String
+    let isReady: @MainActor () -> Bool
+    let repair: (@MainActor () async throws -> Void)?
+    let remove: (@MainActor () async throws -> Void)?
+
+    static var thisApp: Self {
+        Self(
+            status: { USBService.statusText },
+            isReady: { USBService.service.status == .enabled },
+            repair: { try await USBService.repair() },
+            remove: { try await USBService.remove() }
+        )
+    }
+
+    static func forRunMode(layout: USBServiceLayout, productName: String) -> Self {
+        if layout.registration == .thisApp { return .thisApp }
+        let embedded = layout.registration == .embeddingApp
+        @MainActor func state() -> (status: String, ready: Bool) {
+            guard embedded else {
+                return ("Only driverless USB devices are available in \(productName).", false)
+            }
+            switch layout.availability(productName: productName) {
+            case .available:
+                return ("USB helper ready", true)
+            case .unavailable(let reason):
+                return (reason, false)
+            }
+        }
+        return Self(status: { state().status }, isReady: { state().ready }, repair: nil, remove: nil)
+    }
+}

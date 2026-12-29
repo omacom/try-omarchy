@@ -188,8 +188,8 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
 
     private func startSettingsBridge(qmpSocketPath: String) {
         guard let stateRoot else { return }
-        let socket = URL(fileURLWithPath: qmpSocketPath).deletingLastPathComponent()
-            .appendingPathComponent("settings.sock").path
+        let socketDirectory = URL(fileURLWithPath: qmpSocketPath).deletingLastPathComponent()
+        let socket = socketDirectory.appendingPathComponent("settings.sock").path
         do {
             settingsBridge = try NativeSettingsBridge(socketPath: socket) { [weak self] in
                 guard let self, !self.shutdownRequested, !self.finished else { return false }
@@ -204,7 +204,11 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                             layout: NetworkServiceLayout(bundle: self.bundle),
                             productName: self.configuration.productName,
                             started: { [weak self] in self?.bridgedNetwork },
-                            current: { [weak self] in self?.currentBridgedNetwork })
+                            current: { [weak self] in self?.currentBridgedNetwork }),
+                        usbService: USBServiceControls.forRunMode(
+                            layout: USBServiceLayout(bundle: self.bundle),
+                            productName: self.configuration.productName),
+                        socketDirectory: socketDirectory
                     )
                 }
                 self.recheckBridgedNetwork()

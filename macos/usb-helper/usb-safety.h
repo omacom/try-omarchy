@@ -169,6 +169,16 @@ static inline uint32_t usb_iokit_backing_location_for_path(const char *path) {
     DASessionRef session = DASessionCreate(kCFAllocatorDefault);
     if (!session) return 0;
     DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd);
+    if (!disk) {
+        // APFS sealed system snapshots mount as diskNsMsK; strip the trailing snapshot slice.
+        char parent_bsd[128];
+        snprintf(parent_bsd, sizeof(parent_bsd), "%s", bsd);
+        char *last_s = strrchr(parent_bsd, 's');
+        if (last_s && last_s > parent_bsd + 4 && strspn(last_s + 1, "0123456789") == strlen(last_s + 1)) {
+            *last_s = '\0';
+            disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, parent_bsd);
+        }
+    }
     uint32_t location = 0;
     if (disk) {
         io_service_t media = DADiskCopyIOMedia(disk);
@@ -224,6 +234,7 @@ static inline bool usb_iokit_inspect_location(
 struct usb_unmount_ctx {
     dispatch_semaphore_t sem;
     int result;
+    bool unmounted_any;
     char volume[128];
 };
 
@@ -231,25 +242,48 @@ static inline void usb_unmount_callback(DADiskRef disk, DADissenterRef dissenter
     struct usb_unmount_ctx *ctx = (struct usb_unmount_ctx *)context;
     if (!dissenter) {
         ctx->result = USB_UNMOUNT_OK;
+        ctx->unmounted_any = true;
     } else {
         DAReturn status = DADissenterGetStatus(dissenter);
-        ctx->result = (status == kDAReturnBusy || status == kDAReturnExclusiveAccess)
-            ? USB_UNMOUNT_BUSY : USB_UNMOUNT_ERROR;
-        if (disk && ctx->volume[0] == '\0') {
-            CFDictionaryRef desc = DADiskCopyDescription(disk);
-            if (desc) {
-                CFStringRef name = (CFStringRef)CFDictionaryGetValue(desc, kDADiskDescriptionVolumeNameKey);
-                if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
-                    CFStringGetCString(name, ctx->volume, sizeof(ctx->volume), kCFStringEncodingUTF8);
+        if (status == kDAReturnNotMounted) {
+            ctx->result = USB_UNMOUNT_OK;
+        } else {
+            ctx->result = (status == kDAReturnBusy || status == kDAReturnExclusiveAccess)
+                ? USB_UNMOUNT_BUSY : USB_UNMOUNT_ERROR;
+            if (disk && ctx->volume[0] == '\0') {
+                CFDictionaryRef desc = DADiskCopyDescription(disk);
+                if (desc) {
+                    CFStringRef name = (CFStringRef)CFDictionaryGetValue(desc, kDADiskDescriptionVolumeNameKey);
+                    if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
+                        CFStringGetCString(name, ctx->volume, sizeof(ctx->volume), kCFStringEncodingUTF8);
+                    }
+                    CFRelease(desc);
                 }
-                CFRelease(desc);
             }
         }
     }
     dispatch_semaphore_signal(ctx->sem);
 }
 
-static inline int usb_unmount_device_volumes(uint32_t location, char *errbuf, size_t errlen) {
+static inline int usb_iokit_depth_to_usb(io_registry_entry_t entry) {
+    io_registry_entry_t current = entry;
+    IOObjectRetain(current);
+    for (int depth = 0; depth < 64 && current != IO_OBJECT_NULL; ++depth) {
+        if (IOObjectConformsTo(current, "IOUSBHostDevice")) {
+            IOObjectRelease(current);
+            return depth;
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        kern_return_t kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        IOObjectRelease(current);
+        if (kr != KERN_SUCCESS) break;
+        current = parent;
+    }
+    return -1;
+}
+
+static inline int usb_unmount_device_volumes(uint32_t location, bool *out_unmounted_any, char *errbuf, size_t errlen) {
+    if (out_unmounted_any) *out_unmounted_any = false;
     if (errbuf && errlen > 0) errbuf[0] = '\0';
     CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
     if (!matching) return USB_UNMOUNT_OK;
@@ -257,16 +291,102 @@ static inline int usb_unmount_device_volumes(uint32_t location, char *errbuf, si
     io_iterator_t iterator = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) != KERN_SUCCESS) return USB_UNMOUNT_OK;
 
-    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
-    dispatch_queue_t queue = dispatch_queue_create("dev.tryomarchy.usb.unmount", DISPATCH_QUEUE_SERIAL);
-    if (!session || !queue) {
-        if (session) CFRelease(session);
-        IOObjectRelease(iterator);
-        return USB_UNMOUNT_ERROR;
+    struct { char bsd[64]; int depth; } targets[32];
+    size_t target_count = 0;
+    io_service_t media = IO_OBJECT_NULL;
+    while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        if (usb_iokit_ancestor_location(media) == location && target_count < 32) {
+            CFTypeRef bsd_ref = IORegistryEntryCreateCFProperty(media, CFSTR(kIOBSDNameKey), kCFAllocatorDefault, 0);
+            if (bsd_ref && CFGetTypeID(bsd_ref) == CFStringGetTypeID()) {
+                char bsd[64] = {0};
+                if (CFStringGetCString((CFStringRef)bsd_ref, bsd, sizeof(bsd), kCFStringEncodingUTF8) && bsd[0]) {
+                    snprintf(targets[target_count].bsd, sizeof(targets[target_count].bsd), "%s", bsd);
+                    targets[target_count].depth = usb_iokit_depth_to_usb(media);
+                    target_count++;
+                }
+            }
+            if (bsd_ref) CFRelease(bsd_ref);
+        }
+        IOObjectRelease(media);
     }
-    DASessionSetDispatchQueue(session, queue);
+    IOObjectRelease(iterator);
+    if (target_count == 0) return USB_UNMOUNT_OK;
+
+    // Unmount deeper synthesized containers (e.g. APFS) before physical whole disks.
+    for (size_t i = 0; i < target_count; ++i) {
+        for (size_t j = i + 1; j < target_count; ++j) {
+            if (targets[j].depth > targets[i].depth) {
+                typeof(targets[0]) tmp = targets[i];
+                targets[i] = targets[j];
+                targets[j] = tmp;
+            }
+        }
+    }
 
     int overall = USB_UNMOUNT_OK;
+    bool unmounted_any = false;
+    for (size_t i = 0; i < target_count && overall == USB_UNMOUNT_OK; ++i) {
+        DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+        dispatch_queue_t queue = dispatch_queue_create("dev.tryomarchy.usb.unmount", DISPATCH_QUEUE_SERIAL);
+        if (!session || !queue) {
+            if (session) CFRelease(session);
+            if (queue) dispatch_release(queue);
+            return USB_UNMOUNT_ERROR;
+        }
+        DASessionSetDispatchQueue(session, queue);
+        DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, targets[i].bsd);
+        if (disk) {
+            struct usb_unmount_ctx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.sem = dispatch_semaphore_create(0);
+            ctx.result = USB_UNMOUNT_ERROR;
+            // Unmount whole disk without Eject so macOS does not send SCSI STOP.
+            DADiskUnmount(disk, kDADiskUnmountOptionWhole, usb_unmount_callback, &ctx);
+            bool timed_out = dispatch_semaphore_wait(ctx.sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0;
+            // Unschedule and drain queue before destroying stack-allocated ctx.
+            DASessionSetDispatchQueue(session, NULL);
+            dispatch_sync(queue, ^{});
+            if (timed_out) {
+                overall = USB_UNMOUNT_BUSY;
+                if (errbuf && errlen > 0) {
+                    snprintf(errbuf, errlen, "Timed out unmounting %s on macOS. Close apps using the drive and try again.", targets[i].bsd);
+                }
+            } else if (ctx.result != USB_UNMOUNT_OK) {
+                overall = ctx.result;
+                if (errbuf && errlen > 0) {
+                    if (ctx.volume[0]) {
+                        snprintf(errbuf, errlen, "Close files or apps using \"%s\" on your Mac, then try again.", ctx.volume);
+                    } else {
+                        snprintf(errbuf, errlen, "Close files or apps using this drive on your Mac, then try again.");
+                    }
+                }
+            } else if (ctx.unmounted_any) {
+                unmounted_any = true;
+            }
+            dispatch_release(ctx.sem);
+            CFRelease(disk);
+        } else {
+            DASessionSetDispatchQueue(session, NULL);
+        }
+        CFRelease(session);
+        dispatch_release(queue);
+    }
+
+    if (out_unmounted_any) *out_unmounted_any = unmounted_any;
+    return overall;
+}
+
+static inline void usb_remount_device_volumes(uint32_t location) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
+    if (!matching) return;
+    CFDictionarySetValue(matching, CFSTR(kIOMediaWholeKey), kCFBooleanTrue);
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) != KERN_SUCCESS) return;
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    if (!session) {
+        IOObjectRelease(iterator);
+        return;
+    }
     io_service_t media = IO_OBJECT_NULL;
     while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
         if (usb_iokit_ancestor_location(media) == location) {
@@ -276,27 +396,7 @@ static inline int usb_unmount_device_volumes(uint32_t location, char *errbuf, si
                 if (CFStringGetCString((CFStringRef)bsd_ref, bsd, sizeof(bsd), kCFStringEncodingUTF8) && bsd[0]) {
                     DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd);
                     if (disk) {
-                        struct usb_unmount_ctx ctx;
-                        memset(&ctx, 0, sizeof(ctx));
-                        ctx.sem = dispatch_semaphore_create(0);
-                        ctx.result = USB_UNMOUNT_ERROR;
-                        // Unmount whole disk without Eject so macOS does not send SCSI STOP.
-                        DADiskUnmount(disk, kDADiskUnmountOptionWhole, usb_unmount_callback, &ctx);
-                        if (dispatch_semaphore_wait(ctx.sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
-                            overall = USB_UNMOUNT_BUSY;
-                            if (errbuf && errlen > 0) {
-                                snprintf(errbuf, errlen, "Timed out unmounting %s on macOS. Close apps using the drive and try again.", bsd);
-                            }
-                        } else if (ctx.result != USB_UNMOUNT_OK) {
-                            overall = ctx.result;
-                            if (errbuf && errlen > 0) {
-                                if (ctx.volume[0]) {
-                                    snprintf(errbuf, errlen, "Close files or apps using \"%s\" on your Mac, then try again.", ctx.volume);
-                                } else {
-                                    snprintf(errbuf, errlen, "Close files or apps using this drive on your Mac, then try again.");
-                                }
-                            }
-                        }
+                        DADiskMount(disk, NULL, kDADiskMountOptionWhole, NULL, NULL);
                         CFRelease(disk);
                     }
                 }
@@ -304,13 +404,9 @@ static inline int usb_unmount_device_volumes(uint32_t location, char *errbuf, si
             if (bsd_ref) CFRelease(bsd_ref);
         }
         IOObjectRelease(media);
-        if (overall != USB_UNMOUNT_OK) break;
     }
-
-    DASessionSetDispatchQueue(session, NULL);
     CFRelease(session);
     IOObjectRelease(iterator);
-    return overall;
 }
 
 #endif

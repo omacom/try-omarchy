@@ -66,10 +66,93 @@ struct USBDeviceEditorTests {
         #expect(makeEditor(connected: []).selectedDevice == nil)
     }
 
-    private func makeEditor(saved: USBDeviceIdentity? = nil, connected: [USBDeviceIdentity]) -> USBDeviceEditor {
+    @Test("hotplugging out the selected device disables Save instead of silently switching to another device")
+    func hotplugUnplugDoesNotSilentlySwitch() throws {
+        _ = NSApplication.shared
+        let editor = makeEditor(connected: [first, other])
+        #expect(editor.selectedDevice == first)
+        #expect(editor.saveEnabled)
+
+        editor.reload(connected: [other])
+        #expect(editor.selectedDevice == nil)
+        #expect(!editor.saveEnabled)
+        let popup = try popup(in: editor)
+        #expect(popup.selectedItem?.title.hasPrefix("Disconnected:") == true)
+
+        // Plugging it back in restores the selection automatically.
+        editor.reload(connected: [other, first])
+        #expect(editor.selectedDevice == first)
+        #expect(editor.saveEnabled)
+    }
+
+    @Test("blocked VM and boot disks appear disabled and cannot be selected")
+    func blockedDiskIsDisabled() throws {
+        _ = NSApplication.shared
+        let vmDisk = USBDeviceIdentity(
+            vendorId: 0x1058, productId: 0x2620, name: "External SSD",
+            locationId: 0x0130_0000, isBlockedVMDisk: true
+        )
+        let editor = makeEditor(connected: [vmDisk])
+        let popup = try popup(in: editor)
+        #expect(popup.numberOfItems == 1)
+        #expect(popup.item(at: 0)?.isEnabled == false)
+        #expect(popup.item(at: 0)?.title.contains("Contains this VM") == true)
+        #expect(editor.selectedDevice == nil)
+        #expect(!editor.saveEnabled)
+    }
+
+    @Test("a saved serial that becomes ambiguous while the sheet is open stays locked out")
+    func ambiguousSerialCannotBeSavedAsNotConnected() throws {
+        _ = NSApplication.shared
+        let saved = USBDeviceIdentity(
+            vendorId: 0x1234, productId: 0x5678, name: "Adapter",
+            locationId: nil, serialNumber: "DUPSER01"
+        )
+        let unitA = USBDeviceIdentity(
+            vendorId: 0x1234, productId: 0x5678, name: "Adapter",
+            locationId: 0x0110_0000, serialNumber: "DUPSER01"
+        )
+        let unitB = USBDeviceIdentity(
+            vendorId: 0x1234, productId: 0x5678, name: "Adapter",
+            locationId: 0x0210_0000, serialNumber: "DUPSER01"
+        )
+        let editor = makeEditor(saved: saved, connected: [unitA])
+        // Second identical-serial device plugs in, then both unplug.
+        editor.reload(connected: [unitA, unitB])
+        editor.reload(connected: [])
+        let popup = try popup(in: editor)
+        #expect(!popup.itemTitles.contains { $0.hasPrefix("Not connected:") })
+        #expect(editor.selectedDevice == nil)
+        #expect(!editor.saveEnabled)
+    }
+
+    @Test("a FIDO security key shows guidance recommending the Security Key setting")
+    func fidoDeviceShowsGuidance() throws {
+        _ = NSApplication.shared
+        let yubi = USBDeviceIdentity(
+            vendorId: 0x1050, productId: 0x0407, name: "YubiKey",
+            locationId: 0x0140_0000, hasFIDOInterface: true
+        )
+        let editor = makeEditor(connected: [yubi])
+        let detail = try #require(Mirror(reflecting: editor).children.first { $0.label == "detail" }?.value as? NSTextField)
+        #expect(detail.stringValue.contains("Security Key"))
+    }
+
+    private func makeEditor(
+        saved: USBDeviceIdentity? = nil,
+        requiresReselection: Bool = false,
+        connected: [USBDeviceIdentity]
+    ) -> USBDeviceEditor {
         USBDeviceEditor(
-            preference: USBDevicePreference(device: saved, isEnabled: saved != nil),
-            connected: connected, save: { _ in }, didClose: {}
+            preference: USBDevicePreference(
+                device: saved,
+                isEnabled: saved != nil,
+                requiresReselection: requiresReselection
+            ),
+            connected: connected,
+            service: USBServiceControls(status: { "USB helper ready." }, isReady: { true }, repair: nil, remove: nil),
+            save: { _ in nil },
+            didClose: {}
         )
     }
 

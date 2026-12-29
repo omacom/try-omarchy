@@ -664,10 +664,10 @@ private struct SharingSection: View {
             }
 
             SettingRow(
-                icon: SettingIcon("cable.connector", .gray),
+                icon: SettingIcon("cable.connector", .teal),
                 title: "USB Device",
-                badge: "Experimental",
-                detail: state.usbDevice.compactDetailLines ?? [state.usbDevice.detail]
+                detail: state.usbDevice.compactDetailLines ?? [state.usbDevice.detail],
+                warning: state.usbDevice.warning
             ) {
                 Button("Choose…", action: actions.chooseUSBDevice)
                     .disabled(!state.usbDevice.actionsEnabled)
@@ -680,7 +680,7 @@ private struct SharingSection: View {
                 }
             }
         } footer: {
-            SectionNote("Changes apply the next time Omarchy starts.")
+            SectionNote("Folder changes apply on the next start. USB devices attach and detach while Omarchy runs.")
         }
         .disabled(!state.settingsEnabled)
     }

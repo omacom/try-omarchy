@@ -39,7 +39,11 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let setSharedFolderEnabled: (Bool) -> Void
     private let usbDeviceStatus: () -> USBDeviceMenuState
     private let connectedUSBDevices: () -> [USBDeviceIdentity]
-    private let saveUSBDevice: (USBDevicePreference) -> Void
+    private let saveUSBDevice: (USBDevicePreference) -> String?
+    private let usbService: USBServiceControls
+    private let startUSBDeviceWatcher: (@escaping @Sendable () -> Void) -> () -> Void
+    private var stopUSBDeviceWatcher: (() -> Void)?
+    private var usbStatusTimer: Timer?
     private let portForwardingStatus: () -> [PortForwardMapping]
     private let savePortForwarding: ([PortForwardMapping]) -> String?
     private let resources: () -> VMResources
@@ -150,7 +154,9 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         setSharedFolderEnabled: @escaping (Bool) -> Void,
         usbDeviceStatus: @escaping () -> USBDeviceMenuState = { .disabled },
         connectedUSBDevices: @escaping () -> [USBDeviceIdentity] = { [] },
-        saveUSBDevice: @escaping (USBDevicePreference) -> Void = { _ in },
+        saveUSBDevice: @escaping (USBDevicePreference) -> String? = { _ in nil },
+        usbService: USBServiceControls = .thisApp,
+        startUSBDeviceWatcher: @escaping (@escaping @Sendable () -> Void) -> () -> Void = { _ in {} },
         portForwardingStatus: @escaping () -> [PortForwardMapping] = { [] },
         savePortForwarding: @escaping ([PortForwardMapping]) -> String? = { _ in nil },
         resources: @escaping () -> VMResources = { VMResourceLimits.current.defaults },
@@ -225,6 +231,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.usbDeviceStatus = usbDeviceStatus
         self.connectedUSBDevices = connectedUSBDevices
         self.saveUSBDevice = saveUSBDevice
+        self.usbService = usbService
+        self.startUSBDeviceWatcher = startUSBDeviceWatcher
         self.portForwardingStatus = portForwardingStatus
         self.savePortForwarding = savePortForwarding
         self.resources = resources
@@ -396,6 +404,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        ensureUSBDeviceWatcher()
+        ensureUSBStatusTimer()
         prepareForPresentation(
             visibleFrame: (window.screen ?? NSScreen.main)?.visibleFrame
         )
@@ -474,6 +484,10 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     func dismiss() {
+        stopUSBDeviceWatcher?()
+        stopUSBDeviceWatcher = nil
+        usbStatusTimer?.invalidate()
+        usbStatusTimer = nil
         if let sheet = settingsResetConfirmation?.window, sheet.sheetParent != nil {
             window.endSheet(sheet, returnCode: .cancel)
         }
@@ -795,13 +809,49 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         refresh()
     }
 
+    private func ensureUSBDeviceWatcher() {
+        guard stopUSBDeviceWatcher == nil else { return }
+        stopUSBDeviceWatcher = startUSBDeviceWatcher { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleUSBDevicesChanged()
+            }
+        }
+    }
+
+    private func ensureUSBStatusTimer() {
+        guard state.isRunning, usbStatusTimer == nil else { return }
+        usbStatusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.window.isVisible else { return }
+                let updated = self.usbDeviceStatus()
+                if updated != self.state.usbDeviceState {
+                    self.state.usbDeviceState = updated
+                    self.state.usbDevice = StartMenuPresentation.usbDevice(state: updated)
+                }
+            }
+        }
+    }
+
+    private func handleUSBDevicesChanged() {
+        let updated = usbDeviceStatus()
+        state.usbDeviceState = updated
+        state.usbDevice = StartMenuPresentation.usbDevice(state: updated)
+        usbDeviceEditor?.reload(connected: connectedUSBDevices())
+    }
+
     private func beginUSBDeviceSelection() {
         guard !controlsBusy, !state.permissionRequestInFlight,
               usbDeviceEditor == nil, window.attachedSheet == nil else { return }
+        ensureUSBDeviceWatcher()
         let usbState = usbDeviceStatus()
         let editor = USBDeviceEditor(
-            preference: USBDevicePreference(device: usbState.device, isEnabled: usbState.isEnabled),
+            preference: USBDevicePreference(
+                device: usbState.device,
+                isEnabled: usbState.isEnabled,
+                requiresReselection: usbState.requiresReselection
+            ),
             connected: connectedUSBDevices(),
+            service: usbService,
             save: { [weak self] preference in self?.saveUSBDevice(preference) },
             didClose: { [weak self] in
                 self?.usbDeviceEditor = nil
@@ -813,8 +863,21 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     private func changeUSBDeviceEnabled(_ isEnabled: Bool) {
-        guard !controlsBusy, let device = usbDeviceStatus().device else { return }
-        saveUSBDevice(USBDevicePreference(device: device, isEnabled: isEnabled))
+        guard !controlsBusy else { return }
+        let usbState = usbDeviceStatus()
+        guard let device = usbState.device else { return }
+        if let error = saveUSBDevice(USBDevicePreference(
+            device: device,
+            isEnabled: isEnabled,
+            requiresReselection: usbState.requiresReselection
+        )) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "USB device couldn’t be saved"
+            alert.informativeText = error
+            alert.addButton(withTitle: "OK")
+            alert.beginSheetModal(for: window)
+        }
         refresh()
     }
 

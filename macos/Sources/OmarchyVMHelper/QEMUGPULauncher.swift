@@ -36,6 +36,7 @@ enum QEMUGPURuntimeEnvironment {
             AudioLaunchConfiguration.inputDeviceNameKey,
             SharedFolderPolicy.environmentKey,
             USBPassthroughPolicy.environmentKey,
+            USBPassthroughPolicy.deviceEnvironmentKey,
             FIDODevicePolicy.environmentKey,
             PortForwardPolicy.environmentKey,
             VMResourceLaunchConfiguration.cpuEnvironmentKey,

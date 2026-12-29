@@ -51,11 +51,28 @@ struct StartMenuMemoryPresentation: Equatable {
 struct StartMenuUSBDevicePresentation: Equatable {
     let detail: String
     let compactDetailLines: [String]?
+    let warning: String?
     let isGranted: Bool
     let toggleActionTitle: String?
     /// False while the environment owns the choice, so the buttons that would
     /// change it render disabled rather than quietly doing nothing.
     let actionsEnabled: Bool
+
+    init(
+        detail: String,
+        compactDetailLines: [String]?,
+        warning: String? = nil,
+        isGranted: Bool,
+        toggleActionTitle: String?,
+        actionsEnabled: Bool
+    ) {
+        self.detail = detail
+        self.compactDetailLines = compactDetailLines
+        self.warning = warning
+        self.isGranted = isGranted
+        self.toggleActionTitle = toggleActionTitle
+        self.actionsEnabled = actionsEnabled
+    }
 }
 
 struct StartMenuPortForwardingPresentation: Equatable {
@@ -260,12 +277,14 @@ enum StartMenuPresentation {
         state: USBDeviceMenuState
     ) -> StartMenuUSBDevicePresentation {
         if let override = state.environmentOverride {
+            let key = state.overrideKey ?? USBPassthroughPolicy.environmentKey
             return StartMenuUSBDevicePresentation(
-                detail: "Set by \(USBPassthroughPolicy.environmentKey): \(override)",
+                detail: "Set by \(key): \(override)",
                 compactDetailLines: [
-                    "Set by \(USBPassthroughPolicy.environmentKey)",
+                    "Set by \(key)",
                     override,
                 ],
+                warning: nil,
                 isGranted: true,
                 toggleActionTitle: nil,
                 actionsEnabled: false
@@ -273,47 +292,148 @@ enum StartMenuPresentation {
         }
         guard let device = state.device else {
             return StartMenuUSBDevicePresentation(
-                detail: "Optional. Pass one connected Mac USB device to Omarchy. macOS keeps most devices for itself.",
+                detail: "Optional. Pass a connected Mac USB device to Omarchy, including drives, serial adapters, webcams, audio, and phones.",
                 compactDetailLines: nil,
+                warning: nil,
                 isGranted: false,
                 toggleActionTitle: nil,
                 actionsEnabled: true
             )
         }
-        let detail: String
-        let compactDetailLines: [String]
         if !state.isEnabled {
-            detail = "Mac device: \(device.displayName). In Omarchy: Off."
-            compactDetailLines = [
-                "Mac device: \(device.displayName)",
-                "In Omarchy: Off",
-            ]
-        } else if state.hasUnsafeLocation {
-            detail = "Omarchy cannot safely select the USB port for \(device.displayName). Connect it to another port and choose it again. Omarchy will start without it."
-            compactDetailLines = [
-                "Cannot safely select this USB port",
-                "Connect to another port and choose again",
-            ]
-        } else if state.isConnected {
-            detail = "Mac device: \(device.displayName). It appears in Omarchy, but macOS keeps its data."
-            compactDetailLines = [
-                "Mac device: \(device.displayName)",
-                "Appears in Omarchy; macOS keeps its data",
-            ]
-        } else {
-            detail = "\(device.displayName) is not plugged in at the selected USB port. Reconnect it there or choose it again. Omarchy will start without it."
-            compactDetailLines = [
-                "Not connected at the selected USB port",
-                "Omarchy will start without it",
-            ]
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). In Omarchy: Off.",
+                compactDetailLines: [
+                    "Mac device: \(device.selectionName)",
+                    "In Omarchy: Off",
+                ],
+                warning: nil,
+                isGranted: false,
+                toggleActionTitle: state.requiresReselection ? nil : "Turn On",
+                actionsEnabled: true
+            )
         }
-        return StartMenuUSBDevicePresentation(
-            detail: detail,
-            compactDetailLines: compactDetailLines,
-            isGranted: state.isEnabled && state.isConnected && !state.hasUnsafeLocation,
-            toggleActionTitle: state.isEnabled ? "Turn Off" : "Turn On",
-            actionsEnabled: true
-        )
+        if state.requiresReselection {
+            let warning = "More than one device shared this serial number. Choose the device again."
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(warning)",
+                compactDetailLines: ["Mac device: \(device.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        }
+        if let live = state.liveStatus, live.state != .idle {
+            switch live.state {
+            case .attached:
+                let status = "Attached to Omarchy — returned to macOS when turned off or on sleep"
+                return StartMenuUSBDevicePresentation(
+                    detail: "Mac device: \(device.selectionName). \(status).",
+                    compactDetailLines: ["Mac device: \(device.selectionName)", status],
+                    warning: nil,
+                    isGranted: true,
+                    toggleActionTitle: "Turn Off",
+                    actionsEnabled: true
+                )
+            case .connecting:
+                return StartMenuUSBDevicePresentation(
+                    detail: "Mac device: \(device.selectionName). Connecting to Omarchy…",
+                    compactDetailLines: ["Mac device: \(device.selectionName)", "Connecting to Omarchy…"],
+                    warning: nil,
+                    isGranted: true,
+                    toggleActionTitle: "Turn Off",
+                    actionsEnabled: true
+                )
+            case .waitingForDevice:
+                let status = device.survivesAnyPort
+                    ? "Not plugged in — attaches automatically when plugged in"
+                    : "Not plugged in — attaches automatically on the same USB port"
+                return StartMenuUSBDevicePresentation(
+                    detail: "Mac device: \(device.selectionName). \(status).",
+                    compactDetailLines: ["Mac device: \(device.selectionName)", status],
+                    warning: nil,
+                    isGranted: true,
+                    toggleActionTitle: "Turn Off",
+                    actionsEnabled: true
+                )
+            case .needsHelper:
+                let warning = live.detail ?? "Approve the USB helper to share this macOS-managed device."
+                return StartMenuUSBDevicePresentation(
+                    detail: "Mac device: \(device.selectionName). \(warning)",
+                    compactDetailLines: ["Mac device: \(device.selectionName)"],
+                    warning: warning,
+                    isGranted: false,
+                    toggleActionTitle: "Turn Off",
+                    actionsEnabled: true
+                )
+            case .volumeBusy, .blocked, .ambiguous, .busy, .error:
+                let warning = live.detail ?? "Could not attach this USB device."
+                return StartMenuUSBDevicePresentation(
+                    detail: "Mac device: \(device.selectionName). \(warning)",
+                    compactDetailLines: ["Mac device: \(device.selectionName)"],
+                    warning: warning,
+                    isGranted: false,
+                    toggleActionTitle: "Turn Off",
+                    actionsEnabled: true
+                )
+            case .idle:
+                break
+            }
+        }
+        switch state.matchStatus {
+        case .unsafeLocation:
+            let warning = "Cannot safely select this USB port. Connect it to another port and choose again."
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(warning)",
+                compactDetailLines: ["Mac device: \(device.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .blocked(let reason):
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(reason)",
+                compactDetailLines: ["Mac device: \(device.selectionName)"],
+                warning: reason,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .ambiguous:
+            let warning = "More than one matching USB device is connected. Choose the specific device again."
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(warning)",
+                compactDetailLines: ["Mac device: \(device.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .connected:
+            let status = "Ready — attaches to Omarchy and returns to macOS on detach or sleep"
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(status).",
+                compactDetailLines: ["Mac device: \(device.selectionName)", status],
+                warning: nil,
+                isGranted: true,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .absent:
+            let status = device.survivesAnyPort
+                ? "Not plugged in — attaches automatically when plugged in"
+                : "Not plugged in — attaches automatically on the same USB port"
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(device.selectionName). \(status).",
+                compactDetailLines: ["Mac device: \(device.selectionName)", status],
+                warning: nil,
+                isGranted: true,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        }
     }
 
     static func portForwarding(

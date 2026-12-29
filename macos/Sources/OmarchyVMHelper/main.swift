@@ -6,7 +6,7 @@ import TryOmarchyKitClient
 private var terminationSignalSources: [DispatchSourceSignal] = []
 
 private func usage() -> Never {
-    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --wait-for-session-event [--timeout-ms MS] [--network-dir DIR [--network-dir-id DEV:INO]] PID... | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID\n", stderr)
+    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --wait-for-session-event [--timeout-ms MS] [--network-dir DIR [--network-dir-id DEV:INO]] PID... | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID | --validate-usb-device SELECTOR | --bridge-native-usb QEMU_PID SOCKET CONTROL_FILE STATUS_FILE APP_PID [VM_ROOT] | --usb-service-status | --usb-service-register | --usb-service-repair | --usb-service-remove\n", stderr)
     exit(64)
 }
 
@@ -85,6 +85,64 @@ do {
     if arguments.first == "--bridge-network-link" {
         guard arguments.count == 4, let pid = Int32(arguments[1]), pid > 1 else { usage() }
         try NetworkLinkBridge.run(targetPID: pid, qmpSocketPath: arguments[2], statusPath: arguments[3])
+        exit(0)
+    }
+
+    if arguments.first == "--usb-service-status" {
+        print(MainActor.assumeIsolated { USBService.statusText })
+        exit(0)
+    }
+    if arguments.first == "--usb-service-register" {
+        try MainActor.assumeIsolated { try USBService.prepare() }
+        print(MainActor.assumeIsolated { USBService.statusText })
+        exit(0)
+    }
+    if arguments.first == "--usb-service-remove" || arguments.first == "--usb-service-repair" {
+        Task { @MainActor in
+            do {
+                if arguments.first == "--usb-service-repair" {
+                    try await USBService.repair()
+                } else {
+                    try await USBService.remove()
+                }
+                print(USBService.statusText)
+                exit(0)
+            } catch {
+                fputs("USB helper operation failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        dispatchMain()
+    }
+    if arguments.first == "--validate-usb-device" {
+        guard arguments.count == 2 else { usage() }
+        guard USBPassthroughPolicy.parseWireSelector(arguments[1]) != nil else {
+            fputs("OMARCHY_QEMU_GPU_USB_DEVICE must be a valid USB device selector\n", stderr)
+            exit(1)
+        }
+        exit(0)
+    }
+    if arguments.first == "--bridge-native-usb" {
+        guard (arguments.count == 6 || arguments.count == 7),
+              let qemuPID = Int32(arguments[1]), qemuPID > 1,
+              let appPID = Int32(arguments[5]), appPID > 1 else { usage() }
+        let vmRoot = arguments.count == 7 ? arguments[6] : nil
+        let bridge = try NativeUSBBridge(
+            targetPID: qemuPID,
+            socketPath: arguments[2],
+            controlPath: arguments[3],
+            statusPath: arguments[4],
+            appPID: appPID,
+            vmRootPath: vmRoot
+        )
+        for signalNumber in [SIGINT, SIGTERM] {
+            Darwin.signal(signalNumber, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global(qos: .userInitiated))
+            source.setEventHandler { bridge.stop() }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+        try bridge.run()
         exit(0)
     }
 

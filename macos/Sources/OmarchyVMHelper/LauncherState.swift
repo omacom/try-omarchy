@@ -196,14 +196,11 @@ final class LauncherState {
         if let problem = sharedFolderState.problem {
             items.append(LauncherAttentionItem(kind: .sharedFolder, title: "Shared folder", detail: problem))
         }
-        if usbDeviceState.device != nil, usbDeviceState.isEnabled,
-           !usbDeviceState.isConnected || usbDeviceState.hasUnsafeLocation {
+        if let warning = usbDevice.warning, usbDeviceState.isEnabled {
             items.append(LauncherAttentionItem(
                 kind: .usb,
                 title: "USB device",
-                detail: usbDeviceState.hasUnsafeLocation
-                    ? "Cannot safely select this USB port. Omarchy will start without it."
-                    : "Not connected at the selected USB port. Omarchy will start without it."
+                detail: warning
             ))
         }
         return items

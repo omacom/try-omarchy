@@ -1,105 +1,253 @@
 import AppKit
 
-/// Picks the single Mac USB device Omarchy may take over on the next launch.
-///
-/// One device rather than "all devices": `usb-host` claims a device away from
-/// macOS for as long as the VM runs, so a blanket grant would hand the guest
-/// this Mac's keyboard, dock, and display controls the moment it starts.
+/// Picks the Mac USB device to share with Omarchy and manages the optional
+/// macOS USB helper needed for macOS-managed devices (drives, serial adapters,
+/// webcams, audio interfaces, and phones).
 @MainActor
 final class USBDeviceEditor: NSObject {
     private let alert = NSAlert()
     private let devices = NSPopUpButton()
     private let detail = NSTextField(wrappingLabelWithString: "")
+    private let helperStatus = NSTextField(wrappingLabelWithString: "")
+    private let setupButton = NSButton()
+    private let removeButton = NativeSheetChrome.destructiveButton("Remove USB Helper", target: nil, action: nil)
+    private let helperControls = NSStackView()
     private let stack = NSStackView()
-    private let save: (USBDevicePreference) -> Void
+    private let savedPreference: USBDevicePreference
+    private var savedPreferenceLockedAmbiguous: Bool
+    private let service: USBServiceControls
+    private let save: (USBDevicePreference) -> String?
     private let didClose: () -> Void
+    private var lastConnected: [USBDeviceIdentity] = []
+    private var lastExplicitSelection: USBDeviceIdentity?
+    private var serviceBusy = false
+    private var serviceMessage: String?
 
     init(
         preference: USBDevicePreference,
         connected: [USBDeviceIdentity],
-        save: @escaping (USBDevicePreference) -> Void,
+        service: USBServiceControls = .thisApp,
+        save: @escaping (USBDevicePreference) -> String?,
         didClose: @escaping () -> Void
     ) {
-        // A device saved earlier stays selectable while it is unplugged, so
-        // reopening this panel cannot silently forget it.
-        let unplugged = preference.device.flatMap { saved in
-            connected.contains { $0.matchesSelection(saved) } ? nil : saved
-        }
-        let choices = connected + (unplugged.map { [$0] } ?? [])
+        self.savedPreference = preference
+        self.savedPreferenceLockedAmbiguous = preference.requiresReselection
+        self.service = service
         self.save = save
         self.didClose = didClose
         super.init()
 
         alert.messageText = "USB device"
-        alert.icon = NativeSheetChrome.iconImage(symbol: "cable.connector", color: .systemGray)
-        alert.informativeText = "Experimental. The chosen device applies the next time you start Omarchy."
+        alert.icon = NativeSheetChrome.iconImage(symbol: "cable.connector", color: .systemTeal)
+        alert.informativeText = "Changes apply right away while Omarchy is running, or on the next start."
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
-        alert.buttons.first?.isEnabled = !choices.isEmpty
 
-        for device in connected {
-            addDevice(device, title: device.selectionName)
-        }
-        if let unplugged {
-            addDevice(unplugged, title: "Not connected: \(unplugged.selectionName)")
-        }
-        if let saved = preference.device,
-           let index = choices.firstIndex(where: { $0.matchesSelection(saved) }) {
-            devices.selectItem(at: index)
-        }
         devices.setAccessibilityLabel("USB device")
-        devices.isEnabled = !choices.isEmpty
+        devices.target = self
+        devices.action = #selector(selectionChanged)
 
         detail.font = .systemFont(ofSize: 12)
         detail.textColor = .secondaryLabelColor
-        detail.stringValue = choices.isEmpty
-            ? "No USB devices are connected to this Mac. Plug one in, then open this panel again."
-            : """
-                Omarchy can only take a device macOS does not already drive. Drives, keyboards, audio, video and iPhones appear in the VM \
-                without their data; macOS keeps them.
 
-                The choice stays with this USB port. After moving the device, choose it again.
+        helperStatus.font = .systemFont(ofSize: 12)
+        helperStatus.textColor = .secondaryLabelColor
 
-                Unplugging or replugging the device while Omarchy runs can freeze the window for up to 30 seconds.
-                """
+        setupButton.title = "Set Up / Repair USB Helper…"
+        setupButton.target = self
+        setupButton.action = #selector(setUpHelper)
+        removeButton.target = self
+        removeButton.action = #selector(removeHelper)
+        helperControls.addArrangedSubview(setupButton)
+        helperControls.addArrangedSubview(removeButton)
+        helperControls.spacing = 8
 
-        let rows: [NSView] = [devices, detail]
+        let rows: [NSView] = [devices, detail, helperStatus, helperControls]
         for row in rows { stack.addArrangedSubview(row) }
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
         stack.setContentHuggingPriority(.required, for: .vertical)
         for row in rows { row.widthAnchor.constraint(equalToConstant: 430).isActive = true }
-        stack.layoutSubtreeIfNeeded()
-        stack.setFrameSize(NSSize(width: 430, height: stack.fittingSize.height))
+
+        reload(connected: connected, preferredSelection: preference.device, allowAutoSelect: true)
         alert.accessoryView = stack
         alert.layout()
     }
 
-    private func addDevice(_ device: USBDeviceIdentity, title: String) {
-        // NSPopUpButton.addItem(withTitle:) removes an earlier duplicate title.
-        // Explicit menu items keep every entry, and its identity travels with it.
+    func serviceChanged() {
+        updateHelperViews()
+    }
+
+    @objc private func selectionChanged() {
+        if let device = selectedDevice {
+            lastExplicitSelection = device
+        }
+        updateDetailAndButtons()
+    }
+
+    func reload(
+        connected: [USBDeviceIdentity],
+        preferredSelection: USBDeviceIdentity? = nil,
+        allowAutoSelect: Bool = false
+    ) {
+        let desired = preferredSelection ?? selectedDevice ?? lastExplicitSelection ?? savedPreference.device
+        lastConnected = connected
+        devices.removeAllItems()
+
+        var selectable: [USBDeviceIdentity] = []
+        for device in connected {
+            if let reason = device.blockReason {
+                addDevice(nil, title: "\(device.displayName) (\(reason))", enabled: false)
+            } else {
+                addDevice(device, title: device.selectionName, enabled: true)
+                selectable.append(device)
+            }
+        }
+
+        if let saved = savedPreference.device,
+           saved.survivesAnyPort,
+           USBPassthroughPolicy.match(saved, from: connected) == .ambiguous {
+            savedPreferenceLockedAmbiguous = true
+        }
+        if let saved = savedPreference.device,
+           !savedPreferenceLockedAmbiguous,
+           !selectable.contains(where: { $0.matchesSelection(saved) }) {
+            addDevice(saved, title: "Not connected: \(saved.selectionName)", enabled: true)
+            selectable.append(saved)
+        }
+
+        if let desired {
+            if let item = devices.itemArray.first(where: {
+                guard $0.isEnabled, let candidate = $0.representedObject as? USBDeviceIdentity else { return false }
+                return candidate.matchesSelection(desired)
+            }) {
+                devices.select(item)
+                lastExplicitSelection = item.representedObject as? USBDeviceIdentity
+            } else {
+                addDevice(nil, title: "Disconnected: \(desired.selectionName)", enabled: false)
+                if let placeholder = devices.itemArray.last {
+                    devices.select(placeholder)
+                }
+            }
+        } else if allowAutoSelect || lastExplicitSelection == nil,
+                  let firstEnabled = devices.itemArray.first(where: { $0.isEnabled }) {
+            devices.select(firstEnabled)
+            lastExplicitSelection = firstEnabled.representedObject as? USBDeviceIdentity
+        }
+
+        devices.isEnabled = !serviceBusy && devices.numberOfItems > 0
+        updateDetailAndButtons()
+        updateHelperViews()
+    }
+
+    private func addDevice(_ device: USBDeviceIdentity?, title: String, enabled: Bool) {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.representedObject = device
+        item.isEnabled = enabled
         devices.menu?.addItem(item)
     }
 
+    private func updateDetailAndButtons() {
+        alert.buttons.first?.isEnabled = !serviceBusy && selectedDevice != nil
+        alert.buttons.last?.isEnabled = !serviceBusy
+
+        if let selected = selectedDevice {
+            var lines: [String] = []
+            if selected.hasFIDOInterface {
+                lines.append("This looks like a USB security key. For on-demand sharing without losing Mac access, use Security Key instead.")
+            }
+            lines.append("Omarchy takes this device while attached, and returns it to macOS automatically when you turn it off, quit, or sleep your Mac.")
+            lines.append("Mounted USB drives are cleanly unmounted on macOS before attaching and remount automatically when returned.")
+            detail.stringValue = lines.joined(separator: "\n\n")
+        } else if devices.numberOfItems == 0 {
+            detail.stringValue = "No external USB devices are connected to this Mac. Plug one in — it will appear here automatically."
+        } else {
+            detail.stringValue = "Select a connected external USB device to share with Omarchy."
+        }
+        relayout()
+    }
+
+    private func updateHelperViews() {
+        helperStatus.stringValue = serviceBusy ? "Checking USB helper…" : (serviceMessage ?? service.status())
+        helperControls.isHidden = service.repair == nil
+        setupButton.isEnabled = !serviceBusy
+        removeButton.isEnabled = !serviceBusy
+        devices.isEnabled = !serviceBusy && devices.numberOfItems > 0
+        alert.buttons.first?.isEnabled = !serviceBusy && selectedDevice != nil
+        alert.buttons.last?.isEnabled = !serviceBusy
+        relayout()
+    }
+
+    private func relayout() {
+        stack.layoutSubtreeIfNeeded()
+        stack.setFrameSize(NSSize(width: 430, height: stack.fittingSize.height))
+        alert.layout()
+    }
+
+    @objc private func setUpHelper() {
+        guard !serviceBusy, let repair = service.repair else { return }
+        serviceBusy = true
+        serviceMessage = nil
+        updateHelperViews()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await repair()
+                self.serviceMessage = "USB helper ready."
+            } catch {
+                self.serviceMessage = error.localizedDescription
+            }
+            self.serviceBusy = false
+            self.updateHelperViews()
+        }
+    }
+
+    @objc private func removeHelper() {
+        guard !serviceBusy, let remove = service.remove else { return }
+        serviceBusy = true
+        serviceMessage = nil
+        updateHelperViews()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await remove()
+                self.serviceMessage = "USB helper removed."
+            } catch {
+                self.serviceMessage = error.localizedDescription
+            }
+            self.serviceBusy = false
+            self.updateHelperViews()
+        }
+    }
+
     var selectedDevice: USBDeviceIdentity? {
-        devices.selectedItem?.representedObject as? USBDeviceIdentity
+        guard let item = devices.selectedItem, item.isEnabled else { return nil }
+        return item.representedObject as? USBDeviceIdentity
+    }
+
+    var saveEnabled: Bool {
+        alert.buttons.first?.isEnabled == true
     }
 
     func beginSheet(for window: NSWindow) {
         alert.beginSheetModal(for: window) { [self] response in
-            if response == .alertFirstButtonReturn,
-               let device = selectedDevice {
-                // Choosing a device is the act of turning passthrough on; the
-                // row's own button is what turns it back off.
-                save(USBDevicePreference(
-                    device: device,
-                    isEnabled: true
-                ))
+            var saveError: String?
+            if response == .alertFirstButtonReturn, let chosen = selectedDevice {
+                let toSave = lastConnected.contains(where: { $0.matchesSelection(chosen) })
+                    ? chosen.savedSelection(among: lastConnected)
+                    : chosen
+                saveError = save(USBDevicePreference(device: toSave, isEnabled: true))
             }
             didClose()
+            if let saveError {
+                let errorAlert = NSAlert()
+                errorAlert.alertStyle = .warning
+                errorAlert.messageText = "USB device couldn’t be saved"
+                errorAlert.informativeText = saveError
+                errorAlert.addButton(withTitle: "OK")
+                errorAlert.beginSheetModal(for: window)
+            }
         }
     }
 }
