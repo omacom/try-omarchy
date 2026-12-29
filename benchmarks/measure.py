@@ -135,6 +135,8 @@ def idle(host, seconds, pids, monitor=None, vm=None):
         time.sleep(max(0, started + i - time.monotonic()))
         if monitor:
             monitor.check()
+        if vm:
+            host.check_window(pids["qemu"], vm.fullscreen)
         host.check_display()
         current = host.snapshot(pids)
         interval = host.interval(previous, current)
@@ -257,5 +259,7 @@ def run_suite(host, label, repeats, directory, pids=None, vm=None, monitor=None)
                 host.check_window(pids["qemu"], vm.fullscreen)
             print(f"  {case}", end="", flush=True)
             results[case] = workload(host, case, repeats, directory, port, pids, vm, monitor)
+    if vm:
+        host.check_window(pids["qemu"], vm.fullscreen)
     print(flush=True)
     return results

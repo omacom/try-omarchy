@@ -19,7 +19,7 @@ CFLAGS = ["cc", "-std=gnu11", "-O3", "-march=armv8-a", "-Wall", "-Wextra", "-Wer
 USER = "omarchy-ci"
 HOME = "/home/" + USER
 BRIDGES = ["clipboard", "authentication", "camera", "battery", "timezone", "stay-awake"]
-GUEST_SETTINGS = ("cpus", "total_mib", "display", "kernel", "omarchy", "package", "mesa", "compiler")
+GUEST_SETTINGS = ("cpus", "total_mib", "display", "stay_awake", "kernel", "omarchy", "package", "mesa", "compiler")
 
 
 def reply(stream, limit=4096, timeout=30):
@@ -41,6 +41,8 @@ def check_desktop(record):
     keys = {*GUEST_SETTINGS, "ticks", "used_mib", "swap_mib"}
     if not isinstance(record, dict) or set(record) != keys:
         raise ValueError("Unexpected desktop report")
+    if record["stay_awake"] is not True:
+        raise ValueError("Omarchy’s Stay Awake setting must be on during sampling")
     for key in ("kernel", "omarchy", "package", "mesa", "compiler"):
         if not isinstance(record[key], str) or not re.fullmatch(r"[a-zA-Z0-9._:+~-]{1,96}", record[key]):
             raise ValueError(f"Invalid guest {key}")
@@ -108,7 +110,8 @@ class VM:
         archive = subprocess.check_output(["/usr/bin/tar", "--no-xattrs", "--no-mac-metadata", "-cf", "-",
                                            *WORKERS, "guest.py"], cwd=HERE)
         compile_cmd = shlex.join([*CFLAGS, "-lEGL", "-lGL", "-o", "worker"])
-        subprocess.run(self.user("tar -xf - && " + compile_cmd), input=archive, check=True, timeout=90)
+        command = "tar -xf - && omarchy-toggle-idle stay-awake >/dev/null && " + compile_cmd
+        subprocess.run(self.user(command), input=archive, check=True, timeout=90)
 
     def desktop(self):
         with subprocess.Popen(self.user("python3 guest.py"), stdout=subprocess.PIPE) as process:

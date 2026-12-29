@@ -31,6 +31,7 @@ print(json.dumps({
     "used_mib": (memory["MemTotal"] - memory["MemAvailable"]) / 1024,
     "swap_mib": (memory["SwapTotal"] - memory["SwapFree"]) / 1024,
     "display": [monitor[k] for k in ("width", "height", "scale", "refreshRate")],
+    "stay_awake": json.loads(output("omarchy-toggle-idle", "status"))["enabled"],
     "kernel": os.uname().release,
     "omarchy": output("pacman", "-Q", "omarchy-dev").split()[1],
     "package": output("pacman", "-Q", "try-omarchy").split()[1],

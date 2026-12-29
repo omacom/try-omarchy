@@ -12,7 +12,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "benchmarks"))
@@ -22,7 +22,7 @@ import run as driver
 import vm
 
 DESKTOP = {
-    "cpus": 8, "display": [1920, 1080, 1, 60.0], "kernel": "7.3.8-37-omarchy",
+    "cpus": 8, "display": [1920, 1080, 1, 60.0], "stay_awake": True, "kernel": "7.3.8-37-omarchy",
     "ticks": [10, 0, 2, 88, 0, 0, 0, 0], "total_mib": 7905, "used_mib": 1234, "swap_mib": 0,
     "omarchy": "4.6.0.r9882-1", "package": "0.1.0-58", "compiler": "16.1.1", "mesa": "1:26.3.3-2",
 }
@@ -176,10 +176,22 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
 
     def test_guest_report_is_a_fixed_schema(self):
         self.assertEqual(vm.check_desktop(DESKTOP), DESKTOP)
-        for change in ({"cpus": True}, {"ticks": [1]}, {"compiler": "16\nhello"}, {"unknown": 1},
+        for change in ({"cpus": True}, {"stay_awake": False}, {"stay_awake": 1}, {"ticks": [1]},
+                       {"compiler": "16\nhello"}, {"unknown": 1},
                        {"display": [1, 1, 1, float("nan")]}, {"used_mib": 9000}, {"swap_mib": -1}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 vm.check_desktop({**DESKTOP, **change})
+
+    def test_idle_sampling_stops_if_try_leaves_the_screen(self):
+        guest = SimpleNamespace(desktop=lambda: DESKTOP, fullscreen=True)
+        host = Mock()
+        host.check_window.side_effect = [None, None, RuntimeError("off screen")]
+        host.snapshot.return_value = {"time": 0}
+        host.interval.return_value = {"seconds": 1}
+        with patch("measure.time.sleep"), self.assertRaisesRegex(RuntimeError, "off screen"):
+            measure.idle(host, 5, {"qemu": 42}, vm=guest)
+        host.check_window.assert_called_with(42, True)
+        self.assertEqual(host.interval.call_count, 1)
 
     def test_only_the_test_launcher_and_its_bridges_are_sampled(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -381,6 +393,7 @@ class ReportTests(unittest.TestCase):
                 path.write_text(json.dumps(run))
             text = subprocess.check_output([sys.executable, vm.HERE / "run.py", "--combine", *paths], text=True)
             self.assertIn("Mac unlocked, display awake", text)
+            self.assertIn("Stay Awake on", text)
             self.assertIn("windowed, 1920×1080", text)
             self.assertIn("| 2026-01-01 11:00:00 | 7.00 / 28.00 | 10.00 | 800.00 |", text)
             self.assertIn("6 Try trials and 12 native trials", text)
@@ -392,6 +405,10 @@ class ReportTests(unittest.TestCase):
             report.combine([first, second])
 
     def test_conditions_must_stay_stable_within_a_run(self):
+        run = run_fixture()
+        run["try_idle"]["guest_start"] = dict(DESKTOP, stay_awake=False)
+        with self.assertRaisesRegex(ValueError, "Stay Awake"):
+            report.summarize(run)
         run = run_fixture()
         run["fullscreen"] = True
         window = {"frame_points": [1920, 1080], "display_points": [1920, 1080], "display_pixels": [1920, 1080]}

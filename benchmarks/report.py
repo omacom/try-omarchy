@@ -107,6 +107,8 @@ def summarize(run):
         raise ValueError("Mac lock state or display sleep changed between phases")
     if "try" in run:
         first = run["try_idle"]["guest_start"]
+        if first.get("stay_awake") is not True:
+            raise ValueError("Omarchy’s Stay Awake setting was off or unverified")
         if any(first[k] != run[phase][edge][k] for phase in ("try_idle", "try_after")
                for edge in ("guest_start", "guest_end") for k in GUEST_SETTINGS):
             raise ValueError("Guest configuration changed between phases")
@@ -190,7 +192,8 @@ def guest_description(run):
     w, h, scale, hz = guest["display"]
     mode = "full screen" if run["fullscreen"] else "windowed"
     return (f'Try {run["app"]}, Omarchy {guest["omarchy"]}, package {guest["package"]}, Linux {guest["kernel"]}.\n'
-            f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, scale {scale}.')
+            f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, '
+            f'scale {scale}. Stay Awake on.')
 
 
 def idle_by_minute(run):
