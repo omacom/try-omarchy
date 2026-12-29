@@ -6,6 +6,67 @@ graphics therefore still have command translation, synchronization, upload, and
 presentation costs. See [architecture](architecture.md) and QEMU's
 [virtio-gpu documentation](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html).
 
+## Benchmark Try against this Mac
+
+Use an Apple Silicon Mac with Docker running and a development app from `make app`. Leave the Mac on power, with a quiet desktop and the same display settings between runs. A Try window opens twice. Close other test VMs first. `--native-only` skips Docker and the app. `make test-benchmark` checks the worker and reporting without booting a VM.
+
+```sh
+make benchmark
+make benchmark BENCHMARK_ARGS="--quick"
+make benchmark BENCHMARK_ARGS="--idle-only --seconds 600"
+make benchmark BENCHMARK_ARGS="--fullscreen --trials 20 --seconds 120"
+make benchmark BENCHMARK_ARGS="--native-only"
+make benchmark BENCHMARK_ARGS="--compare before/results.json after/results.json"
+make benchmark BENCHMARK_ARGS="--combine run-1/results.json run-2/results.json run-3/results.json"
+```
+
+The default run takes about ten minutes. Read `results.md` in the new `dist/benchmarks/<UTC>/` directory. `results.json` keeps every timed trial, frame, one-second sample, version and workload digest. Use `--out DIR` for a new directory or `--app PATH` for another development build. `--quick` checks the setup with three trials and five-second windows. Use the full run for decisions.
+
+Use `--idle-only` to measure the empty desktop once after it settles. It skips both native controls and all workloads. This is the shortest way to check a change to idle CPU, memory, wakeups or GPU use. Idle-only reports can be compared or pooled with other idle-only reports.
+
+To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources.
+
+A digest of the bundled executables, runtime, scripts, firmware and guest package distinguishes local builds with the same version. The benchmark checks the digest again before saving and rejects the run if the build changed. A second digest tracks the measurement code. Reports with missing or different digests for the build or measurement code can be compared but cannot be pooled.
+
+For a baseline, repeat the full run on the same Mac. `--combine` pools the raw trials and idle samples and shows idle costs by process. It refuses duplicate runs and mismatched settings. Check the Mac CPU readings before and after each session for other activity. The observed range takes each run’s Try median divided by each of its two native medians, then shows the smallest and largest ratio across runs. It describes variation on this Mac. It does not estimate a confidence interval for other Macs.
+
+The [test VM](../agents/skills/test-vms.md) gets its own disk and Mac share. Each boot selects a free loopback SSH port and uses the same guest host key. The app's run mode starts QEMU and the Mac bridges with default resources and a single window. The first boot provisions the desktop and builds the worker with tools in the image. It turns on Omarchy’s Stay Awake setting in the test VM so the screen saver and lock screen stay out of long samples. No package install is needed. The VM and its test key are removed on exit.
+
+1. With Try shut down, sample the Mac and run the native workloads.
+2. Boot the provisioned VM. Leave it alone for 60 seconds (`--settle`), then sample the empty desktop for 60 seconds (`--seconds`).
+3. Run the same work in Try. Settle and sample again to see what memory and activity remain.
+4. Shut Try down, repeat the Mac sample and rerun the native workloads.
+
+### Reading the numbers
+
+The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run.
+
+The benchmark checks for another Try VM before setup, every 30 seconds during idle and between workloads. If it finds one, it stops the benchmark and leaves the other VM alone.
+
+The benchmark keeps the Mac awake with `caffeinate` and checks the Try window on the Mac at every idle sample and between workloads. With `--fullscreen`, the Mac must be unlocked, the window must fill its display and the guest resolution must match the display’s backing pixels. A windowed run with the Mac locked measures a background session. Changes in Mac lock state, display sleep, window size or guest display settings invalidate the run.
+
+**Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. The report shows the median (p50) and the 95th percentile (p95). When the native median shifts by over 10%, it also shows the ratio against each native run. Repeat those measurements on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
+
+| Work | What the comparison includes |
+| --- | --- |
+| Compute and memory | One and four threads, a zlib round trip, 32 copies of 128 MiB and dependent loads over a shuffled 128 MiB array |
+| SQLite | 50,000 indexed inserts in 100 WAL transactions with full synchronization and a checked aggregate |
+| Files | Create, write 4 KiB, rename, read, verify and unlink. Compare the guest disk and the Mac share separately with native files on the same Mac volume |
+| Git | `git diff --name-only` on a fresh index of 2,048 files of 4 KiB each. Every run must find the same 16 edits. Timings include launching Git. Fixture creation, indexing and resolving Apple’s `/usr/bin/git` launcher happen before timing. The guest disk and Mac share use the same native reference |
+| Streaming I/O | Buffered writes with one `fsync` and repeated cached reads. Filesystem caches and durability semantics differ. Neither measures raw SSD speed |
+| TCP | The same Mac loopback echo server, directly or through Try's NAT. Small requests measure latency. Larger requests move 32 MiB each way |
+| Graphics | Accelerated native OpenGL and guest VirGL. Each offscreen 1920×1080 frame draws 576 tiles or uploads and draws a new RGBA texture. Timings include the wait for GPU completion and exclude presentation and input latency |
+
+**Idle CPU** counts QEMU, the run-mode helper, launcher, its short-lived children and bridge processes. 100% is one logical core. The whole-Mac percentage includes all cores and other apps. Mac CPU time during a trial covers the native worker or Try's processes, including VM processing of the guest's start and result messages. The Mac SSH client and echo server are outside both groups.
+
+**Memory** sums macOS physical footprint charges, including compressed memory. It excludes other processes such as WindowServer. Workload figures are sampled at the end of each trial and include memory retained from earlier work. Linux's estimate uses `MemTotal - MemAvailable`. Guest usage is already inside the VM's footprint. Do not add the two or interpret their difference as wasted RAM.
+
+**GPU time** is the change in the Mac driver's [per-client counters](https://github.com/adammikulis/metal-smi#how-it-works) for QEMU or the native graphics worker. Queues can overlap. Whole-device utilization includes every app. Missing or decreasing GPU counters are unavailable.
+
+**Disk bytes, page-ins and wakeups** come from macOS process counters. Page-ins and wakeups include completed launcher and worker children. Disk counters cover only the live processes.
+
+Use `--seconds 600` to see whether activity persists after startup. For windows of at least two minutes the report groups the samples by minute, including the total written and the largest one-second write count. Compare the early minutes with the end of each window before extrapolating a rate.
+
 ## App Nap
 
 macOS naps an app none of whose windows can be seen: the screen locked, the

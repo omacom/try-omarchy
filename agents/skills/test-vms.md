@@ -5,6 +5,7 @@ Use this guide to run, enter or inspect a VM without touching the person's own V
 ## Pick a VM
 
 - **`make run-ephemeral`** opens the built app with a throwaway VM. The VM is discarded when the app quits. Use it to look at a change by hand.
+- **`make benchmark`** measures [idle usage and overhead against macOS](../../docs/performance.md#benchmark-try-against-this-mac) in a disposable VM. Leave the Mac quiet until both native runs and the VM run finish.
 - **`make e2e`** boots a disposable VM in the built app's runtime and runs every check, from first boot through a second boot. It needs Docker and takes about 10 minutes. Use it before a PR that changes the app, the runtime or the bridges.
 - **`make e2e-upgrade`** provisions a disposable VM from the latest published release's app and factory (cached under `.build/downloads/releases/`), then boots that exact VM under this tree's app to verify user-data survival, offline `try-omarchy` package upgrades, VirGL drawing, and Mac bridges. Pass `FROM=vX.Y.Z` to test upgrading from a specific release, `E2E_APP="dist/release.noindex/Try Omarchy.app"` to test a release bundle, or `E2E_ARGS="--omarchy-update"` to also run a full guest package upgrade afterwards.
 

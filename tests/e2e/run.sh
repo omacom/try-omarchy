@@ -4,7 +4,7 @@
 # (QEMU on HVF, VirGL on the Mac's GPU, the Cocoa window, the Mac bridges),
 # from first boot to a second cold boot. What the hosted CI cannot run.
 #
-#   tests/e2e/run.sh [--app APP] [--launcher] [--factory DIR] [--package FILE] [--out DIR] [--keep] [--no-installs] [--prepare-only] [APP_COMMAND...]
+#   tests/e2e/run.sh [--app APP] [--launcher] [--factory DIR] [--package FILE] [--out DIR] [--keep] [--no-installs] [--prepare-only | --prepare-in DIR] [APP_COMMAND...]
 #
 # --app APP     the built app (default dist/app.noindex/Try Omarchy.app)
 # --launcher    boot through the app's launch script instead of the helper's
@@ -19,6 +19,7 @@
 #               Ghostty, Kitty, 1Password, VS Code and Signal; CI_INSTALLS
 #               names others, see guest/tests/desktop/session-checks.sh)
 # --prepare-only create and prepare the VM, keep it and stop before its first boot
+# --prepare-in DIR like --prepare-only, in a new directory owned by the caller
 #
 # The VM gets its own storage folder (never the app's), a free loopback port
 # for SSH and a test shared folder. Before its first boot the disk receives
@@ -46,6 +47,7 @@ out=""
 keep=0
 installs=1
 prepare_only=0
+prepare_in=""
 package=""
 factory=""
 run_mode=1
@@ -59,7 +61,8 @@ while (($#)); do
     --keep) keep=1; shift ;;
     --no-installs) installs=0; shift ;;
     --prepare-only) prepare_only=1; keep=1; shift ;;
-    -h | --help) sed -n '2,34p' "$0"; exit 0 ;;
+    --prepare-in) prepare_only=1; keep=1; prepare_in=${2:?}; shift 2 ;;
+    -h | --help) sed -n '2,35p' "$0"; exit 0 ;;
     --*) fail "unknown option: $1" ;;
     *) break ;;
   esac
@@ -79,8 +82,9 @@ stamp=$(date +%Y%m%d-%H%M%S)
 [[ -n $out ]] || out="$repo/.build/e2e/$stamp"
 mkdir -p "$out/screens"
 out=$(cd "$out" && pwd -P)
-work="$repo/.build/e2e/vm-$stamp"
-mkdir -p "$work"
+mkdir -p "$repo/.build/e2e"
+work=${prepare_in:-"$repo/.build/e2e/vm-$stamp"}
+mkdir -m 700 "$work"
 work=$(cd "$work" && pwd -P)
 state="$work/state"
 share="$work/share"

@@ -20,7 +20,9 @@ class DarwinUsage(ctypes.Structure):
     _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
         (name, ctypes.c_uint64) for name in (
             "user", "system", "idle_wakeups", "interrupt_wakeups", "pageins",
-            "wired", "resident", "footprint", "start", "exit")]
+            "wired", "resident", "footprint", "start", "exit", "child_user",
+            "child_system", "child_idle_wakeups", "child_interrupt_wakeups",
+            "child_pageins", "child_elapsed", "disk_read", "disk_written")]
 
 
 class Timebase(ctypes.Structure):
@@ -112,14 +114,21 @@ def darwin_reader():
 
     def read(pid):
         usage = DarwinUsage()
-        if libproc.proc_pid_rusage(pid, 0, ctypes.byref(usage)):
+        if libproc.proc_pid_rusage(pid, 2, ctypes.byref(usage)):
             raise OSError(ctypes.get_errno(), f"cannot read PID {pid}")
         return {
             "identity": usage.start,
             "cpu_seconds": (usage.user + usage.system) * seconds_per_tick,
+            "reaped_cpu_seconds": (usage.child_user + usage.child_system) * seconds_per_tick,
+            "reaped_package_idle_wakeups": usage.child_idle_wakeups,
+            "reaped_interrupt_wakeups": usage.child_interrupt_wakeups,
+            "reaped_pageins": usage.child_pageins,
+            "disk_read_bytes": usage.disk_read,
+            "disk_written_bytes": usage.disk_written,
             "resident_mib": usage.resident / 2**20,
             "physical_footprint_mib": usage.footprint / 2**20,
             "package_idle_wakeups": usage.idle_wakeups,
+            "interrupt_wakeups": usage.interrupt_wakeups,
             "pageins": usage.pageins,
         }
 

@@ -24,7 +24,7 @@ SHELL_TEST_TARGETS := $(addprefix test-shell-,$(SHELL_TESTS))
 .DEFAULT_GOAL := help
 .PHONY: help doctor test guest guest-package refresh runtime firmware app kit build run run-ephemeral reset version-preflight package package-preflight release release-preflight publish clean clean-all clean-guest
 .PHONY: test-all test-contracts test-guest test-swift test-fido-simulated test-shell $(SHELL_TEST_TARGETS)
-.PHONY: test-upstream test-guest-install test-kit test-app-updates e2e e2e-upgrade
+.PHONY: test-upstream test-guest-install test-kit test-app-updates test-benchmark e2e e2e-upgrade benchmark
 
 help:
 	@printf '%s\n' \
@@ -40,6 +40,7 @@ help:
 	  '  make test-app-updates  Check the updater in the built app (UPDATES_APP=APP checks another)' \
 	  '  make e2e            Boot a disposable VM in the app and check it end to end' \
 	  '  make e2e-upgrade    Provision a previous release VM and upgrade it under this app (FROM=vX.Y.Z)' \
+	  '  make benchmark      Compare a disposable Try desktop with native macOS' \
 	  '  make build          Build only changed guest, runtime, and app inputs' \
 	  '  make build FORCE=1  Rebuild every component (the guest takes the newest Omarchy edge)' \
 	  '  make refresh        Rebuild the factory from the latest Omarchy edge, then build' \
@@ -85,7 +86,7 @@ test:
 # suite owns its temporary state, but SwiftPM has a single build directory.
 test-all: test-swift test-contracts test-guest test-shell
 
-test-contracts:
+test-contracts: test-benchmark
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-hda-recovery.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-network-identity.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-libslirp-icmp.py"
@@ -175,6 +176,13 @@ e2e:
 FROM ?=
 e2e-upgrade:
 	@"$(ROOT)/tests/e2e/upgrade.sh" --app "$(E2E_APP)" $(if $(FROM),--from "$(FROM)") $(E2E_ARGS)
+
+BENCHMARK_ARGS ?=
+benchmark:
+	@python3 -u "$(ROOT)/benchmarks/run.py" --app "$(APP)" $(BENCHMARK_ARGS)
+
+test-benchmark:
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-benchmark.py"
 
 # The package installed, upgraded from BASE (default: the main branch) and
 # removed against Omarchy's live repositories, in the guest builder image.
