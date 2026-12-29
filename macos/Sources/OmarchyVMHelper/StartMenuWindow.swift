@@ -830,7 +830,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         let securityKey = securityKeyStatus()
         state.securityKeyState = securityKey
         state.securityKey = StartMenuPresentation.securityKey(state: securityKey)
-        securityKeyEditor?.reload(connected: connectedSecurityKeys())
+        securityKeyEditor?.reload(connected: connectedSecurityKeys(), requiresReselection: securityKey.requiresReselection)
     }
 
     private func beginSecurityKeySelection() {
@@ -845,7 +845,15 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
                 requiresReselection: keyState.requiresReselection
             ),
             connected: connectedSecurityKeys(),
-            save: { [weak self] preference in self?.saveSecurityKey(preference) },
+            save: { [weak self] preference in
+                guard let self, let key = preference.key else { return "The selected security key is unavailable." }
+                let current = self.securityKeyStatus()
+                let match = FIDODevicePolicy.match(selector: key.selector, from: self.connectedSecurityKeys())
+                if match == .ambiguous || (current.requiresReselection && match.connectedDevice == nil) {
+                    return "Select a connected security key and try again."
+                }
+                return self.saveSecurityKey(preference)
+            },
             didClose: { [weak self] in
                 self?.securityKeyEditor = nil
                 self?.refresh()

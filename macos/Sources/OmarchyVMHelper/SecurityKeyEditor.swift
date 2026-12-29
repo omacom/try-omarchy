@@ -6,7 +6,7 @@ final class SecurityKeyEditor: NSObject {
     private let devices = NSPopUpButton()
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let stack = NSStackView()
-    private let savedPreference: SecurityKeyPreference
+    private var savedPreference: SecurityKeyPreference
     private let save: (SecurityKeyPreference) -> String?
     private let didClose: () -> Void
     private var lastExplicitSelection: SavedSecurityKey?
@@ -54,7 +54,9 @@ final class SecurityKeyEditor: NSObject {
         updateSaveButton()
     }
 
-    func reload(connected: [FIDODeviceIdentity], preferredSelection: SavedSecurityKey? = nil, allowAutoSelect: Bool = false) {
+    func reload(connected: [FIDODeviceIdentity], requiresReselection: Bool = false,
+                preferredSelection: SavedSecurityKey? = nil, allowAutoSelect: Bool = false) {
+        if requiresReselection { savedPreference.requiresReselection = true }
         let desired = preferredSelection ?? selectedKey ?? lastExplicitSelection ?? savedPreference.key
         devices.removeAllItems()
 

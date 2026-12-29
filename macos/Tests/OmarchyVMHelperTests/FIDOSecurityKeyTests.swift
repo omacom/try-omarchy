@@ -654,6 +654,13 @@ struct FIDOSecurityKeyTests {
             locationId: 0x0220_0000
         )
 
+        let editor = SecurityKeyEditor(preference: store.load(), connected: [yubiKey], save: { _ in nil }, didClose: {})
+        #expect(editor.saveEnabled)
+        editor.reload(connected: [yubiKey, twin], requiresReselection: true)
+        #expect(!editor.saveEnabled)
+        editor.reload(connected: [])
+        #expect(!editor.saveEnabled)
+
         // Direct launch check refuses ambiguous serials even before persistence updates.
         let blockedAtLaunch = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: [:],
