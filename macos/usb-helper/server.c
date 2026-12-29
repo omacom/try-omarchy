@@ -419,13 +419,20 @@ int main(int argc, char **argv) {
         if (desc.iSerialNumber != 0) {
             unsigned char raw_buf[160] = {0};
             int slen = libusb_get_string_descriptor_ascii(handle, desc.iSerialNumber, raw_buf, sizeof(raw_buf) - 1);
-            if (slen > 0) {
-                raw_buf[slen] = '\0';
-                snprintf(actual_serial, sizeof(actual_serial), "%s", (const char *)raw_buf);
-            } else {
-                // Fall back to cached IOKit serial if string descriptor read returns busy/transient error.
-                snprintf(actual_serial, sizeof(actual_serial), "%s", iokit_serial);
+            if (slen <= 0) {
+                libusb_close(handle);
+                libusb_unref_device(device);
+                libusb_exit(state.usb_ctx);
+                if (unmounted_volumes) usb_remount_device_volumes(location);
+                if (slen == LIBUSB_ERROR_ACCESS && !allow_detach) {
+                    emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
+                    return EXIT_NEEDS_HELPER;
+                }
+                emit_status(status_fd, "STATUS:ABSENT\n");
+                return EXIT_ABSENT;
             }
+            raw_buf[slen] = '\0';
+            snprintf(actual_serial, sizeof(actual_serial), "%s", (const char *)raw_buf);
         }
         if (!usb_serial_matches_spec(actual_serial, serial_spec)) {
             libusb_close(handle);

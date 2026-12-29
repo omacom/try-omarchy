@@ -199,7 +199,8 @@ static inline bool usb_cf_truthy(CFDictionaryRef dict, CFStringRef key) {
     return false;
 }
 
-static inline uint32_t usb_iokit_ancestor_location(io_registry_entry_t entry) {
+static inline uint32_t usb_iokit_ancestor_location_checked(io_registry_entry_t entry, bool *out_error) {
+    if (out_error) *out_error = false;
     io_registry_entry_t current = entry;
     IOObjectRetain(current);
     uint32_t result = 0;
@@ -214,15 +215,28 @@ static inline uint32_t usb_iokit_ancestor_location(io_registry_entry_t entry) {
             }
             if (prop) CFRelease(prop);
             IOObjectRelease(current);
+            if (result == 0 && out_error) *out_error = true;
             return result;
         }
         io_registry_entry_t parent = IO_OBJECT_NULL;
         kern_return_t kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
         IOObjectRelease(current);
-        if (kr != KERN_SUCCESS) break;
+        if (kr == kIOReturnNoDevice) return 0;
+        if (kr != KERN_SUCCESS) {
+            if (out_error) *out_error = true;
+            return 0;
+        }
         current = parent;
     }
+    if (current != IO_OBJECT_NULL) {
+        IOObjectRelease(current);
+        if (out_error) *out_error = true;
+    }
     return 0;
+}
+
+static inline uint32_t usb_iokit_ancestor_location(io_registry_entry_t entry) {
+    return usb_iokit_ancestor_location_checked(entry, NULL);
 }
 
 static inline uint32_t usb_iokit_backing_location_for_path(const char *path) {
@@ -384,7 +398,11 @@ static inline int usb_unmount_device_volumes(
     bool enumeration_error = false;
     io_service_t media = IO_OBJECT_NULL;
     while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-        if (usb_iokit_ancestor_location(media) == location) {
+        bool ancestor_error = false;
+        uint32_t ancestor_loc = usb_iokit_ancestor_location_checked(media, &ancestor_error);
+        if (ancestor_error) {
+            enumeration_error = true;
+        } else if (ancestor_loc == location) {
             if (target_count >= 32) {
                 enumeration_error = true;
             } else {
@@ -467,7 +485,9 @@ static inline int usb_unmount_device_volumes(
         // Unschedule and drain queue before destroying stack-allocated ctx.
         DASessionSetDispatchQueue(session, NULL);
         dispatch_sync(queue, ^{});
-        if (ctx.unmounted_any && out_unmounted_any) {
+        // Treat an interrupted or timed-out unmount as potentially completed so
+        // the caller performs idempotent remount rollback before exiting.
+        if ((ctx.unmounted_any || interrupted || !completed) && out_unmounted_any) {
             *out_unmounted_any = true;
         }
         if (interrupted) {
