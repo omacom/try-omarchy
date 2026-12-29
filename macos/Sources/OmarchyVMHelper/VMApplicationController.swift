@@ -299,7 +299,10 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             saveUSBDevice: { [weak self] preference in
                 self?.saveUSBDevice(preference)
             },
-            usbService: .thisApp,
+            usbService: .thisApp(canMutateService: { [weak self] in
+                guard let self, self.session.isRunning else { return nil }
+                return USBServiceControls.liveSessionMutationBlocker(socketDirectory: self.activeSocketDirectory)
+            }),
             startUSBDeviceWatcher: { onChange in
                 let watcher = HostUSBDeviceWatcher(onChange: onChange)
                 return { watcher.stop() }

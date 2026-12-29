@@ -290,6 +290,21 @@ enum StartMenuPresentation {
                 actionsEnabled: false
             )
         }
+        if let live = state.liveStatus, live.state == .guestBusy {
+            let warning = live.detail ?? "Close open files or eject this drive inside Omarchy before disconnecting."
+            let busyDeviceName = (live.deviceName?.isEmpty == false)
+                ? live.deviceName!
+                : (state.device?.selectionName ?? "USB drive")
+            let toggleTitle: String? = state.device == nil ? nil : (state.isEnabled ? "Turn Off" : (state.requiresReselection ? nil : "Turn On"))
+            return StartMenuUSBDevicePresentation(
+                detail: "Mac device: \(busyDeviceName). \(warning)",
+                compactDetailLines: ["Mac device: \(busyDeviceName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: toggleTitle,
+                actionsEnabled: true
+            )
+        }
         guard let device = state.device else {
             return StartMenuUSBDevicePresentation(
                 detail: "Optional. Pass a connected Mac USB device to Omarchy, including drives, serial adapters, webcams, audio, and phones.",
@@ -297,17 +312,6 @@ enum StartMenuPresentation {
                 warning: nil,
                 isGranted: false,
                 toggleActionTitle: nil,
-                actionsEnabled: true
-            )
-        }
-        if let live = state.liveStatus, live.state == .guestBusy {
-            let warning = live.detail ?? "Close open files or eject this drive inside Omarchy before disconnecting."
-            return StartMenuUSBDevicePresentation(
-                detail: "Mac device: \(device.selectionName). \(warning)",
-                compactDetailLines: ["Mac device: \(device.selectionName)"],
-                warning: warning,
-                isGranted: false,
-                toggleActionTitle: state.isEnabled ? "Turn Off" : (state.requiresReselection ? nil : "Turn On"),
                 actionsEnabled: true
             )
         }

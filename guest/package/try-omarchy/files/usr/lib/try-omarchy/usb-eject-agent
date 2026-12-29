@@ -35,7 +35,12 @@ DEV_ROOT = Path(os.environ.get("TRY_OMARCHY_DEV_ROOT", "/dev"))
 PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 4096
 MAX_UNMOUNT_ROUNDS = 64
+DEFAULT_EJECT_TIMEOUT_SECONDS = 15.0
+MIN_EJECT_TIMEOUT_SECONDS = 1.0
+MAX_EJECT_TIMEOUT_SECONDS = 30.0
+ASCII_WHITESPACE = " \t\r\n\x0b\x0c"
 OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
+ASCII_WHITESPACE_RUN = re.compile(r"[ \t]+")
 
 
 class InspectionError(Exception):
@@ -48,12 +53,12 @@ def unescape_mountinfo(text):
 
 def sanitize_text(text, limit=160):
     cleaned = "".join(ch if 0x20 <= ord(ch) != 0x7F else " " for ch in str(text))
-    return cleaned.strip()[:limit]
+    return cleaned.strip(ASCII_WHITESPACE)[:limit]
 
 
 def read_text(path):
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip(ASCII_WHITESPACE)
     except OSError:
         return None
 
@@ -217,8 +222,10 @@ def inspect_mounts(block_names, dev_numbers, *, mountinfo_path=None, dev_root=No
         if " - " not in line:
             continue
         left, right = line.split(" - ", 1)
-        left_fields = left.split()
-        right_fields = right.split()
+        # Linux mountinfo uses ASCII space as the sole field separator and leaves
+        # non-ASCII spaces (such as U+00A0) unescaped inside mount paths.
+        left_fields = left.split(" ")
+        right_fields = right.split(" ")
         if len(left_fields) < 5 or len(right_fields) < 2:
             continue
         dev_id = left_fields[2]
@@ -260,7 +267,10 @@ def matching_swaps(block_names, *, swaps_path=None, dev_root=None):
         raise InspectionError(f"cannot read swaps: {exc}") from exc
     swaps = []
     for line in lines[1:]:
-        fields = line.split()
+        stripped = line.strip(ASCII_WHITESPACE)
+        if not stripped:
+            continue
+        fields = ASCII_WHITESPACE_RUN.split(stripped)
         if not fields:
             continue
         source = fields[0]
@@ -353,13 +363,43 @@ def run_command(args, timeout=10):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
 
 
-def require_sync(runner):
+def remaining_timeout(deadline, cap=10.0):
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 0.0
+    return min(cap, remaining)
+
+
+def require_sync(runner, *, deadline=None):
+    timeout = remaining_timeout(deadline, cap=10.0)
+    if timeout <= 0:
+        return False
     try:
-        result = runner(["sync"], timeout=10)
+        result = runner(["sync"], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
     except (OSError, subprocess.SubprocessError) as exc:
         raise InspectionError(f"sync failed: {exc}") from exc
     if result.returncode != 0:
         raise InspectionError("sync exited non-zero")
+    return True
+
+
+def find_any_holders(block_names, *, sys_block_root=None):
+    block_root = Path(sys_block_root) if sys_block_root is not None else SYS_BLOCK_ROOT
+    for name in block_names:
+        holders_dir = block_root / name / "holders"
+        if not holders_dir.is_dir():
+            raise InspectionError(f"cannot inspect block holders for {name}")
+        try:
+            entries = sorted(holders_dir.iterdir())
+        except OSError as exc:
+            raise InspectionError(f"cannot list block holders for {name}: {exc}") from exc
+        if entries:
+            return f"/dev/{entries[0].name}"
+    return None
 
 
 def eject_usb_device(
@@ -367,6 +407,7 @@ def eject_usb_device(
     pid,
     serial=None,
     *,
+    timeout_seconds=None,
     sys_usb_root=None,
     sys_block_root=None,
     mountinfo_path=None,
@@ -382,7 +423,14 @@ def eject_usb_device(
     if serial is not None:
         if not isinstance(serial, str) or len(serial) > 128:
             return {"status": "error", "detail": "invalid USB serial number"}
-        serial = serial.strip() or None
+        serial = serial.strip(ASCII_WHITESPACE) or None
+    if timeout_seconds is not None:
+        if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool):
+            return {"status": "error", "detail": "invalid timeout"}
+        effective_timeout = max(MIN_EJECT_TIMEOUT_SECONDS, min(MAX_EJECT_TIMEOUT_SECONDS, float(timeout_seconds)))
+    else:
+        effective_timeout = DEFAULT_EJECT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + effective_timeout
 
     try:
         usb_dirs = find_usb_device_dirs(vid, pid, serial, sys_usb_root=sys_usb_root)
@@ -391,18 +439,23 @@ def eject_usb_device(
         dev_numbers = info["dev_numbers"]
 
         if not block_names:
-            require_sync(runner)
+            if not require_sync(runner, deadline=deadline):
+                return {"status": "busy", "detail": "eject timed out"}
             return {"status": "ok"}
 
         for swap_path in matching_swaps(block_names, swaps_path=swaps_path, dev_root=dev_root):
+            step_timeout = remaining_timeout(deadline)
+            if step_timeout <= 0:
+                return {"status": "busy", "mount": sanitize_text(swap_path)}
             try:
-                result = runner(["swapoff", "--", swap_path], timeout=10)
+                result = runner(["swapoff", "--", swap_path], timeout=step_timeout)
             except (OSError, subprocess.SubprocessError):
                 return {"status": "busy", "mount": sanitize_text(swap_path)}
             if result.returncode != 0:
                 return {"status": "busy", "mount": sanitize_text(swap_path)}
 
-        require_sync(runner)
+        if not require_sync(runner, deadline=deadline):
+            return {"status": "busy", "detail": "eject timed out"}
 
         # Rescan mountinfo after every unmount so stacked mounts at the same
         # pathname are peeled off one layer at a time, and refuse to unmount an
@@ -414,8 +467,11 @@ def eject_usb_device(
             target = mounts[0]
             if target in covered:
                 return {"status": "busy", "mount": sanitize_text(target)}
+            step_timeout = remaining_timeout(deadline)
+            if step_timeout <= 0:
+                return {"status": "busy", "mount": sanitize_text(target)}
             try:
-                result = runner(["umount", "--", target], timeout=10)
+                result = runner(["umount", "--", target], timeout=step_timeout)
             except (OSError, subprocess.SubprocessError):
                 return {"status": "busy", "mount": sanitize_text(target)}
             if result.returncode != 0:
@@ -434,26 +490,76 @@ def eject_usb_device(
         if open_writer is not None:
             return {"status": "busy", "mount": sanitize_text(open_writer)}
 
+        if remaining_timeout(deadline) <= 0:
+            return {"status": "busy", "detail": "eject timed out"}
+
         exclusive_fds, busy_block = claim_exclusive_block_access(info["whole_disks"], dev_root=dev_root)
         if busy_block is not None:
             return {"status": "busy", "mount": sanitize_text(busy_block)}
+        readonly_nodes = []
+        deleted_nodes = set()
         try:
             dev_base = Path(dev_root) if dev_root is not None else DEV_ROOT
+            block_root = Path(sys_block_root) if sys_block_root is not None else SYS_BLOCK_ROOT
+            # Switch writable whole disks read-only before flushing so new
+            # O_WRONLY/O_RDWR opens fail with EROFS while buffers flush and
+            # before SCSI deletion. Preserve originally read-only disks on rollback.
+            for disk_name in info["whole_disks"]:
+                disk_node = dev_base / disk_name
+                if not disk_node.exists():
+                    raise InspectionError(f"block device node missing for {disk_name}")
+                if read_text(block_root / disk_name / "ro") == "1":
+                    continue
+                step_timeout = remaining_timeout(deadline)
+                if step_timeout <= 0:
+                    return {"status": "busy", "mount": sanitize_text(str(disk_node))}
+                # Record before calling --setro so a timeout after the ioctl still restores --setrw.
+                readonly_nodes.append(disk_node)
+                try:
+                    result = runner(["blockdev", "--setro", str(disk_node)], timeout=step_timeout)
+                except subprocess.TimeoutExpired:
+                    return {"status": "busy", "mount": sanitize_text(str(disk_node))}
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise InspectionError(f"blockdev --setro failed on {disk_name}: {exc}") from exc
+                if result.returncode != 0:
+                    raise InspectionError(f"blockdev --setro failed on {disk_name}")
+
+            # Re-verify no raw block writer or holder slipped in before --setro took effect.
+            late_holder = find_any_holders(block_names, sys_block_root=sys_block_root)
+            if late_holder is not None:
+                return {"status": "busy", "mount": sanitize_text(late_holder)}
+            late_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
+            if late_writer is not None:
+                return {"status": "busy", "mount": sanitize_text(late_writer)}
+
             flush_order = [name for name in block_names if name not in info["whole_disks"]] + list(info["whole_disks"])
             for name in flush_order:
                 device_node = dev_base / name
                 if not device_node.exists():
                     raise InspectionError(f"block device node missing for {name}")
+                step_timeout = remaining_timeout(deadline)
+                if step_timeout <= 0:
+                    return {"status": "busy", "mount": sanitize_text(str(device_node))}
                 try:
-                    result = runner(["blockdev", "--flushbufs", str(device_node)], timeout=10)
+                    result = runner(["blockdev", "--flushbufs", str(device_node)], timeout=step_timeout)
+                except subprocess.TimeoutExpired:
+                    return {"status": "busy", "mount": sanitize_text(str(device_node))}
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise InspectionError(f"blockdev --flushbufs failed on {name}: {exc}") from exc
                 if result.returncode != 0:
                     raise InspectionError(f"blockdev --flushbufs failed on {name}")
 
-            require_sync(runner)
+            if not require_sync(runner, deadline=deadline):
+                return {"status": "busy", "detail": "eject timed out"}
+
+            # Final check against late writers immediately before removing SCSI disks.
+            final_writer = find_open_block_writer(dev_numbers, proc_root=proc_root)
+            if final_writer is not None:
+                return {"status": "busy", "mount": sanitize_text(final_writer)}
 
             for disk_name in info["whole_disks"]:
+                if remaining_timeout(deadline) <= 0:
+                    return {"status": "busy", "detail": "eject timed out"}
                 delete_path = info["delete_paths"].get(disk_name)
                 if delete_path is None:
                     raise InspectionError(f"missing SCSI delete control for {disk_name}")
@@ -461,7 +567,14 @@ def eject_usb_device(
                     delete_path.write_text("1\n", encoding="utf-8")
                 except OSError as exc:
                     raise InspectionError(f"could not remove SCSI disk {disk_name}: {exc}") from exc
+                deleted_nodes.add(dev_base / disk_name)
         finally:
+            for disk_node in readonly_nodes:
+                if disk_node not in deleted_nodes:
+                    try:
+                        runner(["blockdev", "--setrw", str(disk_node)], timeout=2)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
             for held in exclusive_fds:
                 try:
                     os.close(held)
@@ -485,7 +598,15 @@ def handle_request_line(raw_line, *, eject_fn=eject_usb_device):
     if op == "ping":
         response = {"status": "ready", "version": PROTOCOL_VERSION}
     elif op == "eject":
-        response = eject_fn(payload.get("vid"), payload.get("pid"), payload.get("serial"))
+        if "timeout" in payload:
+            response = eject_fn(
+                payload.get("vid"),
+                payload.get("pid"),
+                payload.get("serial"),
+                timeout_seconds=payload.get("timeout"),
+            )
+        else:
+            response = eject_fn(payload.get("vid"), payload.get("pid"), payload.get("serial"))
     else:
         response = {"status": "error", "detail": "unsupported operation"}
     if isinstance(req_id, int) and not isinstance(req_id, bool):

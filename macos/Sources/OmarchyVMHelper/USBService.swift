@@ -218,20 +218,60 @@ struct USBServiceControls {
     }
 
     static var thisApp: Self {
-        Self(
+        thisApp(canMutateService: { nil })
+    }
+
+    @MainActor
+    static func liveSessionMutationBlocker(socketDirectory: URL?) -> String? {
+        guard let socketDirectory else { return nil }
+        if let live = USBPrivateJSONFile.read(
+            USBLiveStatus.self,
+            from: socketDirectory.appendingPathComponent("usb-status.json")
+        ), live.state == .attached || live.state == .guestBusy || live.state == .connecting {
+            return "Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper so open drive writes can finish."
+        }
+        return nil
+    }
+
+    static func thisApp(
+        canMutateService: @escaping @MainActor () -> String?,
+        isServiceEnabled: @escaping @MainActor () -> Bool = { USBService.service.status == .enabled },
+        performPrepare: @escaping @MainActor () throws -> Void = { try USBService.prepare() },
+        performVerify: @escaping @MainActor () async throws -> Void = { try await USBService.verifyConnection() },
+        performRemove: @escaping @MainActor () async throws -> Void = { try await USBService.remove() }
+    ) -> Self {
+        let guardedRemove: @MainActor () async throws -> Void = {
+            if let reason = canMutateService() {
+                throw HelperError.io(reason)
+            }
+            try await performRemove()
+        }
+        return Self(
             status: { USBService.statusText },
-            isReady: { USBService.service.status == .enabled },
-            repair: { try await USBService.repair() },
-            remove: { try await USBService.remove() }
+            isReady: isServiceEnabled,
+            repair: {
+                // Re-check right before unregistering inside repair() so a drive
+                // that attached during async verifyConnection() is never yanked.
+                try await USBService.repair(
+                    isEnabled: isServiceEnabled(),
+                    prepare: performPrepare,
+                    verify: performVerify,
+                    remove: guardedRemove
+                )
+            },
+            remove: guardedRemove
         )
     }
 
     static func forRunMode(
         layout: USBServiceLayout,
         productName: String,
+        canMutateService: @escaping @MainActor () -> String? = { nil },
         checkAvailability: (@Sendable () -> USBHelperAvailability)? = nil
     ) -> Self {
-        if checkAvailability == nil, layout.registration == .thisApp { return .thisApp }
+        if checkAvailability == nil, layout.registration == .thisApp {
+            return .thisApp(canMutateService: canMutateService)
+        }
         if checkAvailability == nil, layout.registration != .embeddingApp {
             let text = "Only driverless USB devices are available in \(productName)."
             return Self(status: { text }, isReady: { false }, repair: nil, remove: nil)

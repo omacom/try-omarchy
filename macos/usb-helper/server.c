@@ -439,6 +439,32 @@ int main(int argc, char **argv) {
         return EXIT_BLOCKED;
     }
 
+    if (!allow_storage) {
+        // Check USB interface descriptors before unmounting any macOS volumes so a
+        // storage device missed by IOKit is rejected cleanly without touching mounts.
+        libusb_context *probe_ctx = NULL;
+        if (libusb_init(&probe_ctx) != 0 || !probe_ctx) {
+            emit_status(status_fd, "STATUS:ERROR:Could not initialize USB subsystem.\n");
+            return 1;
+        }
+        libusb_device *probe_dev = find_exact_device(
+            probe_ctx, (uint16_t)vid, (uint16_t)pid,
+            target_bus, target_ports, target_port_count
+        );
+        if (!probe_dev) {
+            libusb_exit(probe_ctx);
+            emit_status(status_fd, "STATUS:ABSENT\n");
+            return EXIT_ABSENT;
+        }
+        bool maybe_storage = device_may_have_mass_storage(probe_dev);
+        libusb_unref_device(probe_dev);
+        libusb_exit(probe_ctx);
+        if (maybe_storage) {
+            emit_status(status_fd, "STATUS:REQUIRES_STORAGE_EJECT\n");
+            return EXIT_REQUIRES_STORAGE_EJECT;
+        }
+    }
+
     struct usb_mounted_volumes mounted_snapshot;
     memset(&mounted_snapshot, 0, sizeof(mounted_snapshot));
     char rollback_note[320] = {0};
@@ -614,6 +640,25 @@ int main(int argc, char **argv) {
         rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
         if (rollback_note[0]) emit_status_with_rollback(status_fd, "STATUS:ERROR:", NULL, rollback_note);
         return 0;
+    }
+
+    if (allow_detach) {
+        // Final pre-capture verification: if macOS automounted a volume between
+        // the earlier unmount pass and capture, abort cleanly and retry rather
+        // than detaching a mounted filesystem without DiskArbitration unmount.
+        struct usb_mounted_volumes late_mounts;
+        if (!usb_mounted_volumes_snapshot_current(location, &late_mounts) || late_mounts.count > 0) {
+            libusb_close(handle);
+            libusb_exit(state.usb_ctx);
+            rollback_mounted_volumes(&mounted_snapshot, status_fd, rollback_note, sizeof(rollback_note));
+            emit_status_with_rollback(
+                status_fd,
+                "STATUS:VOLUME_BUSY:",
+                "macOS mounted a volume on this USB drive while attaching. Try again.",
+                rollback_note
+            );
+            return EXIT_VOLUME_BUSY;
+        }
     }
     state.stop_requested = g_stop_requested;
     g_state = &state;

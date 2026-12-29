@@ -58,9 +58,10 @@ class USBEjectAgentTests(unittest.TestCase):
             (self.sys_block / part / "holders").mkdir(parents=True)
         return scsi_dir / "delete"
 
-    def eject(self, vid, pid, serial=None, *, runner):
+    def eject(self, vid, pid, serial=None, *, timeout_seconds=None, runner):
         return agent.eject_usb_device(
             vid, pid, serial,
+            timeout_seconds=timeout_seconds,
             sys_usb_root=self.sys_usb,
             sys_block_root=self.sys_block,
             mountinfo_path=self.mountinfo,
@@ -102,12 +103,89 @@ class USBEjectAgentTests(unittest.TestCase):
         ])
         flush_calls = [c for c in calls if c[0] == "blockdev"]
         self.assertEqual(flush_calls, [
+            ["blockdev", "--setro", str(self.dev_root / "sda")],
             ["blockdev", "--flushbufs", str(self.dev_root / "sda1")],
             ["blockdev", "--flushbufs", str(self.dev_root / "sda2")],
             ["blockdev", "--flushbufs", str(self.dev_root / "sda")],
         ])
         self.assertEqual(calls[0], ["sync"])
         self.assertEqual(calls[-1], ["sync"])
+
+    def test_nbsp_in_mount_path_and_serial_are_preserved(self):
+        # Linux emits U+00A0 verbatim in mountinfo; eject must not split on it,
+        # and ASCII-only serial trimming must distinguish "\u00a0AB" from "AB".
+        del_plain = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1",), serial="AB")
+        del_nbsp = self.add_usb_disk("1-2", 0x0781, 0x5581, "sdb", partitions=("sdb1",), serial="\u00a0AB")
+        # Fix distinct device numbers on sdb so mount matching is unambiguous.
+        (self.sys_usb / "1-2/1-2:1.0/host0/target0:0:0/0:0:0:0/block/sdb/dev").write_text("8:16\n", encoding="utf-8")
+        (self.sys_usb / "1-2/1-2:1.0/host0/target0:0:0/0:0:0:0/block/sdb/sdb1/dev").write_text("8:17\n", encoding="utf-8")
+        nbsp_mount = "/run/media/user/My\u00a0Drive"
+        self.mountinfo.write_text(
+            f"10 1 8:1 / {nbsp_mount} rw - ext4 {self.dev_root}/sda1 rw\n",
+            encoding="utf-8",
+        )
+        umounts = []
+
+        def fake_runner(args, timeout=10):
+            if args[0] == "umount":
+                umounts.append(args[2])
+                self.mountinfo.write_text("", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        result = self.eject(0x0781, 0x5581, "AB", runner=fake_runner)
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(umounts, [nbsp_mount])
+        self.assertEqual(del_plain.read_text(encoding="utf-8"), "1\n")
+        self.assertEqual(del_nbsp.read_text(encoding="utf-8"), "")
+
+    def test_timeout_aborts_before_scsi_delete_and_restores_rw(self):
+        delete_file = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1",))
+        calls = []
+
+        def fake_runner(args, timeout=10):
+            calls.append(args)
+            if args == ["blockdev", "--flushbufs", str(self.dev_root / "sda1")]:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        result = self.eject(0x0781, 0x5581, timeout_seconds=1.0, runner=fake_runner)
+        self.assertEqual(result["status"], "busy")
+        self.assertEqual(delete_file.read_text(encoding="utf-8"), "")
+        self.assertIn(["blockdev", "--setro", str(self.dev_root / "sda")], calls)
+        self.assertIn(["blockdev", "--setrw", str(self.dev_root / "sda")], calls)
+
+    def test_late_holder_after_setro_aborts_and_restores_rw(self):
+        delete_file = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1",))
+        calls = []
+
+        def fake_runner(args, timeout=10):
+            calls.append(args)
+            if args == ["blockdev", "--setro", str(self.dev_root / "sda")]:
+                # Simulate a holder appearing right before --setro completed.
+                (self.sys_block / "sda1/holders/dm-1").mkdir(parents=True)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        result = self.eject(0x0781, 0x5581, runner=fake_runner)
+        self.assertEqual(result, {"status": "busy", "mount": "/dev/dm-1"})
+        self.assertEqual(delete_file.read_text(encoding="utf-8"), "")
+        self.assertIn(["blockdev", "--setrw", str(self.dev_root / "sda")], calls)
+
+    def test_originally_readonly_disk_stays_readonly_on_busy_rollback(self):
+        delete_file = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1",))
+        (self.sys_block / "sda/ro").write_text("1\n", encoding="utf-8")
+        calls = []
+
+        def fake_runner(args, timeout=10):
+            calls.append(args)
+            if args == ["blockdev", "--flushbufs", str(self.dev_root / "sda1")]:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        result = self.eject(0x0781, 0x5581, timeout_seconds=1.0, runner=fake_runner)
+        self.assertEqual(result["status"], "busy")
+        self.assertEqual(delete_file.read_text(encoding="utf-8"), "")
+        self.assertNotIn(["blockdev", "--setro", str(self.dev_root / "sda")], calls)
+        self.assertNotIn(["blockdev", "--setrw", str(self.dev_root / "sda")], calls)
 
     def test_stacked_mounts_at_same_path_are_both_unmounted(self):
         delete_file = self.add_usb_disk("1-1", 0x0781, 0x5581, "sda", partitions=("sda1", "sda2"))

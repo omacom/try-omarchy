@@ -286,8 +286,10 @@ enum USBSafetyPolicy {
 
     static func backingUSBLocations(forPath path: String) -> USBBackingLookupResult {
         guard !path.isEmpty else { return .failed }
+        let lookupPath = existingStatfsTarget(forPath: path)
+        guard let lookupPath else { return .failed }
         var fs = statfs()
-        guard statfs(path, &fs) == 0 else { return .failed }
+        guard statfs(lookupPath, &fs) == 0 else { return .failed }
         let mntFrom = withUnsafePointer(to: fs.f_mntfromname) {
             $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
         }
@@ -307,6 +309,29 @@ enum USBSafetyPolicy {
         guard media != IO_OBJECT_NULL else { return .failed }
         defer { IOObjectRelease(media) }
         return ancestorUSBLocations(of: media)
+    }
+
+    /// Resolves a planned workspace path (such as `VM/v1` before first launch)
+    /// to its nearest existing ancestor directory when `statfs` returns `ENOENT`,
+    /// while refusing to cross `/` or `/Volumes` so unmounted external volumes
+    /// and bogus paths still fail closed.
+    private static func existingStatfsTarget(forPath path: String) -> String? {
+        var fs = statfs()
+        if statfs(path, &fs) == 0 { return path }
+        guard errno == ENOENT else { return nil }
+        var current = URL(fileURLWithPath: path).standardizedFileURL
+        while true {
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            let parentPath = parent.path
+            if parentPath == current.path || parentPath == "/" || parentPath.caseInsensitiveCompare("/Volumes") == .orderedSame {
+                return nil
+            }
+            if statfs(parentPath, &fs) == 0 {
+                return parentPath
+            }
+            guard errno == ENOENT else { return nil }
+            current = parent
+        }
     }
 
     /// Walks all parents in `kIOServicePlane` (BFS) so multi-store APFS
@@ -568,7 +593,8 @@ final class USBDeviceSessionStore {
     }
 
     func reset() throws {
-        try save(.disabled)
+        ephemeralPreference = .disabled
+        try persistent.save(.disabled)
     }
 }
 

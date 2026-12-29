@@ -675,43 +675,26 @@ static inline int64_t usb_monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static inline int usb_unmount_device_volumes(
+static inline bool usb_mounted_volumes_snapshot_current(
     uint32_t location,
-    volatile sig_atomic_t *stop_flag,
-    struct usb_mounted_volumes *snapshot,
-    void (*progress_cb)(void *),
-    void *progress_ctx,
-    char *errbuf,
-    size_t errlen
+    struct usb_mounted_volumes *out_current
 ) {
-    if (snapshot) memset(snapshot, 0, sizeof(*snapshot));
-    if (errbuf && errlen > 0) errbuf[0] = '\0';
-    if (!snapshot) {
-        if (errbuf && errlen > 0) snprintf(errbuf, errlen, "Could not record mounted macOS volumes.");
-        return USB_UNMOUNT_ERROR;
-    }
-
+    memset(out_current, 0, sizeof(*out_current));
     CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
-    if (!matching) {
-        if (errbuf && errlen > 0) snprintf(errbuf, errlen, "Could not inspect macOS volumes before attaching this device.");
-        return USB_UNMOUNT_ERROR;
-    }
+    if (!matching) return false;
     io_iterator_t iterator = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) != KERN_SUCCESS) {
-        if (errbuf && errlen > 0) snprintf(errbuf, errlen, "Could not inspect macOS volumes before attaching this device.");
-        return USB_UNMOUNT_ERROR;
+        return false;
     }
-
     DASessionRef inspect_session = DASessionCreate(kCFAllocatorDefault);
     if (!inspect_session) {
         IOObjectRelease(iterator);
-        if (errbuf && errlen > 0) snprintf(errbuf, errlen, "Could not start DiskArbitration to inspect macOS volumes.");
-        return USB_UNMOUNT_ERROR;
+        return false;
     }
 
     bool enumeration_error = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
-        memset(snapshot, 0, sizeof(*snapshot));
+        memset(out_current, 0, sizeof(*out_current));
         enumeration_error = false;
         io_service_t media = IO_OBJECT_NULL;
         while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
@@ -744,7 +727,7 @@ static inline int usb_unmount_device_volumes(
                                         (void)CFStringGetCString((CFStringRef)name_ref, vol_name, sizeof(vol_name), kCFStringEncodingUTF8);
                                     }
                                     if (IORegistryEntryGetRegistryEntryID(media, &reg_id) != KERN_SUCCESS ||
-                                        !usb_mounted_volumes_add(snapshot, bsd, vol_name, reg_id, location, depth)) {
+                                        !usb_mounted_volumes_add(out_current, bsd, vol_name, reg_id, location, depth)) {
                                         enumeration_error = true;
                                     }
                                 }
@@ -767,94 +750,155 @@ static inline int usb_unmount_device_volumes(
     }
     CFRelease(inspect_session);
     IOObjectRelease(iterator);
-    if (enumeration_error) {
-        if (errbuf && errlen > 0) snprintf(errbuf, errlen, "Could not safely enumerate macOS volumes on this USB drive.");
+    return !enumeration_error;
+}
+
+static inline ssize_t usb_mounted_volumes_find_or_append(
+    struct usb_mounted_volumes *snapshot,
+    const struct usb_mounted_volume *item
+) {
+    for (size_t i = 0; i < snapshot->count; ++i) {
+        if (snapshot->items[i].registry_id == item->registry_id &&
+            snapshot->items[i].usb_location == item->usb_location) {
+            return (ssize_t)i;
+        }
+    }
+    if (!usb_mounted_volumes_add(snapshot, item->bsd, item->name, item->registry_id, item->usb_location, item->depth)) {
+        return -1;
+    }
+    return (ssize_t)(snapshot->count - 1);
+}
+
+static inline int usb_unmount_device_volumes(
+    uint32_t location,
+    volatile sig_atomic_t *stop_flag,
+    struct usb_mounted_volumes *snapshot,
+    void (*progress_cb)(void *),
+    void *progress_ctx,
+    char *errbuf,
+    size_t errlen
+) {
+    if (snapshot) memset(snapshot, 0, sizeof(*snapshot));
+    if (errbuf && errlen > 0) errbuf[0] = '\0';
+    if (!snapshot) {
+        if (errbuf && errlen > 0) snprintf(errbuf, errlen, "Could not record mounted macOS volumes.");
         return USB_UNMOUNT_ERROR;
     }
-    if (snapshot->count == 0) return USB_UNMOUNT_OK;
 
-    // Unmount deeper synthesized volumes (e.g. APFS) before shallower partitions.
-    usb_mounted_volumes_sort_deepest_first(snapshot);
+    // Re-scan after unmounting (up to 3 passes) so any volume that finishes
+    // auto-mounting right after plug-in is also cleanly unmounted before capture.
+    for (int pass = 0; pass < 3; ++pass) {
+        if (stop_flag && *stop_flag) return USB_UNMOUNT_ERROR;
 
-    int overall = USB_UNMOUNT_OK;
-    for (size_t i = 0; i < snapshot->count && overall == USB_UNMOUNT_OK; ++i) {
-        if (stop_flag && *stop_flag) {
-            overall = USB_UNMOUNT_ERROR;
-            break;
-        }
-        if (progress_cb) progress_cb(progress_ctx);
-
-        DASessionRef session = DASessionCreate(kCFAllocatorDefault);
-        dispatch_queue_t queue = dispatch_queue_create("dev.tryomarchy.usb.unmount", DISPATCH_QUEUE_SERIAL);
-        if (!session || !queue) {
-            if (session) CFRelease(session);
-            if (queue) dispatch_release(queue);
+        struct usb_mounted_volumes pass_volumes;
+        if (!usb_mounted_volumes_snapshot_current(location, &pass_volumes)) {
             if (errbuf && errlen > 0) {
-                snprintf(errbuf, errlen, "Could not start DiskArbitration session to unmount %s.", snapshot->items[i].bsd);
+                snprintf(errbuf, errlen, "Could not safely enumerate macOS volumes on this USB drive.");
             }
             return USB_UNMOUNT_ERROR;
         }
-        DASessionSetDispatchQueue(session, queue);
-        DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, snapshot->items[i].bsd);
-        if (!disk || !usb_disk_matches_snapshot_media(disk, &snapshot->items[i])) {
-            if (disk) CFRelease(disk);
+        if (pass_volumes.count == 0) {
+            return USB_UNMOUNT_OK;
+        }
+        if (pass == 2) {
+            if (errbuf && errlen > 0) {
+                snprintf(errbuf, errlen, "macOS mounted a volume on this USB drive while attaching. Try again.");
+            }
+            return USB_UNMOUNT_BUSY;
+        }
+
+        // Unmount deeper synthesized volumes (e.g. APFS) before shallower partitions.
+        usb_mounted_volumes_sort_deepest_first(&pass_volumes);
+
+        for (size_t i = 0; i < pass_volumes.count; ++i) {
+            if (stop_flag && *stop_flag) {
+                return USB_UNMOUNT_ERROR;
+            }
+            ssize_t snap_idx = usb_mounted_volumes_find_or_append(snapshot, &pass_volumes.items[i]);
+            if (snap_idx < 0) {
+                if (errbuf && errlen > 0) {
+                    snprintf(errbuf, errlen, "Too many mounted macOS volumes on this USB drive.");
+                }
+                return USB_UNMOUNT_ERROR;
+            }
+            if (progress_cb) progress_cb(progress_ctx);
+
+            DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+            dispatch_queue_t queue = dispatch_queue_create("dev.tryomarchy.usb.unmount", DISPATCH_QUEUE_SERIAL);
+            if (!session || !queue) {
+                if (session) CFRelease(session);
+                if (queue) dispatch_release(queue);
+                if (errbuf && errlen > 0) {
+                    snprintf(errbuf, errlen, "Could not start DiskArbitration session to unmount %s.", pass_volumes.items[i].bsd);
+                }
+                return USB_UNMOUNT_ERROR;
+            }
+            DASessionSetDispatchQueue(session, queue);
+            DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, pass_volumes.items[i].bsd);
+            if (!disk || !usb_disk_matches_snapshot_media(disk, &pass_volumes.items[i])) {
+                if (disk) CFRelease(disk);
+                DASessionSetDispatchQueue(session, NULL);
+                dispatch_sync(queue, ^{});
+                CFRelease(session);
+                dispatch_release(queue);
+                if (errbuf && errlen > 0) {
+                    snprintf(errbuf, errlen, "Volume %s changed before unmounting this USB drive.", pass_volumes.items[i].bsd);
+                }
+                return USB_UNMOUNT_ERROR;
+            }
+
+            struct usb_unmount_ctx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.sem = dispatch_semaphore_create(0);
+            ctx.result = USB_UNMOUNT_ERROR;
+            // Unmount only this previously-mounted volume without Eject so macOS does not power the drive down.
+            DADiskUnmount(disk, kDADiskUnmountOptionDefault, usb_unmount_callback, &ctx);
+            bool completed = false;
+            bool interrupted = false;
+            for (int slice = 0; slice < 100; ++slice) {
+                if (dispatch_semaphore_wait(ctx.sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
+                    completed = true;
+                    break;
+                }
+                if (stop_flag && *stop_flag) {
+                    interrupted = true;
+                    break;
+                }
+            }
+            // Unschedule and drain queue before destroying stack-allocated ctx.
             DASessionSetDispatchQueue(session, NULL);
             dispatch_sync(queue, ^{});
+            if (ctx.unmounted_any || interrupted || !completed) {
+                snapshot->items[snap_idx].unmounted = true;
+            }
+            const char *label = pass_volumes.items[i].name[0]
+                ? pass_volumes.items[i].name
+                : (ctx.volume[0] ? ctx.volume : pass_volumes.items[i].bsd);
+            int step_result = USB_UNMOUNT_OK;
+            if (interrupted) {
+                step_result = USB_UNMOUNT_ERROR;
+            } else if (!completed) {
+                step_result = USB_UNMOUNT_BUSY;
+                if (errbuf && errlen > 0) {
+                    snprintf(errbuf, errlen, "Timed out unmounting \"%s\" on macOS. Close apps using the drive and try again.", label);
+                }
+            } else if (ctx.result != USB_UNMOUNT_OK) {
+                step_result = ctx.result;
+                if (errbuf && errlen > 0) {
+                    snprintf(errbuf, errlen, "Close files or apps using \"%s\" on your Mac, then try again.", label);
+                }
+            }
+            dispatch_release(ctx.sem);
+            CFRelease(disk);
             CFRelease(session);
             dispatch_release(queue);
-            if (errbuf && errlen > 0) {
-                snprintf(errbuf, errlen, "Volume %s changed before unmounting this USB drive.", snapshot->items[i].bsd);
-            }
-            return USB_UNMOUNT_ERROR;
-        }
-
-        struct usb_unmount_ctx ctx;
-        memset(&ctx, 0, sizeof(ctx));
-        ctx.sem = dispatch_semaphore_create(0);
-        ctx.result = USB_UNMOUNT_ERROR;
-        // Unmount only this previously-mounted volume without Eject so macOS does not power the drive down.
-        DADiskUnmount(disk, kDADiskUnmountOptionDefault, usb_unmount_callback, &ctx);
-        bool completed = false;
-        bool interrupted = false;
-        for (int slice = 0; slice < 100; ++slice) {
-            if (dispatch_semaphore_wait(ctx.sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
-                completed = true;
-                break;
-            }
-            if (stop_flag && *stop_flag) {
-                interrupted = true;
-                break;
+            if (step_result != USB_UNMOUNT_OK) {
+                return step_result;
             }
         }
-        // Unschedule and drain queue before destroying stack-allocated ctx.
-        DASessionSetDispatchQueue(session, NULL);
-        dispatch_sync(queue, ^{});
-        if (ctx.unmounted_any || interrupted || !completed) {
-            snapshot->items[i].unmounted = true;
-        }
-        const char *label = snapshot->items[i].name[0]
-            ? snapshot->items[i].name
-            : (ctx.volume[0] ? ctx.volume : snapshot->items[i].bsd);
-        if (interrupted) {
-            overall = USB_UNMOUNT_ERROR;
-        } else if (!completed) {
-            overall = USB_UNMOUNT_BUSY;
-            if (errbuf && errlen > 0) {
-                snprintf(errbuf, errlen, "Timed out unmounting \"%s\" on macOS. Close apps using the drive and try again.", label);
-            }
-        } else if (ctx.result != USB_UNMOUNT_OK) {
-            overall = ctx.result;
-            if (errbuf && errlen > 0) {
-                snprintf(errbuf, errlen, "Close files or apps using \"%s\" on your Mac, then try again.", label);
-            }
-        }
-        dispatch_release(ctx.sem);
-        CFRelease(disk);
-        CFRelease(session);
-        dispatch_release(queue);
     }
 
-    return overall;
+    return USB_UNMOUNT_OK;
 }
 
 static inline bool usb_remount_device_volumes(

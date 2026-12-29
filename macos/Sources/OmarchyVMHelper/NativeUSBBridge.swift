@@ -6,6 +6,7 @@ import IOKit.pwr_mgt
 enum GuestUSBEjectResult: Equatable {
     case ejected
     case busy(mount: String?)
+    case pending
     case unavailable(String)
 }
 
@@ -105,7 +106,7 @@ final class USBSleepListener: @unchecked Sendable {
     init?(
         socketPath: String,
         expectedPeerPID: pid_t?,
-        onSleep: @escaping @Sendable () -> Void,
+        onSleep: @escaping @Sendable () -> Bool,
         onWake: @escaping @Sendable () -> Void
     ) {
         self.socketPath = socketPath
@@ -207,7 +208,7 @@ final class USBSleepListener: @unchecked Sendable {
     private static func handleClient(
         _ fd: Int32,
         expectedPeerPID: pid_t?,
-        onSleep: () -> Void,
+        onSleep: () -> Bool,
         onWake: () -> Void
     ) {
         if let expectedPeerPID, expectedPeerPID > 1 {
@@ -230,8 +231,7 @@ final class USBSleepListener: @unchecked Sendable {
         }
         guard let cmd = String(data: line, encoding: .utf8) else { return }
         if cmd == "sleep" {
-            onSleep()
-            let reply = "done\n"
+            let reply = onSleep() ? "done\n" : "incomplete\n"
             _ = reply.withCString { Darwin.write(fd, $0, strlen($0)) }
         } else if cmd == "wake" {
             onWake()
@@ -244,6 +244,18 @@ final class USBSleepListener: @unchecked Sendable {
 /// Talks to `try-omarchy-usb-eject.service` over QEMU's `dev.tryomarchy.usb`
 /// virtio-serial Unix socket. Guest responses are treated as untrusted input.
 final class GuestUSBEjectClient: @unchecked Sendable {
+    private struct EjectTarget: Equatable {
+        let vid: Int
+        let pid: Int
+        let serial: String?
+    }
+
+    private enum ReadLineOutcome {
+        case line(String)
+        case timedOut
+        case failed
+    }
+
     private static let maxLineBytes = 4096
     private let socketPath: String
     private let expectedPeerPID: pid_t?
@@ -251,6 +263,9 @@ final class GuestUSBEjectClient: @unchecked Sendable {
     private var fd: Int32 = -1
     private var nextID: UInt64 = 1
     private var readBuffer = Data()
+    private var pendingEjectID: UInt64?
+    private var pendingEjectTarget: EjectTarget?
+    private var pendingEjectExpiresAt: ContinuousClock.Instant?
 
     init(socketPath: String, expectedPeerPID: pid_t? = nil) {
         self.socketPath = socketPath
@@ -261,11 +276,20 @@ final class GuestUSBEjectClient: @unchecked Sendable {
         disconnect()
     }
 
+    var hasPendingEject: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingEjectID != nil && fd >= 0
+    }
+
     func disconnect() {
         lock.lock()
         let current = fd
         fd = -1
         readBuffer.removeAll(keepingCapacity: false)
+        pendingEjectID = nil
+        pendingEjectTarget = nil
+        pendingEjectExpiresAt = nil
         lock.unlock()
         if current >= 0 { Darwin.close(current) }
     }
@@ -273,9 +297,11 @@ final class GuestUSBEjectClient: @unchecked Sendable {
     func ping(timeoutSeconds: Double = 2.5) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        expireStalePendingEjectLocked()
+        guard pendingEjectID == nil else { return false }
         let id = allocateIDLocked()
         let request: [String: Any] = ["id": id, "op": "ping"]
-        guard let response = roundTripLocked(id: id, request: request, timeoutSeconds: timeoutSeconds) else {
+        guard let response = pingRoundTripLocked(id: id, request: request, timeoutSeconds: timeoutSeconds) else {
             return false
         }
         guard (response["status"] as? String) == "ready",
@@ -287,35 +313,90 @@ final class GuestUSBEjectClient: @unchecked Sendable {
         return true
     }
 
+    func pollPendingEject(
+        timeoutSeconds: Double = 0.25,
+        deadlineOverride: (() -> ContinuousClock.Instant?)? = nil
+    ) -> GuestUSBEjectResult? {
+        lock.lock()
+        defer { lock.unlock() }
+        if expireStalePendingEjectLocked() {
+            return .unavailable("Omarchy did not answer the drive eject request in time. Eject the drive inside Omarchy before disconnecting.")
+        }
+        guard let pendingID = pendingEjectID, fd >= 0 else { return nil }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(max(50, Int(timeoutSeconds * 1000))))
+        let result = waitForEjectReplyLocked(id: pendingID, fd: fd, deadline: deadline, deadlineOverride: deadlineOverride)
+        if case .pending = result, expireStalePendingEjectLocked() {
+            return .unavailable("Omarchy did not answer the drive eject request in time. Eject the drive inside Omarchy before disconnecting.")
+        }
+        return result
+    }
+
     func eject(
         vid: Int,
         pid: Int,
         serial: String?,
-        timeoutSeconds: Double = 6.0
+        timeoutSeconds: Double = 15.0,
+        deadlineOverride: (() -> ContinuousClock.Instant?)? = nil
     ) -> GuestUSBEjectResult {
         lock.lock()
         defer { lock.unlock() }
-        let id = allocateIDLocked()
-        var request: [String: Any] = ["id": id, "op": "eject", "vid": vid, "pid": pid]
-        if let serial = USBDeviceIdentity.validSerial(serial) {
-            request["serial"] = serial
+        let normalizedSerial = USBDeviceIdentity.validSerial(serial)
+        let target = EjectTarget(vid: vid, pid: pid, serial: normalizedSerial)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(max(50, Int(timeoutSeconds * 1000))))
+
+        _ = expireStalePendingEjectLocked()
+        if let existingID = pendingEjectID, fd >= 0 {
+            let existingTarget = pendingEjectTarget
+            let existingResult = waitForEjectReplyLocked(
+                id: existingID,
+                fd: fd,
+                deadline: deadline,
+                deadlineOverride: deadlineOverride
+            )
+            if existingTarget == target {
+                if case .pending = existingResult, expireStalePendingEjectLocked() {
+                    return .unavailable("Omarchy did not answer the drive eject request in time. Eject the drive inside Omarchy before disconnecting.")
+                }
+                return existingResult
+            }
+            if case .pending = existingResult {
+                return .pending
+            }
         }
-        guard let response = roundTripLocked(id: id, request: request, timeoutSeconds: timeoutSeconds) else {
+
+        let id = allocateIDLocked()
+        let guestTimeout = max(1.0, min(30.0, timeoutSeconds - 0.5))
+        var request: [String: Any] = ["id": id, "op": "eject", "vid": vid, "pid": pid, "timeout": guestTimeout]
+        if let normalizedSerial {
+            request["serial"] = normalizedSerial
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: request, options: [.sortedKeys]) else {
+            return .unavailable("Could not encode guest drive-eject request.")
+        }
+        var wire = data
+        wire.append(UInt8(ascii: "\n"))
+        guard let activeFD = ensureConnectedLocked() else {
             return .unavailable("Omarchy did not confirm a clean drive eject. Eject the drive inside Omarchy before disconnecting.")
         }
-        guard let status = response["status"] as? String else {
+        guard writeAllLocked(fd: activeFD, data: wire, deadline: deadline) else {
             disconnectLocked()
-            return .unavailable("Omarchy sent an unexpected drive-eject response. Eject the drive inside Omarchy before disconnecting.")
+            return .unavailable("Omarchy did not confirm a clean drive eject. Eject the drive inside Omarchy before disconnecting.")
         }
-        switch status {
-        case "ok":
-            return .ejected
-        case "busy":
-            let mount = (response["mount"] as? String).flatMap(Self.sanitizeGuestText)
-            return .busy(mount: mount)
-        default:
-            return .unavailable("Omarchy could not eject this drive cleanly. Eject it inside Omarchy before disconnecting.")
-        }
+        pendingEjectID = id
+        pendingEjectTarget = target
+        // Expire an unanswered pending request once well past the guest agent's
+        // own hard deadline so a guest agent restart cannot wedge future ejects.
+        pendingEjectExpiresAt = ContinuousClock.now.advanced(by: .milliseconds(Int((guestTimeout + 8.0) * 1000)))
+        return waitForEjectReplyLocked(id: id, fd: activeFD, deadline: deadline, deadlineOverride: deadlineOverride)
+    }
+
+    @discardableResult
+    private func expireStalePendingEjectLocked() -> Bool {
+        guard pendingEjectID != nil,
+              let expiresAt = pendingEjectExpiresAt,
+              ContinuousClock.now >= expiresAt else { return false }
+        disconnectLocked()
+        return true
     }
 
     private func allocateIDLocked() -> UInt64 {
@@ -331,6 +412,9 @@ final class GuestUSBEjectClient: @unchecked Sendable {
             fd = -1
         }
         readBuffer.removeAll(keepingCapacity: false)
+        pendingEjectID = nil
+        pendingEjectTarget = nil
+        pendingEjectExpiresAt = nil
     }
 
     private func ensureConnectedLocked() -> Int32? {
@@ -366,7 +450,7 @@ final class GuestUSBEjectClient: @unchecked Sendable {
         return fd
     }
 
-    private func roundTripLocked(
+    private func pingRoundTripLocked(
         id: UInt64,
         request: [String: Any],
         timeoutSeconds: Double
@@ -384,29 +468,72 @@ final class GuestUSBEjectClient: @unchecked Sendable {
             return nil
         }
         while ContinuousClock.now < deadline {
-            guard let line = readLineLocked(fd: activeFD, deadline: deadline) else {
+            switch readLineLocked(fd: activeFD, deadline: deadline) {
+            case .line(let line):
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let replyID = Self.uint64Value(obj["id"]) else {
+                    disconnectLocked()
+                    return nil
+                }
+                if replyID < id { continue }
+                guard replyID == id else {
+                    disconnectLocked()
+                    return nil
+                }
+                return obj
+            case .timedOut, .failed:
                 disconnectLocked()
                 return nil
             }
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
-                disconnectLocked()
-                return nil
-            }
-            guard let replyID = Self.uint64Value(obj["id"]) else {
-                disconnectLocked()
-                return nil
-            }
-            if replyID < id {
-                continue
-            }
-            guard replyID == id else {
-                disconnectLocked()
-                return nil
-            }
-            return obj
         }
         disconnectLocked()
         return nil
+    }
+
+    private func waitForEjectReplyLocked(
+        id: UInt64,
+        fd activeFD: Int32,
+        deadline: ContinuousClock.Instant,
+        deadlineOverride: (() -> ContinuousClock.Instant?)? = nil
+    ) -> GuestUSBEjectResult {
+        while true {
+            switch readLineLocked(fd: activeFD, deadline: deadline, deadlineOverride: deadlineOverride) {
+            case .timedOut:
+                // Keep the socket and pendingEjectID intact so we confirm the
+                // guest's eventual reply instead of assuming the drive stayed attached.
+                return .pending
+            case .failed:
+                disconnectLocked()
+                return .unavailable("Omarchy did not confirm a clean drive eject. Eject the drive inside Omarchy before disconnecting.")
+            case .line(let line):
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let replyID = Self.uint64Value(obj["id"]) else {
+                    disconnectLocked()
+                    return .unavailable("Omarchy sent an unexpected drive-eject response. Eject the drive inside Omarchy before disconnecting.")
+                }
+                if replyID < id { continue }
+                guard replyID == id else {
+                    disconnectLocked()
+                    return .unavailable("Omarchy sent an unexpected drive-eject response. Eject the drive inside Omarchy before disconnecting.")
+                }
+                pendingEjectID = nil
+                pendingEjectTarget = nil
+                pendingEjectExpiresAt = nil
+                guard let status = obj["status"] as? String else {
+                    disconnectLocked()
+                    return .unavailable("Omarchy sent an unexpected drive-eject response. Eject the drive inside Omarchy before disconnecting.")
+                }
+                switch status {
+                case "ok":
+                    return .ejected
+                case "busy":
+                    let mount = (obj["mount"] as? String).flatMap(Self.sanitizeGuestText)
+                    return .busy(mount: mount)
+                default:
+                    return .unavailable("Omarchy could not eject this drive cleanly. Eject it inside Omarchy before disconnecting.")
+                }
+            }
+        }
     }
 
     private func writeAllLocked(fd: Int32, data: Data, deadline: ContinuousClock.Instant) -> Bool {
@@ -433,33 +560,39 @@ final class GuestUSBEjectClient: @unchecked Sendable {
         }
     }
 
-    private func readLineLocked(fd: Int32, deadline: ContinuousClock.Instant) -> String? {
+    private func readLineLocked(
+        fd: Int32,
+        deadline: ContinuousClock.Instant,
+        deadlineOverride: (() -> ContinuousClock.Instant?)? = nil
+    ) -> ReadLineOutcome {
         while true {
             if let newline = readBuffer.firstIndex(of: UInt8(ascii: "\n")) {
                 let lineData = readBuffer.prefix(upTo: newline)
                 readBuffer.removeSubrange(...newline)
-                guard lineData.count <= Self.maxLineBytes else { return nil }
-                return String(data: lineData, encoding: .utf8)
+                guard lineData.count <= Self.maxLineBytes,
+                      let line = String(data: lineData, encoding: .utf8) else { return .failed }
+                return .line(line)
             }
-            if readBuffer.count > Self.maxLineBytes { return nil }
-            let remainingMs = Self.remainingMilliseconds(until: deadline)
-            guard remainingMs > 0 else { return nil }
+            if readBuffer.count > Self.maxLineBytes { return .failed }
+            let effectiveDeadline = deadlineOverride?().map { min(deadline, $0) } ?? deadline
+            let remainingMs = Self.remainingMilliseconds(until: effectiveDeadline)
+            guard remainingMs > 0 else { return .timedOut }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let rc = Darwin.poll(&pfd, 1, min(remainingMs, 100))
             if rc == 0 { continue }
             if rc < 0 {
                 if errno == EINTR { continue }
-                return nil
+                return .failed
             }
             var chunk = [UInt8](repeating: 0, count: 1024)
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n > 0 {
                 readBuffer.append(contentsOf: chunk.prefix(n))
-                if readBuffer.count > Self.maxLineBytes + 1 { return nil }
+                if readBuffer.count > Self.maxLineBytes + 1 { return .failed }
             } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue
             } else {
-                return nil
+                return .failed
             }
         }
     }
@@ -621,7 +754,9 @@ enum USBStartupStatusReader {
             let current = ContinuousClock.now
             let activeDeadline = min(stepDeadline, totalDeadline)
             guard current < activeDeadline else {
-                return (accumulated.isEmpty ? nil : String(data: accumulated, encoding: .utf8), false, Data())
+                // On timeout, preserve any partial buffered prefix (such as "STATUS:")
+                // so caller rollback draining can combine it with lines emitted on SIGTERM.
+                return (nil, false, accumulated)
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let rc = Darwin.poll(&pfd, 1, 100)
@@ -835,22 +970,23 @@ final class NativeUSBBridge: @unchecked Sendable {
             }
         }
 
-        func terminateAndReap() {
+        @discardableResult
+        func terminateAndReap(deadline: ContinuousClock.Instant = ContinuousClock.now.advanced(by: .seconds(20))) -> Bool {
             lock.lock()
             if reaped {
                 lock.unlock()
                 if case .privileged(let process) = kind { process.waitUntilExit() }
-                return
+                return true
             }
             lock.unlock()
 
+            var completedCleanly = true
             switch kind {
             case .unprivileged(let pid):
                 var status: Int32 = 0
                 var exited = waitpid(pid, &status, WNOHANG) != 0
                 if !exited {
                     kill(pid, SIGTERM)
-                    let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                     while ContinuousClock.now < deadline {
                         if waitpid(pid, &status, WNOHANG) != 0 {
                             exited = true
@@ -859,6 +995,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                         Thread.sleep(forTimeInterval: 0.05)
                     }
                     if !exited {
+                        completedCleanly = false
                         kill(pid, SIGKILL)
                         _ = waitpid(pid, &status, 0)
                     }
@@ -869,11 +1006,11 @@ final class NativeUSBBridge: @unchecked Sendable {
             case .privileged(let process):
                 if process.isRunning {
                     process.terminate()
-                    let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                     while process.isRunning && ContinuousClock.now < deadline {
                         Thread.sleep(forTimeInterval: 0.05)
                     }
                     if process.isRunning {
+                        completedCleanly = false
                         kill(process.processIdentifier, SIGKILL)
                     }
                 }
@@ -882,7 +1019,36 @@ final class NativeUSBBridge: @unchecked Sendable {
                 reaped = true
                 lock.unlock()
             }
+            return completedCleanly
         }
+    }
+
+    private struct DiscoveredStorageKey: Hashable {
+        let vendorId: Int
+        let productId: Int
+        let locationId: Int
+        let serialNumber: String?
+
+        init(device: USBDeviceIdentity, locationId: Int) {
+            self.vendorId = device.vendorId
+            self.productId = device.productId
+            self.locationId = locationId
+            self.serialNumber = USBDeviceIdentity.validSerial(device.serialNumber)
+        }
+    }
+
+    private enum StopChildOutcome: Equatable {
+        case stoppedCleanly
+        case stoppedAfterTimeout
+        case guestBusyOrPending
+    }
+
+    private enum PendingEjectResolution: Equatable {
+        case nonePending
+        case stillPending
+        case restored
+        case ejected
+        case unconfirmed
     }
 
     private final class ActiveSession: @unchecked Sendable {
@@ -894,6 +1060,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         let locationId: Int
         let isStorage: Bool
         var hasTerminalRuntimeStatus: Bool = false
+        var pendingGuestEject: Bool = false
 
         init(
             id: UInt64,
@@ -914,6 +1081,12 @@ final class NativeUSBBridge: @unchecked Sendable {
         }
     }
 
+    private static let sleepHandoffBudgetSeconds: Double = 20.0
+    private static let sleepHelperShutdownReserveSeconds: Double = 13.0
+    private static let sleepEjectBudgetSeconds: Double = 7.0
+    private static let liveEjectBudgetSeconds: Double = 15.0
+    private static let resetAbsentGraceMilliseconds: Int = 2500
+
     private let qemuPID: pid_t
     private let appPID: pid_t
     private let socketPath: String
@@ -929,6 +1102,9 @@ final class NativeUSBBridge: @unchecked Sendable {
     private var stopped = false
     private var hostSleeping = false
     private var sleepPrepared = false
+    private var sleepHandoffCompletedCleanly = true
+    private var startupSleepRollbackIncomplete = false
+    private var sleepDeadline: ContinuousClock.Instant?
     private var sleepAckWaiters: [DispatchSemaphore] = []
     private var wakePipeRead: Int32 = -1
     private var wakePipeWrite: Int32 = -1
@@ -939,7 +1115,8 @@ final class NativeUSBBridge: @unchecked Sendable {
     private var lastWrittenStatus: USBLiveStatus = .idle
     private var currentControl: USBControlPayload = .disabled
     private var blockedUntilReplugGeneration: UInt64?
-    private var discoveredStorageLocations: Set<Int> = []
+    private var discoveredStorageKeys: Set<DiscoveredStorageKey> = []
+    private var activeSessionAbsentSince: ContinuousClock.Instant?
     private var retryNotBefore: ContinuousClock.Instant?
     private var ambiguousLock: USBAmbiguityMarker?
     private var wakeCooldownUntil: ContinuousClock.Instant?
@@ -1048,26 +1225,81 @@ final class NativeUSBBridge: @unchecked Sendable {
         return hostSleeping
     }
 
-    private func prepareSleepAndWait() {
+    private var currentSleepDeadline: ContinuousClock.Instant? {
+        lock.lock(); defer { lock.unlock() }
+        return sleepDeadline
+    }
+
+    private static func remainingSeconds(until deadline: ContinuousClock.Instant) -> Double {
+        let duration = ContinuousClock.now.duration(to: deadline)
+        return Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+    }
+
+    private static func remainingMilliseconds(until deadline: ContinuousClock.Instant) -> Int {
+        max(0, Int(remainingSeconds(until: deadline) * 1000))
+    }
+
+    private func reportIncompleteSleepHandoff(deviceName: String?, preserveExistingWarning: Bool = false) {
+        let name = deviceName?.isEmpty == false ? deviceName! : "the USB device"
+        fputs("[usb-bridge] Mac sleep began before USB handoff completed for \(name).\n", stderr)
+        updateStatus {
+            if preserveExistingWarning && (lastWrittenStatus.state == .guestBusy || lastWrittenStatus.state == .error) {
+                return nil
+            }
+            return USBLiveStatus(
+                state: .error,
+                detail: "Mac went to sleep before finishing the USB handoff for \(name). Check the drive before unplugging.",
+                deviceName: deviceName
+            )
+        }
+    }
+
+    @discardableResult
+    private func prepareSleepAndWait() -> Bool {
         let sem = DispatchSemaphore(value: 0)
         lock.lock()
-        hostSleeping = true
+        let now = ContinuousClock.now
+        if !hostSleeping {
+            hostSleeping = true
+            sleepPrepared = false
+            sleepHandoffCompletedCleanly = true
+            startupSleepRollbackIncomplete = false
+            sleepDeadline = now.advanced(by: .milliseconds(Int(Self.sleepHandoffBudgetSeconds * 1000)))
+        } else if sleepDeadline == nil {
+            sleepDeadline = now.advanced(by: .milliseconds(Int(Self.sleepHandoffBudgetSeconds * 1000)))
+        }
+        let deadline = sleepDeadline!
         let alreadyDone = stopped || sleepPrepared
+        let cleanSoFar = sleepHandoffCompletedCleanly
         if !alreadyDone {
             sleepAckWaiters.append(sem)
         }
         let writeFD = wakePipeWrite
         lock.unlock()
-        if alreadyDone { return }
+        if alreadyDone { return cleanSoFar }
         signalWake(writeFD)
-        // macOS allows up to 30 s for sleep acknowledgement; 22 s covers guest
-        // storage eject (5 s) + daemon/client release (covering libusb Darwin's
-        // 10 s re-enumeration) within budget.
-        _ = sem.wait(timeout: .now() + .seconds(22))
+        // Share one 20 s deadline across guest eject and helper shutdown so the
+        // entire handoff finishes inside USBSleepCoordinator's 22 s wait and
+        // macOS's 30 s power acknowledgement limit.
+        let waitMs = Self.remainingMilliseconds(until: deadline) + 1000
+        let timedOut = sem.wait(timeout: .now() + .milliseconds(max(100, waitMs))) == .timedOut
+        if timedOut {
+            lock.lock()
+            sleepAckWaiters.removeAll { $0 === sem }
+            sleepHandoffCompletedCleanly = false
+            let activeName = activeSession?.displayName
+            lock.unlock()
+            reportIncompleteSleepHandoff(deviceName: activeName)
+            return false
+        }
+        lock.lock()
+        let completedCleanly = sleepHandoffCompletedCleanly
+        lock.unlock()
+        return completedCleanly
     }
 
     private func handleSystemSleep(acknowledge: @escaping () -> Void) {
-        prepareSleepAndWait()
+        _ = prepareSleepAndWait()
         acknowledge()
     }
 
@@ -1075,10 +1307,19 @@ final class NativeUSBBridge: @unchecked Sendable {
         lock.lock()
         hostSleeping = false
         sleepPrepared = false
+        sleepHandoffCompletedCleanly = true
+        startupSleepRollbackIncomplete = false
+        sleepDeadline = nil
         wakeCooldownUntil = ContinuousClock.now.advanced(by: .milliseconds(1500))
         let writeFD = wakePipeWrite
         lock.unlock()
         signalWake(writeFD)
+    }
+
+    private func sleepEjectDeadlineOverride() -> ContinuousClock.Instant? {
+        guard let deadline = currentSleepDeadline else { return nil }
+        let reserveMs = Int(Self.sleepHelperShutdownReserveSeconds * 1000)
+        return deadline.advanced(by: .milliseconds(-reserveMs))
     }
 
     private func isInWakeCooldown() -> Bool {
@@ -1158,17 +1399,21 @@ final class NativeUSBBridge: @unchecked Sendable {
         return id
     }
 
-    private func terminateProcess(_ child: Process, deadline: ContinuousClock.Instant = ContinuousClock.now.advanced(by: .seconds(20))) {
+    @discardableResult
+    private func terminateProcess(_ child: Process, deadline: ContinuousClock.Instant = ContinuousClock.now.advanced(by: .seconds(20))) -> Bool {
+        var completedCleanly = true
         if child.isRunning {
             child.terminate()
             while child.isRunning && ContinuousClock.now < deadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
             if child.isRunning {
+                completedCleanly = false
                 kill(child.processIdentifier, SIGKILL)
             }
         }
         child.waitUntilExit()
+        return completedCleanly
     }
 
     private func currentActiveSession() -> ActiveSession? {
@@ -1192,50 +1437,21 @@ final class NativeUSBBridge: @unchecked Sendable {
             activeSession = nil
             activeSessionID = 0
         }
+        activeSessionAbsentSince = nil
+        let hadPendingEject = session.pendingGuestEject
         lock.unlock()
+        if hadPendingEject {
+            ejectClient.disconnect()
+        }
         setRetryBackoff(milliseconds: 1500)
         return true
     }
 
-    /// Stops the currently attached USB session. For USB mass-storage devices,
-    /// requires a clean guest flush and unmount over `dev.tryomarchy.usb` unless
-    /// `forceWithoutGuestEject` is true (VM already exited).
     @discardableResult
-    private func stopActiveChild(
-        forceWithoutGuestEject: Bool = false,
-        ejectTimeoutSeconds: Double = 6.0
+    private func terminateAndClearActiveSession(
+        _ session: ActiveSession,
+        deadline: ContinuousClock.Instant? = nil
     ) -> Bool {
-        if reapExitedSessionIfNeeded() {
-            return true
-        }
-        guard let session = currentActiveSession() else {
-            return true
-        }
-
-        if session.isStorage && !forceWithoutGuestEject {
-            switch ejectClient.eject(
-                vid: session.device.vendorId,
-                pid: session.device.productId,
-                serial: session.device.serialNumber,
-                timeoutSeconds: ejectTimeoutSeconds
-            ) {
-            case .ejected:
-                break
-            case .busy(let mount):
-                let detail: String
-                if let mount {
-                    detail = "Files are open on \(mount) in Omarchy. Close them or eject the drive inside Omarchy before disconnecting."
-                } else {
-                    detail = "Omarchy is still using this drive. Close open files or eject it inside Omarchy before disconnecting."
-                }
-                writeStatus(USBLiveStatus(state: .guestBusy, detail: detail, deviceName: session.displayName))
-                return false
-            case .unavailable(let detail):
-                writeStatus(USBLiveStatus(state: .guestBusy, detail: detail, deviceName: session.displayName))
-                return false
-            }
-        }
-
         // Invalidate activeSessionID before terminating so late teardown lines
         // from this intentionally stopped session never overwrite the next device's
         // status or retry backoff.
@@ -1246,11 +1462,138 @@ final class NativeUSBBridge: @unchecked Sendable {
         }
         activeSession = nil
         activeSessionID = 0
+        activeSessionAbsentSince = nil
         lock.unlock()
 
-        current.handle.terminateAndReap()
+        let defaultDeadline = ContinuousClock.now.advanced(by: .seconds(20))
+        let effectiveDeadline = [deadline, currentSleepDeadline, defaultDeadline].compactMap { $0 }.min() ?? defaultDeadline
+        let completedCleanly = current.handle.terminateAndReap(deadline: effectiveDeadline)
         current.watcher.drainAndStop(timeoutMilliseconds: 500)
-        return true
+        return completedCleanly
+    }
+
+    private func reconcilePendingGuestEjectIfNeeded(for session: ActiveSession) -> PendingEjectResolution {
+        lock.lock()
+        let isPending = session.pendingGuestEject
+        lock.unlock()
+        guard isPending else { return .nonePending }
+
+        let result: GuestUSBEjectResult
+        if let polled = ejectClient.pollPendingEject(timeoutSeconds: 0.25) {
+            result = polled
+        } else {
+            // The eject socket dropped while an eject was already in flight; re-confirm
+            // with the guest before ever showing the drive as Attached again.
+            result = ejectClient.eject(
+                vid: session.device.vendorId,
+                pid: session.device.productId,
+                serial: session.device.serialNumber,
+                timeoutSeconds: 2.0
+            )
+        }
+
+        switch result {
+        case .ejected:
+            lock.lock()
+            session.pendingGuestEject = false
+            lock.unlock()
+            return .ejected
+        case .busy:
+            // Guest refused to unmount, so the block device is still intact in Omarchy.
+            lock.lock()
+            session.pendingGuestEject = false
+            lock.unlock()
+            return .restored
+        case .pending:
+            writeStatus(USBLiveStatus(
+                state: .guestBusy,
+                detail: "Omarchy is still ejecting \(session.displayName). Waiting for it to finish before continuing.",
+                deviceName: session.displayName
+            ))
+            return .stillPending
+        case .unavailable(let detail):
+            writeStatus(USBLiveStatus(
+                state: .guestBusy,
+                detail: detail,
+                deviceName: session.displayName
+            ))
+            return .unconfirmed
+        }
+    }
+
+    /// Stops the currently attached USB session. For USB mass-storage devices,
+    /// requires a clean guest flush and unmount over `dev.tryomarchy.usb` unless
+    /// `forceWithoutGuestEject` is true (VM already exited).
+    @discardableResult
+    private func stopActiveChild(
+        forceWithoutGuestEject: Bool = false,
+        ejectTimeoutSeconds: Double = NativeUSBBridge.liveEjectBudgetSeconds,
+        shutdownDeadline: ContinuousClock.Instant? = nil
+    ) -> StopChildOutcome {
+        if reapExitedSessionIfNeeded() {
+            return .stoppedCleanly
+        }
+        guard let session = currentActiveSession() else {
+            return .stoppedCleanly
+        }
+
+        if session.isStorage && !forceWithoutGuestEject {
+            if ejectTimeoutSeconds <= 0 {
+                writeStatus(USBLiveStatus(
+                    state: .guestBusy,
+                    detail: "Timed out waiting to eject \(session.displayName) inside Omarchy before disconnecting.",
+                    deviceName: session.displayName
+                ))
+                return .guestBusyOrPending
+            }
+            switch ejectClient.eject(
+                vid: session.device.vendorId,
+                pid: session.device.productId,
+                serial: session.device.serialNumber,
+                timeoutSeconds: ejectTimeoutSeconds,
+                deadlineOverride: { [weak self] in self?.sleepEjectDeadlineOverride() }
+            ) {
+            case .ejected:
+                lock.lock()
+                session.pendingGuestEject = false
+                lock.unlock()
+            case .busy(let mount):
+                lock.lock()
+                session.pendingGuestEject = false
+                lock.unlock()
+                let detail: String
+                if let mount {
+                    detail = "Files are open on \(mount) in Omarchy. Close them or eject \(session.displayName) inside Omarchy before disconnecting."
+                } else {
+                    detail = "Omarchy is still using \(session.displayName). Close open files or eject it inside Omarchy before disconnecting."
+                }
+                writeStatus(USBLiveStatus(state: .guestBusy, detail: detail, deviceName: session.displayName))
+                return .guestBusyOrPending
+            case .pending:
+                lock.lock()
+                session.pendingGuestEject = true
+                lock.unlock()
+                writeStatus(USBLiveStatus(
+                    state: .guestBusy,
+                    detail: "Omarchy is still ejecting \(session.displayName). Waiting for it to finish before disconnecting.",
+                    deviceName: session.displayName
+                ))
+                return .guestBusyOrPending
+            case .unavailable(let detail):
+                // An eject request may already have reached the guest before the
+                // socket dropped; require reconfirmation before showing Attached again.
+                lock.lock()
+                session.pendingGuestEject = true
+                lock.unlock()
+                writeStatus(USBLiveStatus(state: .guestBusy, detail: detail, deviceName: session.displayName))
+                return .guestBusyOrPending
+            }
+        } else if forceWithoutGuestEject {
+            ejectClient.disconnect()
+        }
+
+        let completedCleanly = terminateAndClearActiveSession(session, deadline: shutdownDeadline)
+        return completedCleanly ? .stoppedCleanly : .stoppedAfterTimeout
     }
 
     func run() throws {
@@ -1269,7 +1612,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         guard let sleepListener = USBSleepListener(
             socketPath: sleepSocketURL.path,
             expectedPeerPID: appPID,
-            onSleep: { [weak self] in self?.prepareSleepAndWait() },
+            onSleep: { [weak self] in self?.prepareSleepAndWait() ?? true },
             onWake: { [weak self] in self?.handleSystemWake() }
         ) else {
             powerObserver.stop()
@@ -1312,10 +1655,30 @@ final class NativeUSBBridge: @unchecked Sendable {
             if isHostSleeping {
                 lock.lock()
                 let alreadyPrepared = sleepPrepared
+                let deadline = sleepDeadline ?? ContinuousClock.now.advanced(by: .milliseconds(Int(Self.sleepHandoffBudgetSeconds * 1000)))
+                let activeName = activeSession?.displayName
+                let startupFailed = startupSleepRollbackIncomplete
                 lock.unlock()
                 if !alreadyPrepared {
-                    _ = stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 5.0)
+                    let remaining = Self.remainingSeconds(until: deadline)
+                    let ejectBudget = min(
+                        Self.sleepEjectBudgetSeconds,
+                        max(0.0, remaining - Self.sleepHelperShutdownReserveSeconds)
+                    )
+                    let outcome = stopActiveChild(
+                        forceWithoutGuestEject: false,
+                        ejectTimeoutSeconds: ejectBudget,
+                        shutdownDeadline: deadline
+                    )
+                    let clean = (outcome == .stoppedCleanly) && !startupFailed
+                    if !clean {
+                        reportIncompleteSleepHandoff(
+                            deviceName: activeName,
+                            preserveExistingWarning: outcome == .guestBusyOrPending || startupFailed
+                        )
+                    }
                     lock.lock()
+                    sleepHandoffCompletedCleanly = clean
                     sleepPrepared = true
                     let waiters = sleepAckWaiters
                     sleepAckWaiters.removeAll()
@@ -1336,7 +1699,8 @@ final class NativeUSBBridge: @unchecked Sendable {
                           !isAmbiguityLocked(for: control, selector: raw) else { return false }
                     return session.device.matchesSavedSelection(parsed)
                 }()
-                if !stillTargetsActive, !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                if !stillTargetsActive,
+                   stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
@@ -1356,23 +1720,26 @@ final class NativeUSBBridge: @unchecked Sendable {
                 }
                 currentControl = control
                 blockedUntilReplugGeneration = nil
+                discoveredStorageKeys.removeAll()
+                activeSessionAbsentSince = nil
                 clearRetryBackoff()
             }
 
             guard control.isEnabled,
                   let rawSelector = control.selector,
                   let desired = USBPassthroughPolicy.parseWireSelector(rawSelector) else {
-                if !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                if stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
+                discoveredStorageKeys.removeAll()
                 writeStatus(.idle)
                 waitInterruptibly(milliseconds: 250)
                 continue
             }
 
             if isAmbiguityLocked(for: control, selector: rawSelector) {
-                if !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                if stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
@@ -1398,10 +1765,11 @@ final class NativeUSBBridge: @unchecked Sendable {
             let match = USBPassthroughPolicy.match(desired, from: connected)
             switch match {
             case .ambiguous:
+                activeSessionAbsentSince = nil
                 if desired.survivesAnyPort {
                     recordAmbiguity(selector: rawSelector, selectionId: control.selectionId, generation: control.generation)
                 }
-                if !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                if stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
@@ -1413,7 +1781,8 @@ final class NativeUSBBridge: @unchecked Sendable {
                 waitInterruptibly(milliseconds: 500)
                 continue
             case .blocked(let reason):
-                if !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                activeSessionAbsentSince = nil
+                if stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
@@ -1421,7 +1790,8 @@ final class NativeUSBBridge: @unchecked Sendable {
                 waitInterruptibly(milliseconds: 500)
                 continue
             case .unsafeLocation:
-                if !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                activeSessionAbsentSince = nil
+                if stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
@@ -1433,29 +1803,60 @@ final class NativeUSBBridge: @unchecked Sendable {
                 waitInterruptibly(milliseconds: 500)
                 continue
             case .absent:
-                // Never bypass guest eject while the USB server is still alive and
-                // talking to the drive; physical removal causes the server itself to exit.
-                if !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                // On macOS, a guest USB reset (`libusb_reset_device`) briefly re-enumerates
+                // the device in IOKit while the USB server stays alive. Wait out the short
+                // reset gap before treating the device as gone; a real unplug exits the server
+                // immediately via `reapExitedSessionIfNeeded()`.
+                if let session = currentActiveSession(), session.handle.isRunning {
+                    let now = ContinuousClock.now
+                    if let since = activeSessionAbsentSince {
+                        if now < since.advanced(by: .milliseconds(Self.resetAbsentGraceMilliseconds)) {
+                            waitInterruptibly(milliseconds: 250)
+                            continue
+                        }
+                    } else {
+                        activeSessionAbsentSince = now
+                        waitInterruptibly(milliseconds: 250)
+                        continue
+                    }
+                }
+                if stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
+                activeSessionAbsentSince = nil
                 blockedUntilReplugGeneration = nil
-                discoveredStorageLocations.removeAll()
+                discoveredStorageKeys.removeAll()
                 clearRetryBackoff()
                 writeStatus(USBLiveStatus(state: .waitingForDevice, detail: nil, deviceName: control.name))
                 waitInterruptibly(milliseconds: 500)
                 continue
             case .connected(let matched):
+                activeSessionAbsentSince = nil
                 if let session = currentActiveSession(), session.handle.isRunning, session.locationId == matched.locationId {
-                    updateStatus {
-                        guard !session.hasTerminalRuntimeStatus, lastWrittenStatus.state == .guestBusy else { return nil }
-                        return USBLiveStatus(state: .attached, detail: nil, deviceName: session.displayName)
+                    switch reconcilePendingGuestEjectIfNeeded(for: session) {
+                    case .ejected:
+                        // The guest already deleted the block device during the slow eject;
+                        // tear down the stale helper session so the next iteration re-attaches cleanly.
+                        _ = terminateAndClearActiveSession(session)
+                        waitInterruptibly(milliseconds: 250)
+                        continue
+                    case .stillPending, .unconfirmed:
+                        waitInterruptibly(milliseconds: 250)
+                        continue
+                    case .nonePending, .restored:
+                        updateStatus {
+                            guard !session.hasTerminalRuntimeStatus,
+                                  !session.pendingGuestEject,
+                                  lastWrittenStatus.state == .guestBusy else { return nil }
+                            return USBLiveStatus(state: .attached, detail: nil, deviceName: session.displayName)
+                        }
+                        waitInterruptibly(milliseconds: 250)
+                        continue
                     }
-                    waitInterruptibly(milliseconds: 250)
-                    continue
                 }
                 if currentActiveSession() != nil,
-                   !stopActiveChild(forceWithoutGuestEject: false, ejectTimeoutSeconds: 6.0) {
+                   stopActiveChild(forceWithoutGuestEject: false) == .guestBusyOrPending {
                     waitInterruptibly(milliseconds: 2000)
                     continue
                 }
@@ -1472,7 +1873,7 @@ final class NativeUSBBridge: @unchecked Sendable {
                     continue
                 }
                 let displayName = control.name?.isEmpty == false ? control.name! : matched.displayName
-                let treatAsStorage = matched.hasMassStorage || discoveredStorageLocations.contains(locationId)
+                let treatAsStorage = matched.hasMassStorage || discoveredStorageKeys.contains(DiscoveredStorageKey(device: matched, locationId: locationId))
                 if treatAsStorage && !ejectClient.ping(timeoutSeconds: 2.5) {
                     setRetryBackoff(milliseconds: 2500)
                     writeStatus(USBLiveStatus(
@@ -1520,7 +1921,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             case .needsHelper:
                 break
             case .requiresStorageEject:
-                discoveredStorageLocations.insert(locationId)
+                discoveredStorageKeys.insert(DiscoveredStorageKey(device: device, locationId: locationId))
                 return
             case .volumeBusy(let msg):
                 setRetryBackoff(milliseconds: 5000)
@@ -1578,7 +1979,7 @@ final class NativeUSBBridge: @unchecked Sendable {
         case .running:
             return
         case .requiresStorageEject:
-            discoveredStorageLocations.insert(locationId)
+            discoveredStorageKeys.insert(DiscoveredStorageKey(device: device, locationId: locationId))
         case .volumeBusy(let msg):
             setRetryBackoff(milliseconds: 5000)
             writeStatus(USBLiveStatus(state: .volumeBusy, detail: msg, deviceName: displayName))
@@ -1640,9 +2041,12 @@ final class NativeUSBBridge: @unchecked Sendable {
         return moved >= 0 ? moved : nil
     }
 
-    private func reapChild(_ pid: pid_t, deadline: ContinuousClock.Instant = ContinuousClock.now.advanced(by: .seconds(20))) -> Int32 {
+    private func reapChild(
+        _ pid: pid_t,
+        deadline: ContinuousClock.Instant = ContinuousClock.now.advanced(by: .seconds(20))
+    ) -> (status: Int32, completedCleanly: Bool) {
         var status: Int32 = 0
-        if waitpid(pid, &status, WNOHANG) != 0 { return status }
+        if waitpid(pid, &status, WNOHANG) != 0 { return (status, true) }
         kill(pid, SIGTERM)
         var exited = false
         while ContinuousClock.now < deadline {
@@ -1656,7 +2060,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             kill(pid, SIGKILL)
             _ = waitpid(pid, &status, 0)
         }
-        return status
+        return (status, exited)
     }
 
     private static func serialSpec(for device: USBDeviceIdentity, desired: USBDeviceIdentity) -> String? {
@@ -1682,6 +2086,18 @@ final class NativeUSBBridge: @unchecked Sendable {
 
     var isInRetryBackoffForTesting: Bool {
         isInRetryBackoff()
+    }
+
+    func recordDiscoveredStorageForTesting(device: USBDeviceIdentity, locationId: Int) {
+        discoveredStorageKeys.insert(DiscoveredStorageKey(device: device, locationId: locationId))
+    }
+
+    func isDiscoveredStorageForTesting(device: USBDeviceIdentity, locationId: Int) -> Bool {
+        discoveredStorageKeys.contains(DiscoveredStorageKey(device: device, locationId: locationId))
+    }
+
+    func clearDiscoveredStorageForTesting() {
+        discoveredStorageKeys.removeAll()
     }
 
     private func handleRuntimeStatusLine(_ line: String, sessionID: UInt64, displayName: String) {
@@ -1796,15 +2212,26 @@ final class NativeUSBBridge: @unchecked Sendable {
             maxTotalSeconds: 30,
             shouldCancel: { self.startupCanceled() }
         )
+        let defaultShutdownDeadline = ContinuousClock.now.advanced(by: .seconds(20))
+        let shutdownDeadline = currentSleepDeadline.map { min($0, defaultShutdownDeadline) } ?? defaultShutdownDeadline
         if canceled {
-            let cancelDeadline = ContinuousClock.now.advanced(by: .seconds(20))
             kill(childPID, SIGTERM)
             let rollbackError = USBStartupStatusReader.drainCancellationError(
                 fd: statusPipe[0],
                 initialBuffer: partialBytes,
-                deadline: cancelDeadline
+                deadline: shutdownDeadline
             )
-            _ = reapChild(childPID, deadline: cancelDeadline)
+            let (_, completedCleanly) = reapChild(childPID, deadline: shutdownDeadline)
+            if isHostSleeping && (!completedCleanly || rollbackError != nil) {
+                lock.lock()
+                startupSleepRollbackIncomplete = true
+                lock.unlock()
+                if let rollbackError {
+                    writeStatus(USBLiveStatus(state: .error, detail: rollbackError, deviceName: displayName))
+                } else {
+                    reportIncompleteSleepHandoff(deviceName: displayName)
+                }
+            }
             if let rollbackError { return .failed(rollbackError) }
             return .canceled
         }
@@ -1841,7 +2268,34 @@ final class NativeUSBBridge: @unchecked Sendable {
             return .running
         }
 
-        let status = reapChild(childPID)
+        var status: Int32 = 0
+        let alreadyExited = waitpid(childPID, &status, WNOHANG) != 0
+        var rollbackError: String?
+        if firstLine == nil {
+            if !alreadyExited { kill(childPID, SIGTERM) }
+            rollbackError = USBStartupStatusReader.drainCancellationError(
+                fd: statusPipe[0],
+                initialBuffer: partialBytes,
+                deadline: shutdownDeadline
+            )
+        }
+        var completedCleanly = true
+        if !alreadyExited {
+            let reaped = reapChild(childPID, deadline: shutdownDeadline)
+            status = reaped.status
+            completedCleanly = reaped.completedCleanly
+        }
+        if isHostSleeping && (!completedCleanly || rollbackError != nil) {
+            lock.lock()
+            startupSleepRollbackIncomplete = true
+            lock.unlock()
+            if let rollbackError {
+                writeStatus(USBLiveStatus(state: .error, detail: rollbackError, deviceName: displayName))
+            } else {
+                reportIncompleteSleepHandoff(deviceName: displayName)
+            }
+        }
+        if let rollbackError { return .failed(rollbackError) }
         return classifyStatus(line: firstLine, exitStatus: WIFEXITED(status) ? WEXITSTATUS(status) : 1)
     }
 
@@ -1924,27 +2378,60 @@ final class NativeUSBBridge: @unchecked Sendable {
             return .running
         }
 
+        let defaultShutdownDeadline = ContinuousClock.now.advanced(by: .seconds(20))
+        let shutdownDeadline = currentSleepDeadline.map { min($0, defaultShutdownDeadline) } ?? defaultShutdownDeadline
         if canceled {
             // Keep stdout open until the client drains rollback progress/errors
-            // within one shared 20 s deadline.
-            let cancelDeadline = ContinuousClock.now.advanced(by: .seconds(20))
+            // within one shared deadline.
             if process.isRunning { process.terminate() }
             let rollbackError = USBStartupStatusReader.drainCancellationError(
                 fd: readFD,
                 initialBuffer: partialBytes,
-                deadline: cancelDeadline
+                deadline: shutdownDeadline
             )
-            terminateProcess(process, deadline: cancelDeadline)
+            let completedCleanly = terminateProcess(process, deadline: shutdownDeadline)
             stdoutPipe.fileHandleForReading.closeFile()
+            if isHostSleeping && (!completedCleanly || rollbackError != nil) {
+                lock.lock()
+                startupSleepRollbackIncomplete = true
+                lock.unlock()
+                if let rollbackError {
+                    writeStatus(USBLiveStatus(state: .error, detail: rollbackError, deviceName: displayName))
+                } else {
+                    reportIncompleteSleepHandoff(deviceName: displayName)
+                }
+            }
             if let rollbackError { return .failed(rollbackError) }
             return .canceled
         }
 
-        terminateProcess(process)
+        var rollbackError: String?
+        if firstLine == nil {
+            if process.isRunning { process.terminate() }
+            rollbackError = USBStartupStatusReader.drainCancellationError(
+                fd: readFD,
+                initialBuffer: partialBytes,
+                deadline: shutdownDeadline
+            )
+        }
+        let completedCleanly = terminateProcess(process, deadline: shutdownDeadline)
         stdoutPipe.fileHandleForReading.closeFile()
         let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         let errText = String(decoding: errData.prefix(2_048), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if isHostSleeping && (!completedCleanly || rollbackError != nil) {
+            lock.lock()
+            startupSleepRollbackIncomplete = true
+            lock.unlock()
+            if let rollbackError {
+                writeStatus(USBLiveStatus(state: .error, detail: rollbackError, deviceName: displayName))
+            } else {
+                reportIncompleteSleepHandoff(deviceName: displayName)
+            }
+        }
+        if let rollbackError {
+            return .failed(rollbackError)
+        }
         if let firstLine {
             return classifyStatus(line: firstLine, exitStatus: process.terminationStatus)
         }

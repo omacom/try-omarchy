@@ -207,7 +207,10 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                             current: { [weak self] in self?.currentBridgedNetwork }),
                         usbService: USBServiceControls.forRunMode(
                             layout: USBServiceLayout(bundle: self.bundle),
-                            productName: self.configuration.productName),
+                            productName: self.configuration.productName,
+                            canMutateService: {
+                                USBServiceControls.liveSessionMutationBlocker(socketDirectory: socketDirectory)
+                            }),
                         socketDirectory: socketDirectory
                     )
                 }

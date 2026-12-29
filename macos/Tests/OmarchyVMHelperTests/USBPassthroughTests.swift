@@ -121,9 +121,18 @@ struct USBPassthroughTests {
         #expect(USBPassthroughPolicy.match(portPinnedWithSerial, from: [portPinnedWithSerial]) == .connected(portPinnedWithSerial))
     }
 
-    @Test("failed disk lookup fails closed and blocks sharing")
+    @Test("failed disk lookup fails closed and blocks sharing, while planned fresh-install paths resolve their existing parent")
     func failedDiskLookupBlocksSharing() {
         #expect(USBSafetyPolicy.backingUSBLocations(forPath: "/nonexistent/try-omarchy-missing-\(UUID().uuidString)") == .failed)
+        #expect(USBSafetyPolicy.backingUSBLocations(forPath: "/Volumes/try-omarchy-unmounted-\(UUID().uuidString)/VM/v1") == .failed)
+        #expect(USBSafetyPolicy.backingUSBLocations(forPath: "/volumes/try-omarchy-unmounted-\(UUID().uuidString)/VM/v1") == .failed)
+        let plannedWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("try-omarchy-fresh-\(UUID().uuidString)/VM/v1").path
+        if case .resolved = USBSafetyPolicy.backingUSBLocations(forPath: plannedWorkspace) {
+            // Expected: resolves to the volume holding the existing parent directory.
+        } else {
+            Issue.record("Expected planned fresh-install workspace path to resolve via its existing parent directory")
+        }
         let unverified = USBDeviceIdentity(
             vendorId: 0x0781, productId: 0x5581, name: "Drive",
             locationId: 0x0110_0000, isBlockedLookupFailure: true
@@ -139,7 +148,7 @@ struct USBPassthroughTests {
         #expect(config.environment[USBPassthroughPolicy.deviceEnvironmentKey] == nil)
     }
 
-    @Test("guest busy status warns even after the user requests Turn Off")
+    @Test("guest busy status warns even after Turn Off and names the live busy drive when switching to another device")
     func guestBusyShowsWarningEvenWhenDisabled() {
         let preference = USBDevicePreference(device: drive, isEnabled: false)
         let state = USBDeviceMenuState.make(
@@ -155,6 +164,23 @@ struct USBPassthroughTests {
         let pres = StartMenuPresentation.usbDevice(state: state)
         #expect(!pres.isGranted)
         #expect(pres.warning == "Files are open on /run/media/user/USB in Omarchy.")
+
+        // Switching to iPhone while `drive` is still busy in Omarchy must name `drive`, not `iPhone`.
+        let switchingState = USBDeviceMenuState.make(
+            preference: USBDevicePreference(device: iPhone, isEnabled: true),
+            connected: [drive, iPhone],
+            environment: [:],
+            liveStatus: USBLiveStatus(
+                state: .guestBusy,
+                detail: "Files are open on /run/media/user/USB in Omarchy.",
+                deviceName: drive.displayName
+            )
+        )
+        let switchingPres = StartMenuPresentation.usbDevice(state: switchingState)
+        #expect(!switchingPres.isGranted)
+        #expect(switchingPres.detail.contains(drive.displayName))
+        #expect(!switchingPres.detail.contains(iPhone.displayName))
+        #expect(switchingPres.compactDetailLines == ["Mac device: \(drive.displayName)"])
     }
 
     @Test("startup status reader extends deadline on UNMOUNTING progress heartbeats")
@@ -371,6 +397,7 @@ struct USBPassthroughTests {
             onSleep: {
                 Thread.sleep(forTimeInterval: 0.08)
                 state.markSleepDone()
+                return true
             },
             onWake: {
                 state.markWake()
@@ -382,6 +409,192 @@ struct USBPassthroughTests {
         #expect(state.snapshot().0 == true)
         #expect(USBSleepCoordinator.notifyWake(socketPath: sockPath, timeoutSeconds: 2.0))
         #expect(state.snapshot().1 == true)
+
+        // An incomplete sleep handoff returns false immediately instead of claiming success.
+        let incompletePath = dir.appendingPathComponent("usb-sleep-incomplete.sock").path
+        let incompleteListener = try #require(USBSleepListener(
+            socketPath: incompletePath,
+            expectedPeerPID: getpid(),
+            onSleep: { false },
+            onWake: {}
+        ))
+        defer { incompleteListener.stop() }
+        #expect(!USBSleepCoordinator.notifySleep(socketPath: incompletePath, timeoutSeconds: 2.0))
+    }
+
+    @Test("slow guest eject preserves the pending request without duplicating it and confirms the delayed reply")
+    func slowGuestEjectPreservesPendingRequestAndConfirmsLaterReply() throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var ejectRequests = 0
+            func increment() { lock.lock(); ejectRequests += 1; lock.unlock() }
+            var value: Int { lock.lock(); defer { lock.unlock() }; return ejectRequests }
+        }
+        let dir = URL(fileURLWithPath: "/tmp/omarchy-usb-slow-eject-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("eject.sock").path
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        withUnsafeMutablePointer(to: &addr.sun_path.0) { ptr in
+            _ = sockPath.withCString { strncpy(ptr, $0, maxPathLen) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 4) == 0)
+
+        let requestReceived = DispatchSemaphore(value: 0)
+        let allowReply = DispatchSemaphore(value: 0)
+        defer { allowReply.signal() }
+        let serverDone = DispatchSemaphore(value: 0)
+        let counter = Counter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { serverDone.signal() }
+            let conn = Darwin.accept(listenFD, nil, nil)
+            guard conn >= 0 else { return }
+            defer { Darwin.close(conn) }
+            let handle = FileHandle(fileDescriptor: conn, closeOnDealloc: false)
+            var buf = Data()
+            var byte: UInt8 = 0
+            while Darwin.read(conn, &byte, 1) == 1 {
+                if byte == UInt8(ascii: "\n") {
+                    guard let obj = try? JSONSerialization.jsonObject(with: buf) as? [String: Any],
+                          let id = obj["id"] as? Int,
+                          let op = obj["op"] as? String else { break }
+                    buf.removeAll(keepingCapacity: true)
+                    if op == "eject" {
+                        counter.increment()
+                        requestReceived.signal()
+                        guard allowReply.wait(timeout: .now() + .seconds(15)) == .success else { break }
+                        let reply = "{\"id\":\(id),\"status\":\"ok\"}\n"
+                        try? handle.write(contentsOf: Data(reply.utf8))
+                    }
+                } else {
+                    buf.append(byte)
+                }
+            }
+        }
+
+        let client = GuestUSBEjectClient(socketPath: sockPath, expectedPeerPID: getpid())
+        // First wait times out: must stay pending with the socket open and reject interleaved pings.
+        #expect(client.eject(vid: 0x0781, pid: 0x5581, serial: "SER12345", timeoutSeconds: 0.12) == .pending)
+        #expect(requestReceived.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(client.hasPendingEject)
+        #expect(!client.ping(timeoutSeconds: 0.1))
+
+        // Retrying eject while still pending must await the same request without sending a second eject.
+        #expect(client.eject(vid: 0x0781, pid: 0x5581, serial: "SER12345", timeoutSeconds: 0.1) == .pending)
+        #expect(counter.value == 1)
+
+        // Once the guest finishes flushing, retrying eject consumes the original reply without sending a second eject.
+        allowReply.signal()
+        #expect(client.eject(vid: 0x0781, pid: 0x5581, serial: "SER12345", timeoutSeconds: 2.0) == .ejected)
+        #expect(!client.hasPendingEject)
+        #expect(counter.value == 1)
+        client.disconnect()
+        _ = serverDone.wait(timeout: .now() + .seconds(2))
+    }
+
+    @Test("USB helper removal and repair unregister are refused while a live USB session is active")
+    @MainActor
+    func helperRemovalBlockedWhileLiveSessionActive() async throws {
+        var active = false
+        var removedCount = 0
+        var preparedCount = 0
+        let controls = USBServiceControls.thisApp(
+            canMutateService: { active ? "Turn off USB device sharing first." : nil },
+            isServiceEnabled: { true },
+            performPrepare: { preparedCount += 1 },
+            performVerify: {
+                // Simulate a drive attaching mid-verify before verify fails and tries to remove().
+                active = true
+                throw HelperError.io("verify failed")
+            },
+            performRemove: { removedCount += 1 }
+        )
+        await #expect(throws: Error.self) { try await controls.repair?() }
+        #expect(removedCount == 0)
+        #expect(preparedCount == 0)
+
+        await #expect(throws: Error.self) { try await controls.remove?() }
+        #expect(removedCount == 0)
+
+        active = false
+        try await controls.remove?()
+        #expect(removedCount == 1)
+    }
+
+    @Test("discovered storage tracking is scoped to the device identity and does not spill onto another device on the same port")
+    func discoveredStorageIsScopedToDeviceIdentity() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-storage-scope-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bridge = try NativeUSBBridge(
+            qemuPID: getpid(),
+            appPID: getpid(),
+            socketPath: dir.appendingPathComponent("redir.sock").path,
+            ejectSocketPath: dir.appendingPathComponent("eject.sock").path,
+            controlURL: dir.appendingPathComponent("usb-control.json"),
+            statusURL: dir.appendingPathComponent("usb-status.json"),
+            vmRootPath: nil,
+            layout: USBServiceLayout(bundleURL: dir, resources: nil, executableDirectory: nil),
+            processAlive: { true }
+        )
+
+        let driveOnPort = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Flash",
+            locationId: 0x0110_0000, serialNumber: "DRIVE001"
+        )
+        let adapterOnSamePort = USBDeviceIdentity(
+            vendorId: 0x0403, productId: 0x6001, name: "Serial Adapter",
+            locationId: 0x0110_0000, serialNumber: "FTDI0001"
+        )
+        bridge.recordDiscoveredStorageForTesting(device: driveOnPort, locationId: 0x0110_0000)
+        #expect(bridge.isDiscoveredStorageForTesting(device: driveOnPort, locationId: 0x0110_0000))
+        #expect(!bridge.isDiscoveredStorageForTesting(device: adapterOnSamePort, locationId: 0x0110_0000))
+        bridge.clearDiscoveredStorageForTesting()
+        #expect(!bridge.isDiscoveredStorageForTesting(device: driveOnPort, locationId: 0x0110_0000))
+    }
+
+    @Test("startup timeout drains rollback remount errors emitted during helper shutdown")
+    func startupTimeoutDrainsRollbackErrors() {
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&fds) == 0)
+        defer { Darwin.close(fds[0]) }
+        let writeFD = fds[1]
+        let timedOut = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let prefix = "STATUS:UNMOUNTING\nSTATUS:"
+            _ = prefix.withCString { Darwin.write(writeFD, $0, strlen($0)) }
+            _ = timedOut.wait(timeout: .now() + .seconds(2))
+            let suffix = "ERROR:Could not remount Archive on macOS (busy)\n"
+            _ = suffix.withCString { Darwin.write(writeFD, $0, strlen($0)) }
+            Darwin.close(writeFD)
+        }
+        let startup = USBStartupStatusReader.readFirstTerminalLine(
+            fd: fds[0],
+            stepTimeoutSeconds: 0.15,
+            maxTotalSeconds: 0.3,
+            shouldCancel: { false }
+        )
+        #expect(!startup.canceled)
+        #expect(startup.line == nil)
+        timedOut.signal()
+        let rollbackError = USBStartupStatusReader.drainCancellationError(
+            fd: fds[0],
+            initialBuffer: startup.partialBytes,
+            timeoutSeconds: 2.0
+        )
+        #expect(rollbackError == "Could not remount Archive on macOS (busy)")
     }
 
     @Test("cancellation drain preserves partial prefix bytes and captures rollback failure messages")
@@ -681,6 +894,11 @@ struct USBPassthroughTests {
         try disposable.save(USBDevicePreference(device: drive, isEnabled: true))
         #expect(disposable.load().device == drive)
         #expect(persistent.load().device == iPhone)
+
+        // Resetting settings even from an ephemeral launch clears both in-memory and persistent USB preferences.
+        try disposable.reset()
+        #expect(disposable.load() == .disabled)
+        #expect(persistent.load() == .disabled)
     }
 
     @Test("atomic ambiguity recording checks selectionId so stale observations never lock a newer selection")
