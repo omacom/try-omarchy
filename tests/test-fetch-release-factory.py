@@ -184,6 +184,17 @@ class FetchReleaseFactoryTests(unittest.TestCase):
         with self.assertRaises(fetcher.FetchError):
             fetcher.parse_dmg_digest("not-a-hash  TryOmarchy.dmg\n")
 
+    def test_cached_release_without_app_path_misses_with_app_even_when_factory_json_exists(self) -> None:
+        out = self.root / "cache"
+        first = fetcher.fetch_release(
+            "omacom/try-omarchy", "v1.5.0", out, with_app=False,
+            api_base=self.api_base, allowed_hosts={self.host},
+        )
+        tag_dir = out / "v1.5.0"
+        (Path(first["compressed_path"]).parent / "factory.json").write_text("{}\n", encoding="utf-8")
+        self.assertIsNotNone(fetcher.check_cached_release(tag_dir, with_app=False))
+        self.assertIsNone(fetcher.check_cached_release(tag_dir, with_app=True))
+
     def test_upgrade_scripts_parse_and_show_help(self) -> None:
         for script in (ROOT / "guest/tests/desktop/upgrade.sh", ROOT / "tests/e2e/upgrade.sh"):
             self.assertTrue(script.is_file(), script)

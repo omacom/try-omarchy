@@ -165,15 +165,16 @@ test-app-updates:
 	@"$(ROOT)/tests/app-updates/check.sh" "$(UPDATES_APP)"
 
 # A disposable VM in the built app, first boot to second boot (tests/e2e/run.sh).
+E2E_APP ?= $(APP)
 E2E_ARGS ?=
 e2e:
-	@"$(ROOT)/tests/e2e/run.sh" --app "$(APP)" $(E2E_ARGS)
+	@"$(ROOT)/tests/e2e/run.sh" --app "$(E2E_APP)" $(E2E_ARGS)
 
 # Provision a disposable VM from a previous published release, then boot that
 # exact VM under this app (tests/e2e/upgrade.sh).
 FROM ?=
 e2e-upgrade:
-	@"$(ROOT)/tests/e2e/upgrade.sh" --app "$(APP)" $(if $(FROM),--from "$(FROM)") $(E2E_ARGS)
+	@"$(ROOT)/tests/e2e/upgrade.sh" --app "$(E2E_APP)" $(if $(FROM),--from "$(FROM)") $(E2E_ARGS)
 
 # The package installed, upgraded from BASE (default: the main branch) and
 # removed against Omarchy's live repositories, in the guest builder image.

@@ -183,7 +183,7 @@ KIT_TEAM_ID=RZC79MPD34 KIT_NOTARIZED=1 tests/kit/check.sh "$kit"
    restart preserves the persistent VM, and the documented endpoint-specific
    host-key recovery works after Reset/ephemeral replacement. Inspect the
    factory image to confirm it contains no SSH host private keys.
-4. Run `make e2e-upgrade` (with `FROM=vX.Y.Z` for the previous published release and `APP="dist/release.noindex/Try Omarchy.app"`) to install the release over a provisioned disposable VM created by the earlier release. Confirm launch preserves its disk and user data, the guest takes the bundled `try-omarchy` package when it is newer (start menu **Omarchy** row), and `omarchy update` still completes. Separately confirm that new, reset, and ephemeral VMs use the current factory.
+4. Run `make e2e-upgrade` (with `FROM=vX.Y.Z` for the previous published release, `E2E_APP="dist/release.noindex/Try Omarchy.app"`, and `E2E_ARGS="--omarchy-update"`) to install the release over a provisioned disposable VM created by the earlier release. Confirm launch preserves its disk and user data, the guest takes the bundled `try-omarchy` package when it is newer (start menu **Omarchy** row), and `omarchy update` still completes. Separately confirm that new, reset, and ephemeral VMs use the current factory.
 5. Verify the app, DMG and kit signatures with Apple's tools and confirm notarization ([the kit](#the-kit)).
 6. Audit `THIRD_PARTY_NOTICES.md`, the bundle's license material, the
    factory's `packages.txt`, and QEMU and edk2 corresponding-source obligations.

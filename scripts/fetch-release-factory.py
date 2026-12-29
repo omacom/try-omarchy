@@ -232,11 +232,17 @@ def check_cached_release(tag_dir: Path, with_app: bool) -> dict | None:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    compressed = Path(marker.get("compressed_path", ""))
+    raw_compressed = marker.get("compressed_path")
+    if not isinstance(raw_compressed, str) or not raw_compressed:
+        return None
+    compressed = Path(raw_compressed)
     if not compressed.is_file() or compressed.stat().st_size != marker.get("compressed_bytes"):
         return None
     if with_app:
-        app_path = Path(marker.get("app_path", ""))
+        raw_app = marker.get("app_path")
+        if not isinstance(raw_app, str) or not raw_app:
+            return None
+        app_path = Path(raw_app)
         factory_json = compressed.parent / "factory.json"
         if not app_path.is_dir() or not factory_json.is_file():
             return None

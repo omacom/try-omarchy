@@ -17,7 +17,7 @@
 # --package FILE      offer this try-omarchy package instead of the new app's
 # --out DIR           results, screenshots and logs (default .build/e2e/upgrade-<time>)
 # --keep              keep the disposable VM folder afterwards
-# --omarchy-update    also verify `pacman -Syu` / Omarchy update path after upgrade
+# --omarchy-update    also run a full `pacman -Syu` upgrade inside the upgraded VM
 
 set -euo pipefail
 
@@ -374,11 +374,12 @@ else
 fi
 
 if ((check_omarchy_update)); then
-  log "Checking pacman / Omarchy update on upgraded VM"
-  if guest pacman -Sy --noconfirm >/dev/null 2>&1; then
-    pass "upgraded VM synced package databases from Omarchy repositories"
+  log "Running full package upgrade (pacman -Syu) on upgraded VM"
+  if guest pacman -Syu --noconfirm >"$out/pacman-syu.log" 2>&1; then
+    pass "upgraded VM completed pacman -Syu cleanly"
   else
-    miss "upgraded VM failed to sync package databases"
+    tail -20 "$out/pacman-syu.log" || true
+    miss "upgraded VM failed pacman -Syu (see $out/pacman-syu.log)"
   fi
 fi
 
