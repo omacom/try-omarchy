@@ -3598,13 +3598,13 @@ class MacShareMountTests(unittest.TestCase):
             [f"-t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=readahead mac {self.mount_point}"],
         )
 
-    def _run_upgrade_hook(self, fstype, umount_ok, has_virtiofs, old_version="0.1.0-59", new_version="0.1.0-60"):
+    def _run_upgrade_hook(self, fstype, umount_ok, has_virtiofs, old_version="0.1.0-59", new_version="0.1.0-60", source="mac"):
         calls = self.tmp / "upgrade.log"
         calls.write_text("")
         for name, body in (
             ("systemctl", "exit 0"),
             ("vercmp", '#!/usr/bin/python3\nimport re, sys\na, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\nprint((a > b) - (a < b))'),
-            ("findmnt", f'printf "%s\\n" "{fstype}"'),
+            ("findmnt", f'if [[ $* == *FSTYPE,SOURCE* ]]; then echo "{fstype} {source}"; else echo "{fstype}"; fi'),
             ("umount", f'printf "umount %s\\n" "$*" >>"$UPGRADE_LOG"; exit {0 if umount_ok else 1}'),
             ("fake-mac-share", 'printf "share %s\\n" "$*" >>"$UPGRADE_LOG"; exit 0'),
         ):
@@ -3638,6 +3638,10 @@ class MacShareMountTests(unittest.TestCase):
         )
 
     def test_upgrade_hook_keeps_busy_or_non_9p_or_legacy_app_share_alone(self):
+        self.assertEqual(
+            self._run_upgrade_hook("9p", umount_ok=True, has_virtiofs=True, source="other"),
+            [],
+        )
         self.assertEqual(
             self._run_upgrade_hook("9p", umount_ok=False, has_virtiofs=True),
             [f"umount {self.mount_point}"],

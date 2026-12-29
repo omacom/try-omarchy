@@ -41,12 +41,13 @@ _remove_factory_boot_entry() {
 }
 
 _upgrade_mac_share_to_virtiofs() {
+  local mount_tag="${OMARCHY_MAC_SHARE_TAG:-mac}"
   local mount_point="${OMARCHY_MAC_SHARE_MOUNT_POINT:-/mnt/mac}"
   local virtiofs_root="${OMARCHY_MAC_SHARE_VIRTIOFS_ROOT:-/sys/fs/virtiofs}"
   local mount_bin="${OMARCHY_MAC_SHARE_BIN:-/usr/bin/omarchy-native-mac-share}"
-  if [ "$(findmnt -n -o FSTYPE "$mount_point" 2>/dev/null)" = 9p ]; then
+  if [ "$(findmnt -rn -o FSTYPE,SOURCE --mountpoint "$mount_point" 2>/dev/null)" = "9p $mount_tag" ]; then
     modprobe virtiofs >/dev/null 2>&1 || true
-    if grep -Fxq mac "$virtiofs_root"/*/tag 2>/dev/null && umount "$mount_point" >/dev/null 2>&1; then
+    if grep -Fxq -- "$mount_tag" "$virtiofs_root"/*/tag 2>/dev/null && umount "$mount_point" >/dev/null 2>&1; then
       "$mount_bin" --mount >/dev/null 2>&1 || true
     fi
   fi
