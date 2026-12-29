@@ -75,6 +75,7 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                 measure.compile_native(directory)
                 host = measure.Host(directory)
                 self.assertIn(host.locked(), (-1, 0, 1))
+                self.assertIn(host.asleep(), (-1, 0, 1))
                 before = host.snapshot({"launcher": os.getpid()})
             else:
                 subprocess.run([*vm.CFLAGS, "-lEGL", "-lGL", "-o", worker], cwd=vm.HERE, check=True)
@@ -99,6 +100,16 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                            ("cpu", "1 1 18446744073709551616"), ("cpu", "1 2 3\n4 5 6")):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 measure.parse_trial(case, line)
+
+    def test_detects_sleep_even_when_the_mac_stays_unlocked(self):
+        host = measure.Host.__new__(measure.Host)
+        host.display_state = None
+        host.locked = lambda: 0
+        host.asleep = lambda: 0
+        self.assertEqual(host.check_display(), {"mac_locked": False, "display_asleep": False})
+        host.asleep = lambda: 1
+        with self.assertRaisesRegex(RuntimeError, "display sleep"):
+            host.check_display()
 
     def test_worker_must_reply_within_limits(self):
         for message in (b"x" * 129 + b"\n", b"incomplete", b""):
@@ -188,7 +199,7 @@ def run_fixture():
         "pageins": 1, "disk_read_bytes": 4, "disk_written_bytes": 3,
     }
     for window in ("mac_idle", "mac_after", "try_idle", "try_after"):
-        run[window] = {"intervals": [interval] * run["idle_seconds"], "mac_locked": False}
+        run[window] = {"intervals": [interval] * run["idle_seconds"], "mac_locked": False, "display_asleep": False}
         if window.startswith("try"):
             run[window].update(guest_start=DESKTOP, guest_end=dict(DESKTOP, ticks=[11, 0, 2, 97, 0, 0, 0, 0]))
     return run
@@ -233,6 +244,7 @@ class ReportTests(unittest.TestCase):
         baseline = run_fixture()
         baseline["summary"] = report.summarize(baseline)
         self.assertIn("Native medians shifted", report.markdown(baseline))
+        self.assertIn("| 10.00 / 12.00 | 2.20× | 1.83× |", report.markdown(baseline))
         self.assertIn("Native MiB | Try MiB", report.markdown(baseline))
         current = deepcopy(baseline)
         current["fullscreen"] = True
@@ -273,6 +285,10 @@ class ReportTests(unittest.TestCase):
         run = run_fixture()
         run["mac_after"]["mac_locked"] = True
         with self.assertRaisesRegex(ValueError, "lock state"):
+            report.summarize(run)
+        run = run_fixture()
+        run["try_after"]["display_asleep"] = True
+        with self.assertRaisesRegex(ValueError, "display sleep"):
             report.summarize(run)
         run = run_fixture()
         run["try_after"]["guest_end"]["display"] = [1280, 720, 1, 60]

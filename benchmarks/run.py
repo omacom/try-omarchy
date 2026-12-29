@@ -117,8 +117,14 @@ def main():
     if out.exists():
         parser.error(f"{out} already exists")
     (ROOT / ".build").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="benchmark-", dir=ROOT / ".build") as directory:
-        result = collect(args, Path(directory))
+    with subprocess.Popen(["/usr/bin/caffeinate", "-di", "-w", str(os.getpid())]) as awake:
+        try:
+            with tempfile.TemporaryDirectory(prefix="benchmark-", dir=ROOT / ".build") as directory:
+                result = collect(args, Path(directory))
+            if awake.poll() is not None:
+                raise RuntimeError("Could not keep the Mac awake")
+        finally:
+            awake.terminate()
     result["summary"] = summarize(result)
     report = markdown(result)
     out.mkdir(mode=0o700, parents=True)

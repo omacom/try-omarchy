@@ -1,8 +1,14 @@
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 
 static id property(io_object_t service, CFStringRef key) {
     return CFBridgingRelease(IORegistryEntryCreateCFProperty(service, key, NULL, 0));
+}
+
+int display_asleep(void) {
+    CGDirectDisplayID display = CGMainDisplayID();
+    return display ? (int)CGDisplayIsAsleep(display) : -1;
 }
 
 int screen_locked(void) {

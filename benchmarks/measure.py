@@ -23,7 +23,8 @@ GRAPHICS = {"draw", "upload"}
 def compile_native(directory):
     subprocess.run([*CFLAGS, "-framework", "OpenGL", "-o", directory / "worker"], cwd=HERE, check=True)
     subprocess.run(["cc", "-O2", "-fobjc-arc", "-dynamiclib", "gpu.m", "-framework", "Foundation",
-                    "-framework", "IOKit", "-o", directory / "gpu.dylib"], cwd=HERE, check=True)
+                    "-framework", "IOKit", "-framework", "CoreGraphics", "-o", directory / "gpu.dylib"],
+                   cwd=HERE, check=True)
 
 
 def difference(before, after):
@@ -38,10 +39,20 @@ class Host:
         self.system, self.modulus = profile.system_reader("Darwin")
         sensors = ctypes.CDLL(str(directory / "gpu.dylib"))
         self.locked = sensors.screen_locked
+        self.asleep = sensors.display_asleep
+        self.display_state = None
         self.gpu = sensors.sample_gpu
         self.gpu.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
         self.gpu.restype = ctypes.c_int64
         self.identities = {}
+
+    def check_display(self):
+        state = {key: bool(value) if value >= 0 else None
+                 for key, value in (("mac_locked", self.locked()), ("display_asleep", self.asleep()))}
+        if self.display_state is not None and state != self.display_state:
+            raise RuntimeError("Mac lock or display sleep state changed during measurement")
+        self.display_state = state
+        return state
 
     def snapshot(self, pids):
         device = ctypes.c_int()
@@ -95,22 +106,21 @@ def idle(host, seconds, pids, monitor=None, vm=None):
     if vm:
         first = vm.desktop()
     intervals = []
-    locked = host.locked()
+    display = host.check_display()
     previous = host.snapshot(pids)
     started = previous["time"]
     for i in range(1, seconds + 1):
         time.sleep(max(0, started + i - time.monotonic()))
         if monitor:
             monitor.check()
+        host.check_display()
         current = host.snapshot(pids)
         interval = host.interval(previous, current)
         if not 0.5 < interval["seconds"] < 1.5:
             raise RuntimeError("Interrupted idle sample")
         intervals.append(interval)
         previous = current
-    if locked != host.locked():
-        raise RuntimeError("Mac lock state changed during idle sampling")
-    result = {"intervals": intervals, "mac_locked": bool(locked) if locked >= 0 else None}
+    result = {"intervals": intervals, **display}
     if vm:
         last = vm.desktop()
         if any(first[k] != last[k] for k in GUEST_SETTINGS):
@@ -183,6 +193,7 @@ def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
             for n in range(repeats + 2):
                 if monitor:
                     monitor.check()
+                host.check_display()
                 before = host.snapshot(selected)
                 worker.stdin.write(b"\n")
                 trial = parse_trial(case, reply(worker.stdout))
@@ -197,6 +208,7 @@ def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
                 raise RuntimeError(f"{case} verification failed")
             if monitor:
                 monitor.check()
+            host.check_display()
             return {"detail": header[6:], "trials": trials}
         finally:
             if worker.poll() is None:

@@ -94,8 +94,8 @@ def distribution(trials):
 def summarize(run):
     result = {"idle": {}, "work": {}}
     windows = ("mac_idle", "try_idle", "try_after", "mac_after") if "try" in run else ("mac_idle",)
-    if len({run[k]["mac_locked"] for k in windows}) != 1:
-        raise ValueError("Mac lock state changed between phases")
+    if len({(run[k]["mac_locked"], run[k].get("display_asleep")) for k in windows}) != 1:
+        raise ValueError("Mac lock state or display sleep changed between phases")
     if "try" in run:
         first, last = run["try_idle"]["guest_start"], run["try_after"]["guest_end"]
         if any(first[k] != last[k] for k in GUEST_SETTINGS):
@@ -143,21 +143,30 @@ def number(value):
 
 
 def drift_warning(work):
-    drift = [f'{LABELS[k]} ({v["before_ms"]:.2f} → {v["after_ms"]:.2f} ms)'
-             for k, v in work.items() if abs(v["drift_percent"]) > 10]
-    if not drift:
+    rows = []
+    for key, entry in work.items():
+        if abs(entry["drift_percent"]) <= 10:
+            continue
+        before, after, guest = entry["before_ms"], entry["after_ms"], entry["try"]["median_ms"]
+        rows.append(f"| {LABELS[key]} | {before:.2f} / {after:.2f} | {guest / before:.2f}× | {guest / after:.2f}× |")
+    if not rows:
         return None
-    return ("Native medians shifted by over 10% for " + ", ".join(drift) +
-            ". Repeat these cases before relying on the ratios.")
+    return "\n".join([
+        "Native medians shifted by over 10%. These ratios use the same Try median with each native baseline. "
+        "Repeat these cases before relying on the pooled ratios.", "",
+        "| Work | macOS before / after ms | Try ÷ before | Try ÷ after |", "| --- | ---: | ---: | ---: |", *rows])
 
 
 def markdown(run):
     summary = run["summary"]
     idle, work = summary["idle"], summary["work"]
     host = run["host"]
+    locked = {True: "Mac locked", False: "Mac unlocked", None: "Mac lock state unknown"}[run["mac_idle"]["mac_locked"]]
+    display = {True: "display asleep", False: "display awake", None: "display state unknown"}[run["mac_idle"].get("display_asleep")]
     lines = [
         "# Try Omarchy benchmark", "",
         f'{host["chip"]}, {host["cpus"]} cores, {host["memory_mib"] / 1024:g} GiB, macOS {host["macos"]}.',
+        f"{locked}, {display}.",
         f'{run["trials"]} timed trials per phase after two warmups. Idle windows last {run["idle_seconds"]} s.', "",
     ]
     if run["trials"] < 5 or run["idle_seconds"] < 30:
@@ -174,10 +183,9 @@ def markdown(run):
     guest = run["try_idle"]["guest_start"]
     w, h, scale, hz = guest["display"]
     mode = "full screen" if run["fullscreen"] else "windowed"
-    lock = {True: "Mac locked", False: "Mac unlocked", None: "Mac lock state unknown"}[run["try_idle"]["mac_locked"]]
     lines += [
         f'Try {run["app"]}, Omarchy {guest["omarchy"]}, package {guest["package"]}, Linux {guest["kernel"]}.',
-        f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, scale {scale}. {lock}.',
+        f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, scale {scale}.',
         f'Second boot reached the desktop probe in {run["boot_seconds"]:.1f} s. Each Try idle window follows {run["settle_seconds"]} s of settling.', "",
         "## Idle cost on the Mac", "",
         "| Window | Mac CPU % | Mac GPU % | Try CPU % of one core | Try footprint MiB | QEMU GPU ms/s |",
@@ -269,6 +277,8 @@ def compare(before, after):
                 differences.append(f"{label} {case} backend")
     if before["try_idle"]["mac_locked"] != after["try_idle"]["mac_locked"]:
         differences.append("Mac lock state")
+    if before["try_idle"].get("display_asleep") != after["try_idle"].get("display_asleep"):
+        differences.append("display sleep")
     if differences:
         lines += ["Conditions changed between runs (" + ", ".join(differences) + ").", ""]
     lines += ["| Idle metric | Before | After | After − before |", "| --- | ---: | ---: | ---: |"]

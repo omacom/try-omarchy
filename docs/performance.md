@@ -31,9 +31,9 @@ The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loo
 
 ### Reading the numbers
 
-The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run. The Mac lock state and guest display settings must stay consistent across the samples.
+The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run. The benchmark uses `caffeinate` to prevent idle sleep while measuring. Changes in Mac lock state, display sleep or guest display settings invalidate the run.
 
-**Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. The report shows the median (p50) and the 95th percentile (p95) and flags native medians that drift by over 10%. Repeat small differences on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
+**Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. The report shows the median (p50) and the 95th percentile (p95). When the native median shifts by over 10%, it also shows the ratio against each native run. Repeat those measurements on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
 
 | Work | What the comparison includes |
 | --- | --- |
