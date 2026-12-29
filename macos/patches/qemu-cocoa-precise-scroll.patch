@@ -4,9 +4,7 @@ Subject: [PATCH] cocoa: preserve precise macOS scrolling through virtio input
 Use AppKit's point-precise scrolling deltas for trackpads, retain fractional
 input between events, and carry it to Linux as REL_WHEEL_HI_RES and
 REL_HWHEEL_HI_RES.  Emit accumulated legacy wheel events at 120-unit
-boundaries for compatibility.  Discrete mouse wheels keep their existing
-button path with matching high-resolution events on capable devices, and
-the dedicated pinch device remains unchanged.
+boundaries for compatibility.  Discrete mouse wheels send both axes with matching high-resolution events on capable devices.
 
 diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
 --- a/hw/input/virtio-input-hid.c
@@ -34,7 +32,7 @@ diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
  static const unsigned short axismap_tch[INPUT_AXIS__MAX] = {
      [INPUT_AXIS_X]                   = ABS_MT_POSITION_X,
      [INPUT_AXIS_Y]                   = ABS_MT_POSITION_Y,
-@@ -77,52 +79,92 @@
+@@ -77,52 +79,98 @@
      ext.select = select;
      ext.subsel = subsel;
      ext.size   = bmax;
@@ -57,25 +55,34 @@ diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
          break;
      case INPUT_EVENT_KIND_BTN:
          if ((evt->btn.button == INPUT_BUTTON_WHEEL_UP ||
++             evt->btn.button == INPUT_BUTTON_WHEEL_LEFT ||
++             evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT ||
               evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) &&
              evt->btn.down) {
++            bool horizontal = evt->btn.button == INPUT_BUTTON_WHEEL_LEFT ||
++                              evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT;
++            int hi_res = horizontal ? REL_HWHEEL_HI_RES : REL_WHEEL_HI_RES;
++            int step = (evt->btn.button == INPUT_BUTTON_WHEEL_UP ||
++                        evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT) ? 1 : -1;
 +            virtio_input_config *rel = virtio_input_find_config(
 +                vinput, VIRTIO_INPUT_CFG_EV_BITS, EV_REL);
 +
-+            /* Keep discrete wheels working after precise scrolling. */
-+            if (rel && rel->size > REL_WHEEL_HI_RES / 8 &&
-+                (rel->u.bitmap[REL_WHEEL_HI_RES / 8] &
-+                 (1 << (REL_WHEEL_HI_RES % 8)))) {
-+                event.type = cpu_to_le16(EV_REL);
-+                event.code = cpu_to_le16(REL_WHEEL_HI_RES);
-+                event.value = cpu_to_le32(
-+                    evt->btn.button == INPUT_BUTTON_WHEEL_UP ? 120 : -120);
-+                virtio_input_send(vinput, &event);
++            if (horizontal && (!rel || !rel->size ||
++                               !(rel->u.bitmap[0] & (1 << REL_HWHEEL)))) {
++                break;
 +            }
              event.type  = cpu_to_le16(EV_REL);
-             event.code  = cpu_to_le16(REL_WHEEL);
-             event.value = cpu_to_le32(evt->btn.button == INPUT_BUTTON_WHEEL_UP
-                                       ? 1 : -1);
+-            event.code  = cpu_to_le16(REL_WHEEL);
+-            event.value = cpu_to_le32(evt->btn.button == INPUT_BUTTON_WHEEL_UP
+-                                      ? 1 : -1);
++            if (rel && rel->size > hi_res / 8 &&
++                (rel->u.bitmap[hi_res / 8] & (1 << (hi_res % 8)))) {
++                event.code = cpu_to_le16(hi_res);
++                event.value = cpu_to_le32(step * 120);
++                virtio_input_send(vinput, &event);
++            }
++            event.code = cpu_to_le16(horizontal ? REL_HWHEEL : REL_WHEEL);
++            event.value = cpu_to_le32(step);
              virtio_input_send(vinput, &event);
          } else if (keymap_button[evt->btn.button]) {
              event.type  = cpu_to_le16(EV_KEY);
@@ -127,7 +134,7 @@ diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
          event.code  = cpu_to_le16(axismap_abs[evt->abs.axis]);
          event.value = cpu_to_le32(evt->abs.value);
          virtio_input_send(vinput, &event);
-@@ -368,21 +410,22 @@
+@@ -368,21 +416,22 @@
      .name          = TYPE_VIRTIO_MOUSE,
      .parent        = TYPE_VIRTIO_INPUT_HID,
      .instance_size = sizeof(VirtIOInputHID),
@@ -151,7 +158,7 @@ diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
          .size      = sizeof(VIRTIO_ID_NAME_TABLET),
          .u.string  = VIRTIO_ID_NAME_TABLET,
      },{
-@@ -399,22 +442,24 @@
+@@ -399,22 +448,24 @@
          .subsel    = EV_ABS,
          .size      = 1,
          .u.bitmap  = {
