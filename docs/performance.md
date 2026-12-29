@@ -23,7 +23,7 @@ The default run takes about ten minutes. Read `results.md` in the new `dist/benc
 
 To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources.
 
-For a baseline, repeat the full run on the same Mac. `--combine` pools the raw trials and idle samples. It refuses duplicate runs and mismatched settings. The observed range takes each run’s Try median divided by each of its two native medians, then shows the smallest and largest ratio across runs. It describes variation on this Mac. It does not estimate a confidence interval for other Macs.
+For a baseline, repeat the full run on the same Mac. `--combine` pools the raw trials and idle samples. It refuses duplicate runs and mismatched settings. Check the Mac CPU readings before and after each session for other activity. The observed range takes each run’s Try median divided by each of its two native medians, then shows the smallest and largest ratio across runs. It describes variation on this Mac. It does not estimate a confidence interval for other Macs.
 
 The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loopback SSH port. The app's run mode starts QEMU and the Mac bridges with default resources and a single window. The first boot provisions the desktop and builds the worker with tools in the image. No package install is needed. The VM and its test key are removed on exit.
 

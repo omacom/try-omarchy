@@ -366,7 +366,7 @@ def combine(runs):
             "min_ratio": min(ratios), "max_ratio": max(ratios),
             "drift_count": sum(abs(s["drift_percent"]) > 10 for s in sessions),
         }
-    return {"idle": idle, "work": work}
+    return {"idle": idle, "work": work, "sessions": summaries}
 
 
 def combined_markdown(runs):
@@ -383,6 +383,17 @@ def combined_markdown(runs):
         idle = result["idle"][phase]
         lines.append(f'| {label} | {idle["cpu_one_core_percent"]:.2f} | {idle["footprint_mib"]:.2f} '
                      f'| {number(idle["gpu_ms_per_s"])} |')
+    lines += [
+        "", "Mac CPU covers all cores and apps with Try stopped, before and after each VM.", "",
+        "| Start (UTC) | Mac CPU before / after % | Try idle CPU % of one core | Idle MiB |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for run, session in zip(runs, result["sessions"]):
+        windows = session["idle"]
+        before, after = [number(windows[key]["system_cpu_percent"]) for key in ("mac_idle", "mac_after")]
+        idle = windows["try_idle"]
+        start = run["started_utc"][:19].replace("T", " ")
+        lines.append(f'| {start} | {before} / {after} | {idle["cpu_one_core_percent"]:.2f} | {idle["footprint_mib"]:.2f} |')
     lines += [
         "", "The ratio divides the pooled medians. The range uses each run’s Try median against its own earlier and later "
         "native medians. Drift counts runs where those native medians differed by over 10%.", "",

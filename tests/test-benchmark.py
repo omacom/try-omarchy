@@ -355,6 +355,8 @@ class ReportTests(unittest.TestCase):
         first = run_fixture()
         second = run_fixture()
         second["started_utc"] = "2026-01-01T11:00:00+00:00"
+        second["mac_after"]["intervals"] = [dict(i, system_cpu_percent=28)
+                                            for i in second["mac_after"]["intervals"]]
         for sample in second["try"]["cpu"]["trials"]:
             sample["wall_ns"] *= 2
         with tempfile.TemporaryDirectory() as scratch:
@@ -364,6 +366,7 @@ class ReportTests(unittest.TestCase):
             text = subprocess.check_output([sys.executable, vm.HERE / "run.py", "--combine", *paths], text=True)
             self.assertIn("Mac unlocked, display awake", text)
             self.assertIn("windowed, 1920×1080", text)
+            self.assertIn("| 2026-01-01 11:00:00 | 7.00 / 28.00 | 10.00 | 800.00 |", text)
             self.assertIn("6 Try trials and 12 native trials", text)
             self.assertIn("| 11.00 | 32.50 | 2.95× | 1.83–4.40× | 2/2 |", text)
         with self.assertRaisesRegex(ValueError, "duplicate"):
