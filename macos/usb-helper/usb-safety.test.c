@@ -41,6 +41,17 @@ int main(void) {
     assert(usb_safety_check_properties(0, false, false, 0x02100000, 0x02100000, 0) == USB_SAFETY_BOOT_DISK);
     assert(usb_safety_check_properties(0, false, false, 0x03100000, 0, 0x03100000) == USB_SAFETY_VM_DISK);
 
+    assert(usb_valid_serial_string("ABC12345"));
+    assert(!usb_valid_serial_string("00000000"));
+    assert(!usb_valid_serial_string("None"));
+    assert(!usb_valid_serial_string("bad\nserial"));
+    assert(usb_serial_matches_spec("ABC12345", "hex:4142433132333435"));
+    assert(!usb_serial_matches_spec("XYZ99999", "hex:4142433132333435"));
+    assert(!usb_serial_matches_spec("", "hex:4142433132333435"));
+    assert(usb_serial_matches_spec("", "none"));
+    assert(usb_serial_matches_spec("00000000", "none"));
+    assert(!usb_serial_matches_spec("ABC12345", "none"));
+
     char dir[] = "/private/tmp/omarchy-usb-safety.XXXXXX";
     assert(mkdtemp(dir) != NULL);
     char usbdir[PATH_MAX], payload[PATH_MAX];

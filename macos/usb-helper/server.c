@@ -43,6 +43,7 @@ struct server_state {
 };
 
 static struct server_state *g_state = NULL;
+static volatile sig_atomic_t g_stop_requested = 0;
 
 static void wake_loop(struct server_state *state) {
     if (!state || state->wake_pipe[1] < 0) return;
@@ -52,6 +53,7 @@ static void wake_loop(struct server_state *state) {
 
 static void handle_signal(int sig) {
     (void)sig;
+    g_stop_requested = 1;
     if (g_state) {
         g_state->stop_requested = 1;
         wake_loop(g_state);
@@ -230,6 +232,7 @@ int main(int argc, char **argv) {
     int owner_pid = 0, qemu_pid = 0;
     int allow_detach = 0;
     const char *vm_root = NULL;
+    const char *serial_spec = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) {
@@ -248,6 +251,8 @@ int main(int argc, char **argv) {
             if (!parse_int(argv[++i], &qemu_pid)) return 64;
         } else if (strcmp(argv[i], "--vm-root") == 0 && i + 1 < argc) {
             vm_root = argv[++i];
+        } else if (strcmp(argv[i], "--serial") == 0 && i + 1 < argc) {
+            serial_spec = argv[++i];
         } else if (strcmp(argv[i], "--detach") == 0 && i + 1 < argc) {
             if (!parse_int(argv[++i], &allow_detach) || (allow_detach != 0 && allow_detach != 1)) return 64;
         } else {
@@ -258,10 +263,26 @@ int main(int argc, char **argv) {
     if (qemu_fd < 3 || !have_vid || !have_pid || !have_loc || !usb_validate_device_ids(vid, pid, location)) {
         return 64;
     }
+    if (serial_spec && strcmp(serial_spec, "none") != 0) {
+        char decoded_serial[129];
+        if (strncmp(serial_spec, "hex:", 4) != 0 ||
+            !usb_decode_hex_serial(serial_spec + 4, decoded_serial, sizeof(decoded_serial))) {
+            return 64;
+        }
+    }
     if (allow_detach && geteuid() != 0) {
         emit_status(status_fd, "STATUS:NEEDS_HELPER\n");
         return EXIT_NEEDS_HELPER;
     }
+
+    // Install termination handlers before DiskArbitration unmount so Mac sleep
+    // interrupts unmount cleanly and rolls back any unmounted volumes.
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
 
     struct stat fd_info;
     if (fstat(qemu_fd, &fd_info) != 0 || !S_ISSOCK(fd_info.st_mode)) return 64;
@@ -276,7 +297,14 @@ int main(int argc, char **argv) {
 
     int device_class = 0;
     bool built_in = false, non_removable = false;
-    if (!usb_iokit_inspect_location(location, (uint16_t)vid, (uint16_t)pid, &device_class, &built_in, &non_removable)) {
+    char iokit_serial[160] = {0};
+    if (!usb_iokit_inspect_location(location, (uint16_t)vid, (uint16_t)pid,
+                                    &device_class, &built_in, &non_removable,
+                                    iokit_serial, sizeof(iokit_serial))) {
+        emit_status(status_fd, "STATUS:ABSENT\n");
+        return EXIT_ABSENT;
+    }
+    if (serial_spec && !usb_serial_matches_spec(iokit_serial, serial_spec)) {
         emit_status(status_fd, "STATUS:ABSENT\n");
         return EXIT_ABSENT;
     }
@@ -293,9 +321,10 @@ int main(int argc, char **argv) {
     bool unmounted_volumes = false;
     if (allow_detach) {
         char unmount_err[256] = {0};
-        int um = usb_unmount_device_volumes(location, &unmounted_volumes, unmount_err, sizeof(unmount_err));
+        int um = usb_unmount_device_volumes(location, &g_stop_requested, &unmounted_volumes, unmount_err, sizeof(unmount_err));
         if (um != USB_UNMOUNT_OK) {
             if (unmounted_volumes) usb_remount_device_volumes(location);
+            if (g_stop_requested) return 0;
             char line[320];
             snprintf(line, sizeof(line), "STATUS:VOLUME_BUSY:%s\n",
                      unmount_err[0] ? unmount_err : "Close files or apps using this drive on your Mac, then try again.");
@@ -306,7 +335,7 @@ int main(int argc, char **argv) {
 
     struct pid_identity owner_id = capture_pid((pid_t)owner_pid);
     struct pid_identity qemu_id = capture_pid((pid_t)qemu_pid);
-    if ((owner_pid > 1 && !owner_id.valid) || (qemu_pid > 1 && !qemu_id.valid)) {
+    if (g_stop_requested || (owner_pid > 1 && !owner_id.valid) || (qemu_pid > 1 && !qemu_id.valid)) {
         if (unmounted_volumes) usb_remount_device_volumes(location);
         return 0;
     }
@@ -374,6 +403,40 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // Verify exact serial on the opened libusb handle before claiming interfaces,
+    // eliminating TOCTOU swap races with a same-model replacement at the same port.
+    if (serial_spec) {
+        struct libusb_device_descriptor desc;
+        char actual_serial[160] = {0};
+        if (libusb_get_device_descriptor(device, &desc) != 0) {
+            libusb_close(handle);
+            libusb_unref_device(device);
+            libusb_exit(state.usb_ctx);
+            if (unmounted_volumes) usb_remount_device_volumes(location);
+            emit_status(status_fd, "STATUS:ABSENT\n");
+            return EXIT_ABSENT;
+        }
+        if (desc.iSerialNumber != 0) {
+            unsigned char raw_buf[160] = {0};
+            int slen = libusb_get_string_descriptor_ascii(handle, desc.iSerialNumber, raw_buf, sizeof(raw_buf) - 1);
+            if (slen > 0) {
+                raw_buf[slen] = '\0';
+                snprintf(actual_serial, sizeof(actual_serial), "%s", (const char *)raw_buf);
+            } else {
+                // Fall back to cached IOKit serial if string descriptor read returns busy/transient error.
+                snprintf(actual_serial, sizeof(actual_serial), "%s", iokit_serial);
+            }
+        }
+        if (!usb_serial_matches_spec(actual_serial, serial_spec)) {
+            libusb_close(handle);
+            libusb_unref_device(device);
+            libusb_exit(state.usb_ctx);
+            if (unmounted_volumes) usb_remount_device_volumes(location);
+            emit_status(status_fd, "STATUS:ABSENT\n");
+            return EXIT_ABSENT;
+        }
+    }
+
     if (!allow_detach && any_kernel_driver_active(device, handle)) {
         libusb_close(handle);
         libusb_unref_device(device);
@@ -383,12 +446,14 @@ int main(int argc, char **argv) {
     }
     libusb_unref_device(device);
 
+    if (g_stop_requested) {
+        libusb_close(handle);
+        libusb_exit(state.usb_ctx);
+        if (unmounted_volumes) usb_remount_device_volumes(location);
+        return 0;
+    }
+    state.stop_requested = g_stop_requested;
     g_state = &state;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_signal;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
 
     state.host = usbredirhost_open_full(
         state.usb_ctx,

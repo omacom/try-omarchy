@@ -264,9 +264,13 @@ final class VMRunSettingsWindow {
             useDefaultStorageLocation: {},
             resetSettings: { [settings] in
                 SharedFolderPreferenceStore(storage: settings).save(.disabled)
-                try? USBDevicePreferenceStore(storage: settings).save(.disabled)
-                if let socketDirectory = self.socketDirectory {
-                    try? USBControlPayload.publish(preference: .disabled, in: socketDirectory)
+                do {
+                    if let socketDirectory = self.socketDirectory {
+                        try USBControlPayload.publish(preference: .disabled, in: socketDirectory)
+                    }
+                    try? USBDevicePreferenceStore(storage: settings).save(.disabled)
+                } catch {
+                    fputs("[usb] Could not publish USB reset to running VM: \(error.localizedDescription)\n", stderr)
                 }
                 try? PortForwardingPreferenceStore(storage: settings).save([])
                 try? VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())

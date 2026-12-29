@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
         xpc_release(connection);
         return result;
     }
-    if ((argc != 8 && argc != 9) || strcmp(argv[1], "run") != 0) return 64;
+    if ((argc < 8 || argc > 10) || strcmp(argv[1], "run") != 0) return 64;
 
     const char *socket_path = argv[2];
     const char *vid_text = argv[3];
@@ -123,7 +123,8 @@ int main(int argc, char **argv) {
     long qemu_pid = strtol(argv[6], &end, 10);
     if (!*argv[6] || *end || qemu_pid <= 1 || qemu_pid > INT_MAX) return 64;
     const char *app_pid_text = argv[7];
-    const char *vm_root = argc == 9 ? argv[8] : "";
+    const char *serial_spec = argc >= 9 ? argv[8] : "";
+    const char *vm_root = argc == 10 ? argv[9] : "";
 
     int qemu_fd = connect_qemu_socket(socket_path, (pid_t)qemu_pid);
     if (qemu_fd < 0) {
@@ -161,6 +162,7 @@ int main(int argc, char **argv) {
     xpc_dictionary_set_int64(request, "owner", getppid());
     xpc_dictionary_set_int64(request, "qemu", qemu_pid);
     xpc_dictionary_set_string(request, "app", app_pid_text);
+    if (*serial_spec) xpc_dictionary_set_string(request, "serial", serial_spec);
     if (*vm_root) xpc_dictionary_set_string(request, "vm_root", vm_root);
     xpc_dictionary_set_fd(request, "socket", qemu_fd);
     xpc_dictionary_set_fd(request, "status", status_pipe[1]);

@@ -583,6 +583,12 @@ final class NativeUSBBridge: @unchecked Sendable {
         return status
     }
 
+    private static func serialSpec(for device: USBDeviceIdentity) -> String {
+        guard let serial = USBDeviceIdentity.validSerial(device.serialNumber) else { return "none" }
+        let hex = Data(serial.utf8).map { String(format: "%02x", $0) }.joined()
+        return "hex:\(hex)"
+    }
+
     private func runUnprivilegedServer(
         serverURL: URL,
         device: USBDeviceIdentity,
@@ -634,6 +640,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             "--location", String(format: "0x%08x", UInt32(truncatingIfNeeded: locationId)),
             "--owner-pid", "\(getpid())",
             "--qemu-pid", "\(qemuPID)",
+            "--serial", Self.serialSpec(for: device),
             "--detach", "0",
         ]
         if let vmRootPath, !vmRootPath.isEmpty {
@@ -696,6 +703,7 @@ final class NativeUSBBridge: @unchecked Sendable {
             String(format: "0x%08x", UInt32(truncatingIfNeeded: locationId)),
             "\(qemuPID)",
             "\(appPID)",
+            Self.serialSpec(for: device),
         ]
         if let vmRootPath, !vmRootPath.isEmpty { args.append(vmRootPath) }
         process.arguments = args
@@ -750,6 +758,9 @@ final class NativeUSBBridge: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let firstLine {
             return classifyStatus(line: firstLine, exitStatus: process.terminationStatus)
+        }
+        if errText.contains("different USB device") || errText.contains("not connected at that port") {
+            return .absent
         }
         if errText.contains("another Omarchy VM") {
             return .busy(errText)

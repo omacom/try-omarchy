@@ -530,8 +530,12 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private func resetSettings() {
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
-        try? usbDeviceStore.reset()
-        try? publishLiveUSBControl(.disabled)
+        do {
+            try publishLiveUSBControl(.disabled)
+            try? usbDeviceStore.reset()
+        } catch {
+            fputs("[usb] Could not publish USB reset to running VM: \(error.localizedDescription)\n", stderr)
+        }
         try? portForwardingStore.save([])
         try? networkStore.save(VMNetworkPreferences())
         fullscreenPreferenceStore.save(.defaults)

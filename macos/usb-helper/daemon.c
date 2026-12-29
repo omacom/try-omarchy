@@ -174,6 +174,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     const char *loc_text = xpc_dictionary_get_string(request, "location");
     const char *app_text = xpc_dictionary_get_string(request, "app");
     const char *vm_root = xpc_dictionary_get_string(request, "vm_root");
+    const char *serial_spec = xpc_dictionary_get_string(request, "serial");
     int64_t owner = xpc_dictionary_get_int64(request, "owner");
     int64_t qemu = xpc_dictionary_get_int64(request, "qemu");
 
@@ -184,6 +185,13 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
         owner <= 1 || owner > INT_MAX || qemu <= 1 || qemu > INT_MAX ||
         !valid_vm_root(vm_root, uid)) {
         return "Invalid USB passthrough request.";
+    }
+    if (serial_spec && *serial_spec && strcmp(serial_spec, "none") != 0) {
+        char decoded[129];
+        if (strncmp(serial_spec, "hex:", 4) != 0 ||
+            !usb_decode_hex_serial(serial_spec + 4, decoded, sizeof(decoded))) {
+            return "Invalid USB serial identity.";
+        }
     }
 
     char *end = NULL;
@@ -220,10 +228,18 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
 
     int device_class = 0;
     bool built_in = false, non_removable = false;
-    if (!usb_iokit_inspect_location(location, (uint16_t)vid, (uint16_t)pid, &device_class, &built_in, &non_removable)) {
+    char iokit_serial[160] = {0};
+    if (!usb_iokit_inspect_location(location, (uint16_t)vid, (uint16_t)pid,
+                                    &device_class, &built_in, &non_removable,
+                                    iokit_serial, sizeof(iokit_serial))) {
         close(qemu_fd);
         close(status_fd);
         return "The selected USB device is not connected at that port.";
+    }
+    if (serial_spec && *serial_spec && !usb_serial_matches_spec(iokit_serial, serial_spec)) {
+        close(qemu_fd);
+        close(status_fd);
+        return "A different USB device is connected at that port.";
     }
     uint32_t boot_loc = usb_iokit_backing_location_for_path("/");
     uint32_t vm_loc = (vm_root && *vm_root) ? usb_iokit_backing_location_for_path(vm_root) : 0;
@@ -270,7 +286,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     snprintf(owner_arg, sizeof(owner_arg), "%lld", owner);
     snprintf(qemu_arg, sizeof(qemu_arg), "%lld", qemu);
 
-    char *args[20];
+    char *args[22];
     int argc = 0;
     args[argc++] = executable;
     args[argc++] = "--fd"; args[argc++] = "3";
@@ -281,6 +297,10 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     args[argc++] = "--owner-pid"; args[argc++] = owner_arg;
     args[argc++] = "--qemu-pid"; args[argc++] = qemu_arg;
     args[argc++] = "--detach"; args[argc++] = "1";
+    if (serial_spec && *serial_spec) {
+        args[argc++] = "--serial";
+        args[argc++] = (char *)serial_spec;
+    }
     if (vm_root && *vm_root) {
         args[argc++] = "--vm-root";
         args[argc++] = (char *)vm_root;
