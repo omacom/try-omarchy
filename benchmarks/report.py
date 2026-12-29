@@ -193,6 +193,29 @@ def guest_description(run):
             f'{guest["cpus"]} vCPUs, {guest["total_mib"]:.0f} MiB visible to Linux, {mode}, {w}×{h} at {hz:.1f} Hz, scale {scale}.')
 
 
+def idle_by_minute(run):
+    if run["idle_seconds"] < 120:
+        return []
+    lines = [
+        "", "### Idle by minute", "",
+        "Each row groups up to 60 one-second samples. The last column shows how much of the total was written "
+        "in the busiest sample.", "",
+        "| Window | Samples | CPU % of one core | Footprint MiB | QEMU GPU ms/s | Written MiB | Busiest sample MiB |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for phase, label in (("try_idle", "Idle"), ("try_after", "After work")):
+        samples = run[phase]["intervals"]
+        for offset in range(0, len(samples), 60):
+            batch = samples[offset:offset + 60]
+            stats = process_summary(batch)
+            written = [i["disk_written_bytes"] / 2**20 for i in batch]
+            span = str(offset + 1) if len(batch) == 1 else f"{offset + 1}–{offset + len(batch)}"
+            lines.append(f'| {label} | {span} | {stats["cpu_one_core_percent"]:.2f} '
+                         f'| {stats["footprint_mib"]:.2f} | {number(stats["gpu_ms_per_s"])} '
+                         f'| {number(sum(written))} | {number(max(written))} |')
+    return lines
+
+
 def markdown(run):
     summary = run["summary"]
     idle, work = summary["idle"], summary["work"]
@@ -228,7 +251,7 @@ def markdown(run):
     start = idle["try_idle"]
     lines += [
         "",
-        f'Try used {start["cpu_one_core_percent"] / host["cpus"]:.2f}% of Mac CPU capacity. '
+        f'Try used {start["cpu_one_core_percent"] / host["cpus"]:.2f}% of the available core time, counting each logical core equally. '
         f'One-second CPU samples had a median of {start["cpu_median_percent"]:.2f}% and p95 of {start["cpu_p95_percent"]:.2f}% of one core.',
         f'Per second, Try averaged {start["interrupt_wakeups_per_s"]:.1f} interrupt wakeups, '
         f'{start["disk_read_bytes_per_s"] / 1024:.1f} KiB read and {start["disk_written_bytes_per_s"] / 1024:.1f} KiB written.',
@@ -240,6 +263,7 @@ def markdown(run):
     for name, cpu in sorted(start["cpu_percent_by_process"].items(), key=lambda pair: -pair[1]):
         label = "QEMU" if name == "qemu" else name.replace("_", " ")
         lines.append(f'| {label} | {number(cpu)} | {number(start["footprint_mib_by_process"].get(name))} |')
+    lines += idle_by_minute(run)
     lines += [
         "", "## Time for equal work", "",
         "Ratios use median times. The native results pool both runs with Try stopped. Drift compares the second native median with the first. "

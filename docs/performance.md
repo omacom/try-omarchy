@@ -58,6 +58,8 @@ The benchmark keeps the Mac awake with `caffeinate` and checks the actual Try wi
 
 **Disk bytes, page-ins and wakeups** come from macOS process counters. Page-ins and wakeups include completed launcher and worker children. Disk counters cover only the live processes.
 
+Use `--seconds 600` to see whether activity persists after startup. For windows of at least two minutes the report groups the samples by minute, including the total written and the largest one-second write count. Compare the early minutes with the end of each window before extrapolating a rate.
+
 ## App Nap
 
 macOS naps an app none of whose windows can be seen: the screen locked, the

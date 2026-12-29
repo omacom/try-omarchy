@@ -265,6 +265,22 @@ def run_fixture():
 
 
 class ReportTests(unittest.TestCase):
+    def test_idle_timeline_distinguishes_bursts_from_sustained_writes(self):
+        run = run_fixture()
+        self.assertEqual(report.idle_by_minute(run), [])
+        run["idle_seconds"] = 121
+        for key in ("mac_idle", "try_idle", "try_after", "mac_after"):
+            sample = run[key]["intervals"][0]
+            run[key]["intervals"] = [dict(sample, disk_written_bytes=0) for _ in range(121)]
+        for index, mib in ((0, 3), (59, 9), (60, 2), (120, 1)):
+            run["try_idle"]["intervals"][index]["disk_written_bytes"] = mib * 2**20
+        run["summary"] = report.summarize(run)
+        text = report.markdown(run)
+        self.assertIn("| Idle | 1–60 | 10.00 | 800.00 | — | 12.00 | 9.00 |", text)
+        self.assertIn("| Idle | 61–120 | 10.00 | 800.00 | — | 2.00 | 2.00 |", text)
+        self.assertIn("| Idle | 121 | 10.00 | 800.00 | — | 1.00 | 1.00 |", text)
+        self.assertIn("| After work | 1–60 | 10.00 | 800.00 | — | 0.00 | 0.00 |", text)
+
     def test_pools_bracketing_runs_and_compares_durations(self):
         result = report.summarize(run_fixture())["work"]
         self.assertEqual(result["cpu"]["native"]["median_ms"], 11)
