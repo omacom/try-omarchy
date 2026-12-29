@@ -353,11 +353,23 @@ final class LockdownPreferencesTests: XCTestCase {
             XCTFail("world-readable workspace settings.json must fail closed")
         }
 
-        // Non-private workspace directory permissions also fail closed.
+        // Non-private workspace directory permissions also fail closed, and saving
+        // in the full app fails instead of falling back to legacy UserDefaults.
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
         if case .invalid = store.loadResult() {} else {
             XCTFail("non-private marked workspace directory must fail closed")
+        }
+        let legacyDefaults = makeIsolatedDefaults()
+        let fullAppSettings = LauncherSettingsFile.vmSettings(
+            legacy: legacyDefaults, legacyIsWritable: true, adoptsLegacy: { true }
+        ) { dir }
+        let fullAppStore = LockdownPreferenceStore(storage: fullAppSettings)
+        let saveError = fullAppStore.save(LockdownPreferences(isEnabled: false, networkMode: .offline))
+        XCTAssertNotNil(saveError)
+        XCTAssertNil(legacyDefaults.data(forKey: LockdownPreferenceStore.key))
+        if case .invalid = fullAppStore.loadResult() {} else {
+            XCTFail("failed save on non-private workspace must leave Lockdown invalid")
         }
     }
 

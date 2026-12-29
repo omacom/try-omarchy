@@ -171,6 +171,10 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
 
     private func update(key: String, value: Any) throws {
         guard let folder = readyFolder(creating: true) else {
+            if let reason = untrustedReason {
+                fputs("[settings] \(key) was not saved: \(reason)\n", stderr)
+                throw HelperError.io(reason)
+            }
             guard let legacy, legacyIsWritable, adoptsLegacy() else {
                 fputs("[settings] The settings folder is unavailable; \(key) was not saved.\n", stderr)
                 throw HelperError.io("The settings folder is unavailable.")
