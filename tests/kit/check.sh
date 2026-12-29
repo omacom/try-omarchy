@@ -71,8 +71,8 @@ cmp -s "$resources/kit.json" "$output/TryOmarchyKit.json" || fail "TryOmarchyKit
 # service. The daemon pins the runtime beside it.
 [[ ! -e $contents/Library && -z $(find "$kit" -path '*LaunchDaemons*' -print -quit) ]] ||
   fail "the kit registers a launch daemon of its own"
-[[ $(ls "$contents/MacOS" | tr '\n' ' ') == 'omarchy-network-daemon omarchy-vm-helper ' ]] ||
-  fail "the kit's MacOS folder holds more than the helper and the networking daemon"
+[[ $(ls "$contents/MacOS" | tr '\n' ' ') == 'omarchy-network-daemon omarchy-usb-daemon omarchy-vm-helper ' ]] ||
+  fail "the kit's MacOS folder holds more than the helper and its daemons"
 [[ ! -e $contents/Frameworks ]] || fail "the kit carries frameworks; its embedding app owns updates"
 job="$resources/network/launchd.plist"
 service=$(/usr/bin/plutil -extract Label raw -o - "$job" 2>/dev/null) || fail "the kit has no networking job"
@@ -84,6 +84,17 @@ assert job["MachServices"] == {job["Label"]: True} and job["BundleProgram"] == "
 grep -aq "$service" "$resources/network/omarchy-network-client" &&
   ! grep -aq 'dev[.]tryomarchy[.]network' "$resources/network/omarchy-network-client" ||
   fail "the kit's networking client does not ask for the kit's service"
+
+usb_job="$resources/usb/launchd.plist"
+usb_service=$(/usr/bin/plutil -extract Label raw -o - "$usb_job" 2>/dev/null) || fail "the kit has no USB job"
+[[ $usb_service == dev.tryomarchy.kit.usb ]] || fail "the kit's USB service is $usb_service"
+python3 -I -c 'import plistlib, sys; job = plistlib.load(open(sys.argv[1], "rb"))
+assert job["MachServices"] == {job["Label"]: True} and job["BundleProgram"] == "Contents/MacOS/omarchy-usb-daemon"' "$usb_job" ||
+  fail "the kit's USB job does not name its service and daemon"
+[[ $("$contents/MacOS/omarchy-usb-daemon" check) == "$usb_service" ]] || fail "the kit's USB daemon rejects its runtime"
+grep -aq "$usb_service" "$resources/usb/omarchy-usb-client" &&
+  ! grep -aq 'dev[.]tryomarchy[.]usb' "$resources/usb/omarchy-usb-client" ||
+  fail "the kit's USB client does not ask for the kit's service"
 
 for file in runtime/bin/"Try Omarchy" runtime/bin/zstd scripts/run-qemu-gpu.sh firmware/edk2-aarch64-code.fd \
   guest/factory.json guest/download.json guest/packages.txt guest/SHA256SUMS TryOmarchy.icns; do

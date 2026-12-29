@@ -1,0 +1,317 @@
+#ifndef OMARCHY_USB_SAFETY_H
+#define OMARCHY_USB_SAFETY_H
+
+#include <CommonCrypto/CommonDigest.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef USB_SAFETY_NO_FRAMEWORKS
+#include <CoreFoundation/CoreFoundation.h>
+#include <DiskArbitration/DiskArbitration.h>
+#include <IOKit/IOBSD.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/storage/IOMedia.h>
+#include <dispatch/dispatch.h>
+#include <sys/mount.h>
+#endif
+
+enum {
+    USB_SAFETY_OK = 0,
+    USB_SAFETY_HUB = 1,
+    USB_SAFETY_BUILT_IN = 2,
+    USB_SAFETY_NON_REMOVABLE = 3,
+    USB_SAFETY_BOOT_DISK = 4,
+    USB_SAFETY_VM_DISK = 5,
+};
+
+enum {
+    USB_UNMOUNT_OK = 0,
+    USB_UNMOUNT_BUSY = 1,
+    USB_UNMOUNT_ERROR = 2,
+};
+
+static inline bool usb_matches_payload(const char *resources, const char *name, const char *expected) {
+    if (!resources || !name || !expected || strlen(expected) != 64) return false;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/usb/%s", resources, name) >= (int)sizeof(path)) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    unsigned char buffer[16384], digest[CC_SHA256_DIGEST_LENGTH];
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) > 0) CC_SHA256_Update(&hash, buffer, (CC_LONG)count);
+    bool valid = !ferror(file);
+    fclose(file);
+    CC_SHA256_Final(digest, &hash);
+    char hex[65];
+    for (size_t i = 0; i < sizeof(digest); ++i) sprintf(hex + 2 * i, "%02x", digest[i]);
+    return valid && !strcmp(hex, expected);
+}
+
+static inline bool usb_location_decode(uint32_t location, uint8_t *bus, uint8_t ports[6], size_t *port_count) {
+    if (location == 0) return false;
+    uint8_t b = (uint8_t)((location >> 24) & 0xFF);
+    size_t count = 0;
+    bool saw_zero = false;
+    for (int shift = 20; shift >= 0; shift -= 4) {
+        uint8_t nibble = (uint8_t)((location >> shift) & 0xF);
+        if (nibble == 0) {
+            saw_zero = true;
+        } else {
+            if (saw_zero) return false;
+            ports[count++] = nibble;
+        }
+    }
+    if (count == 0) return false;
+    if (bus) *bus = b;
+    if (port_count) *port_count = count;
+    return true;
+}
+
+static inline bool usb_validate_device_ids(uint32_t vid, uint32_t pid, uint32_t location) {
+    if (vid > 0xFFFF || pid > 0xFFFF) return false;
+    uint8_t bus = 0, ports[6] = {0};
+    size_t count = 0;
+    return usb_location_decode(location, &bus, ports, &count);
+}
+
+static inline int usb_safety_check_properties(
+    int device_class,
+    bool built_in,
+    bool non_removable,
+    uint32_t location,
+    uint32_t boot_disk_location,
+    uint32_t vm_disk_location
+) {
+    if (device_class == 9) return USB_SAFETY_HUB;
+    if (built_in) return USB_SAFETY_BUILT_IN;
+    if (non_removable) return USB_SAFETY_NON_REMOVABLE;
+    if (boot_disk_location != 0 && location == boot_disk_location) return USB_SAFETY_BOOT_DISK;
+    if (vm_disk_location != 0 && location == vm_disk_location) return USB_SAFETY_VM_DISK;
+    return USB_SAFETY_OK;
+}
+
+static inline const char *usb_safety_reason(int code) {
+    switch (code) {
+    case USB_SAFETY_HUB: return "USB hubs cannot be passed through to Omarchy.";
+    case USB_SAFETY_BUILT_IN: return "Built-in Mac devices cannot be passed through to Omarchy.";
+    case USB_SAFETY_NON_REMOVABLE: return "Non-removable Mac devices cannot be passed through to Omarchy.";
+    case USB_SAFETY_BOOT_DISK: return "The disk holding macOS cannot be passed through to Omarchy.";
+    case USB_SAFETY_VM_DISK: return "The disk holding this Omarchy VM cannot be passed through to Omarchy.";
+    default: return "This USB device cannot be passed through to Omarchy.";
+    }
+}
+
+#ifndef USB_SAFETY_NO_FRAMEWORKS
+
+static inline bool usb_cf_uint32(CFDictionaryRef dict, CFStringRef key, uint32_t *out) {
+    CFTypeRef value = CFDictionaryGetValue(dict, key);
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return false;
+    int64_t num = 0;
+    if (!CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num)) return false;
+    if (num < 0 || num > (int64_t)UINT32_MAX) return false;
+    *out = (uint32_t)num;
+    return true;
+}
+
+static inline bool usb_cf_truthy(CFDictionaryRef dict, CFStringRef key) {
+    CFTypeRef value = CFDictionaryGetValue(dict, key);
+    if (!value) return false;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)value);
+    if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+        int64_t num = 0;
+        return CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num) && num != 0;
+    }
+    if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        return CFStringCompare((CFStringRef)value, CFSTR("yes"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    }
+    return false;
+}
+
+static inline uint32_t usb_iokit_ancestor_location(io_registry_entry_t entry) {
+    io_registry_entry_t current = entry;
+    IOObjectRetain(current);
+    uint32_t result = 0;
+    for (int depth = 0; depth < 64 && current != IO_OBJECT_NULL; ++depth) {
+        if (IOObjectConformsTo(current, "IOUSBHostDevice")) {
+            CFTypeRef prop = IORegistryEntryCreateCFProperty(current, CFSTR("locationID"), kCFAllocatorDefault, 0);
+            if (prop && CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                int64_t num = 0;
+                if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &num) && num > 0 && num <= (int64_t)UINT32_MAX) {
+                    result = (uint32_t)num;
+                }
+            }
+            if (prop) CFRelease(prop);
+            IOObjectRelease(current);
+            return result;
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        kern_return_t kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        IOObjectRelease(current);
+        if (kr != KERN_SUCCESS) break;
+        current = parent;
+    }
+    return 0;
+}
+
+static inline uint32_t usb_iokit_backing_location_for_path(const char *path) {
+    if (!path || !*path) return 0;
+    struct statfs fs;
+    if (statfs(path, &fs) != 0) return 0;
+    const char *bsd = fs.f_mntfromname;
+    if (strncmp(bsd, "/dev/", 5) == 0) bsd += 5;
+    if (!*bsd) return 0;
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    if (!session) return 0;
+    DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd);
+    uint32_t location = 0;
+    if (disk) {
+        io_service_t media = DADiskCopyIOMedia(disk);
+        if (media != IO_OBJECT_NULL) {
+            location = usb_iokit_ancestor_location(media);
+            IOObjectRelease(media);
+        }
+        CFRelease(disk);
+    }
+    CFRelease(session);
+    return location;
+}
+
+static inline bool usb_iokit_inspect_location(
+    uint32_t location,
+    uint16_t vid,
+    uint16_t pid,
+    int *out_class,
+    bool *out_built_in,
+    bool *out_non_removable
+) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOUSBHostDevice");
+    if (!matching) return false;
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) != KERN_SUCCESS) return false;
+    bool found = false;
+    io_service_t service = IO_OBJECT_NULL;
+    while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            uint32_t dev_loc = 0, dev_vid = 0, dev_pid = 0, dev_class = 0;
+            if (usb_cf_uint32(props, CFSTR("locationID"), &dev_loc) &&
+                usb_cf_uint32(props, CFSTR("idVendor"), &dev_vid) &&
+                usb_cf_uint32(props, CFSTR("idProduct"), &dev_pid) &&
+                dev_loc == location && dev_vid == vid && dev_pid == pid) {
+                (void)usb_cf_uint32(props, CFSTR("bDeviceClass"), &dev_class);
+                if (out_class) *out_class = (int)dev_class;
+                if (out_built_in) *out_built_in = usb_cf_truthy(props, CFSTR("Built-In")) ||
+                    usb_cf_truthy(props, CFSTR("BuiltIn"));
+                if (out_non_removable) *out_non_removable = usb_cf_truthy(props, CFSTR("NonRemovable")) ||
+                    usb_cf_truthy(props, CFSTR("kUSBDevicePropertyNonRemovable"));
+                found = true;
+            }
+            CFRelease(props);
+        }
+        IOObjectRelease(service);
+        if (found) break;
+    }
+    IOObjectRelease(iterator);
+    return found;
+}
+
+struct usb_unmount_ctx {
+    dispatch_semaphore_t sem;
+    int result;
+    char volume[128];
+};
+
+static inline void usb_unmount_callback(DADiskRef disk, DADissenterRef dissenter, void *context) {
+    struct usb_unmount_ctx *ctx = (struct usb_unmount_ctx *)context;
+    if (!dissenter) {
+        ctx->result = USB_UNMOUNT_OK;
+    } else {
+        DAReturn status = DADissenterGetStatus(dissenter);
+        ctx->result = (status == kDAReturnBusy || status == kDAReturnExclusiveAccess)
+            ? USB_UNMOUNT_BUSY : USB_UNMOUNT_ERROR;
+        if (disk && ctx->volume[0] == '\0') {
+            CFDictionaryRef desc = DADiskCopyDescription(disk);
+            if (desc) {
+                CFStringRef name = (CFStringRef)CFDictionaryGetValue(desc, kDADiskDescriptionVolumeNameKey);
+                if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
+                    CFStringGetCString(name, ctx->volume, sizeof(ctx->volume), kCFStringEncodingUTF8);
+                }
+                CFRelease(desc);
+            }
+        }
+    }
+    dispatch_semaphore_signal(ctx->sem);
+}
+
+static inline int usb_unmount_device_volumes(uint32_t location, char *errbuf, size_t errlen) {
+    if (errbuf && errlen > 0) errbuf[0] = '\0';
+    CFMutableDictionaryRef matching = IOServiceMatching("IOMedia");
+    if (!matching) return USB_UNMOUNT_OK;
+    CFDictionarySetValue(matching, CFSTR(kIOMediaWholeKey), kCFBooleanTrue);
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) != KERN_SUCCESS) return USB_UNMOUNT_OK;
+
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    dispatch_queue_t queue = dispatch_queue_create("dev.tryomarchy.usb.unmount", DISPATCH_QUEUE_SERIAL);
+    if (!session || !queue) {
+        if (session) CFRelease(session);
+        IOObjectRelease(iterator);
+        return USB_UNMOUNT_ERROR;
+    }
+    DASessionSetDispatchQueue(session, queue);
+
+    int overall = USB_UNMOUNT_OK;
+    io_service_t media = IO_OBJECT_NULL;
+    while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        if (usb_iokit_ancestor_location(media) == location) {
+            CFTypeRef bsd_ref = IORegistryEntryCreateCFProperty(media, CFSTR(kIOBSDNameKey), kCFAllocatorDefault, 0);
+            if (bsd_ref && CFGetTypeID(bsd_ref) == CFStringGetTypeID()) {
+                char bsd[64] = {0};
+                if (CFStringGetCString((CFStringRef)bsd_ref, bsd, sizeof(bsd), kCFStringEncodingUTF8) && bsd[0]) {
+                    DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd);
+                    if (disk) {
+                        struct usb_unmount_ctx ctx;
+                        memset(&ctx, 0, sizeof(ctx));
+                        ctx.sem = dispatch_semaphore_create(0);
+                        ctx.result = USB_UNMOUNT_ERROR;
+                        // Unmount whole disk without Eject so macOS does not send SCSI STOP.
+                        DADiskUnmount(disk, kDADiskUnmountOptionWhole, usb_unmount_callback, &ctx);
+                        if (dispatch_semaphore_wait(ctx.sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+                            overall = USB_UNMOUNT_BUSY;
+                            if (errbuf && errlen > 0) {
+                                snprintf(errbuf, errlen, "Timed out unmounting %s on macOS. Close apps using the drive and try again.", bsd);
+                            }
+                        } else if (ctx.result != USB_UNMOUNT_OK) {
+                            overall = ctx.result;
+                            if (errbuf && errlen > 0) {
+                                if (ctx.volume[0]) {
+                                    snprintf(errbuf, errlen, "Close files or apps using \"%s\" on your Mac, then try again.", ctx.volume);
+                                } else {
+                                    snprintf(errbuf, errlen, "Close files or apps using this drive on your Mac, then try again.");
+                                }
+                            }
+                        }
+                        CFRelease(disk);
+                    }
+                }
+            }
+            if (bsd_ref) CFRelease(bsd_ref);
+        }
+        IOObjectRelease(media);
+        if (overall != USB_UNMOUNT_OK) break;
+    }
+
+    DASessionSetDispatchQueue(session, NULL);
+    CFRelease(session);
+    IOObjectRelease(iterator);
+    return overall;
+}
+
+#endif
+#endif

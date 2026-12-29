@@ -1,3 +1,4 @@
+bin/omarchy-usb-server
 bin/qemu-system-aarch64
 bin/zstd
 lib/libEGL.dylib
@@ -13,5 +14,6 @@ lib/libpcre2-8.0.dylib
 lib/libpixman-1.0.dylib
 lib/libslirp.0.dylib
 lib/libusb-1.0.0.dylib
+lib/libusbredirparser.1.dylib
 lib/libvirglrenderer.1.dylib
 lib/libzstd.1.dylib

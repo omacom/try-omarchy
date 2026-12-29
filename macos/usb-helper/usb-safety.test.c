@@ -1,0 +1,67 @@
+#define USB_SAFETY_NO_FRAMEWORKS 1
+#include "usb-safety.h"
+#include <assert.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void sha256_hex(const char *data, size_t len, char out[65]) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data, (CC_LONG)len, digest);
+    for (size_t i = 0; i < sizeof(digest); ++i) sprintf(out + 2 * i, "%02x", digest[i]);
+}
+
+int main(void) {
+    uint8_t bus = 99;
+    uint8_t ports[6] = {0};
+    size_t count = 0;
+
+    assert(usb_location_decode(0x01100000, &bus, ports, &count));
+    assert(bus == 1 && count == 1 && ports[0] == 1);
+
+    assert(usb_location_decode(0x00240000, &bus, ports, &count));
+    assert(bus == 0 && count == 2 && ports[0] == 2 && ports[1] == 4);
+
+    assert(usb_location_decode(0x02123456, &bus, ports, &count));
+    assert(bus == 2 && count == 6 && ports[0] == 1 && ports[5] == 6);
+
+    assert(!usb_location_decode(0x00000000, &bus, ports, &count));
+    assert(!usb_location_decode(0x01000000, &bus, ports, &count));
+    assert(!usb_location_decode(0x01100001, &bus, ports, &count));
+    assert(!usb_location_decode(0x01020000, &bus, ports, &count));
+
+    assert(usb_validate_device_ids(0x0bda, 0x2838, 0x01100000));
+    assert(!usb_validate_device_ids(0x10000, 0x2838, 0x01100000));
+    assert(!usb_validate_device_ids(0x0bda, 0x10000, 0x01100000));
+    assert(!usb_validate_device_ids(0x0bda, 0x2838, 0x01000000));
+
+    assert(usb_safety_check_properties(0, false, false, 0x01100000, 0x02100000, 0x03100000) == USB_SAFETY_OK);
+    assert(usb_safety_check_properties(9, false, false, 0x01100000, 0, 0) == USB_SAFETY_HUB);
+    assert(usb_safety_check_properties(0, true, false, 0x01100000, 0, 0) == USB_SAFETY_BUILT_IN);
+    assert(usb_safety_check_properties(0, false, true, 0x01100000, 0, 0) == USB_SAFETY_NON_REMOVABLE);
+    assert(usb_safety_check_properties(0, false, false, 0x02100000, 0x02100000, 0) == USB_SAFETY_BOOT_DISK);
+    assert(usb_safety_check_properties(0, false, false, 0x03100000, 0, 0x03100000) == USB_SAFETY_VM_DISK);
+
+    char dir[] = "/private/tmp/omarchy-usb-safety.XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char usbdir[PATH_MAX], payload[PATH_MAX];
+    snprintf(usbdir, sizeof(usbdir), "%s/usb", dir);
+    assert(mkdir(usbdir, 0700) == 0);
+    snprintf(payload, sizeof(payload), "%s/omarchy-usb-server", usbdir);
+    FILE *f = fopen(payload, "wb");
+    assert(f != NULL);
+    const char *body = "test-usb-server-binary";
+    assert(fwrite(body, 1, strlen(body), f) == strlen(body));
+    fclose(f);
+
+    char digest[65];
+    sha256_hex(body, strlen(body), digest);
+    assert(usb_matches_payload(dir, "omarchy-usb-server", digest));
+    digest[0] = (digest[0] == 'a') ? 'b' : 'a';
+    assert(!usb_matches_payload(dir, "omarchy-usb-server", digest));
+    assert(!usb_matches_payload(dir, "missing", digest));
+
+    unlink(payload);
+    rmdir(usbdir);
+    rmdir(dir);
+    return 0;
+}

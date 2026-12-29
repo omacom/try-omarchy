@@ -1,0 +1,220 @@
+#define USB_SAFETY_NO_FRAMEWORKS 1
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <xpc/xpc.h>
+
+#ifndef USB_SERVICE_NAME
+#define USB_SERVICE_NAME "dev.tryomarchy.usb"
+#endif
+#include "usb-safety.h"
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_stop(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static int connect_qemu_socket(const char *path, pid_t expected_qemu_pid) {
+    if (!path || strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    pid_t peer_pid = 0;
+    socklen_t len = sizeof(peer_pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer_pid, &len) != 0 || peer_pid != expected_qemu_pid) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int run_check(const char *resources_arg) {
+    xpc_connection_t connection = xpc_connection_create_mach_service(
+        USB_SERVICE_NAME, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    xpc_connection_set_event_handler(connection, ^(xpc_object_t event) { (void)event; });
+    xpc_connection_resume(connection);
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(request, "operation", "ping");
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int result = 1;
+    xpc_connection_send_message_with_reply(connection, request, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
+        if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_connection_get_euid(connection) == 0) {
+            const char *error = xpc_dictionary_get_string(reply, "error");
+            if (error) {
+                fprintf(stderr, "%s\n", error);
+            } else {
+                const char *location = xpc_dictionary_get_string(reply, "resources");
+                char actual[PATH_MAX], expected[PATH_MAX];
+                if (location && realpath(location, actual) && realpath(resources_arg, expected) &&
+                    !strcmp(actual, expected) &&
+                    usb_matches_payload(expected, "omarchy-usb-server", xpc_dictionary_get_string(reply, "server_sha256"))) {
+                    result = 0;
+                } else {
+                    fprintf(stderr, "The approved USB helper belongs to another app copy or an older build. Use Set Up / Repair USB Helper from this app.\n");
+                }
+            }
+        } else {
+            fprintf(stderr, "USB helper is unavailable or this app build is not authorized. Use Set Up USB Helper in the launcher.\n");
+        }
+        dispatch_semaphore_signal(done);
+    });
+    xpc_release(request);
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+        fprintf(stderr, "USB helper did not respond.\n");
+        xpc_connection_cancel(connection);
+        xpc_release(connection);
+        return 1;
+    }
+    xpc_connection_cancel(connection);
+    xpc_release(connection);
+    return result;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "check") == 0) {
+        return run_check(argv[2]);
+    }
+    if (argc == 2 && strcmp(argv[1], "ping") == 0) {
+        xpc_connection_t connection = xpc_connection_create_mach_service(
+            USB_SERVICE_NAME, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+        xpc_connection_set_event_handler(connection, ^(xpc_object_t event) { (void)event; });
+        xpc_connection_resume(connection);
+        xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(request, "operation", "ping");
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block int result = 1;
+        xpc_connection_send_message_with_reply(connection, request, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
+            if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_connection_get_euid(connection) == 0 &&
+                !xpc_dictionary_get_string(reply, "error")) result = 0;
+            dispatch_semaphore_signal(done);
+        });
+        xpc_release(request);
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) result = 1;
+        xpc_connection_cancel(connection);
+        xpc_release(connection);
+        return result;
+    }
+    if ((argc != 8 && argc != 9) || strcmp(argv[1], "run") != 0) return 64;
+
+    const char *socket_path = argv[2];
+    const char *vid_text = argv[3];
+    const char *pid_text = argv[4];
+    const char *loc_text = argv[5];
+    char *end = NULL;
+    long qemu_pid = strtol(argv[6], &end, 10);
+    if (!*argv[6] || *end || qemu_pid <= 1 || qemu_pid > INT_MAX) return 64;
+    const char *app_pid_text = argv[7];
+    const char *vm_root = argc == 9 ? argv[8] : "";
+
+    int qemu_fd = connect_qemu_socket(socket_path, (pid_t)qemu_pid);
+    if (qemu_fd < 0) {
+        fprintf(stderr, "Could not connect to the VM's USB redirection socket.\n");
+        return 1;
+    }
+    int status_pipe[2] = {-1, -1};
+    if (pipe(status_pipe) != 0) {
+        close(qemu_fd);
+        return 1;
+    }
+    fcntl(status_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_stop;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    xpc_connection_t connection = xpc_connection_create_mach_service(
+        USB_SERVICE_NAME, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+        if (xpc_get_type(event) == XPC_TYPE_ERROR) g_stop = 1;
+    });
+    xpc_connection_resume(connection);
+
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(request, "operation", "start");
+    xpc_dictionary_set_string(request, "version", "1");
+    xpc_dictionary_set_string(request, "vid", vid_text);
+    xpc_dictionary_set_string(request, "pid", pid_text);
+    xpc_dictionary_set_string(request, "location", loc_text);
+    xpc_dictionary_set_int64(request, "owner", getppid());
+    xpc_dictionary_set_int64(request, "qemu", qemu_pid);
+    xpc_dictionary_set_string(request, "app", app_pid_text);
+    if (*vm_root) xpc_dictionary_set_string(request, "vm_root", vm_root);
+    xpc_dictionary_set_fd(request, "socket", qemu_fd);
+    xpc_dictionary_set_fd(request, "status", status_pipe[1]);
+    close(qemu_fd);
+    close(status_pipe[1]);
+
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    __block int start_ok = 0;
+    xpc_connection_send_message_with_reply(connection, request, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
+        if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_connection_get_euid(connection) == 0) {
+            const char *error = xpc_dictionary_get_string(reply, "error");
+            if (error) fprintf(stderr, "%s\n", error);
+            else start_ok = 1;
+        } else {
+            fprintf(stderr, "USB helper is unavailable or not authorized. Approve it in System Settings → Login Items & Extensions.\n");
+        }
+        dispatch_semaphore_signal(started);
+    });
+    xpc_release(request);
+
+    if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0 || !start_ok) {
+        if (!start_ok) fprintf(stderr, "USB helper did not start the device session.\n");
+        close(status_pipe[0]);
+        xpc_connection_cancel(connection);
+        xpc_release(connection);
+        return 1;
+    }
+
+    char buf[512];
+    while (!g_stop) {
+        ssize_t n = read(status_pipe[0], buf, sizeof(buf));
+        if (n > 0) {
+            (void)fwrite(buf, 1, (size_t)n, stdout);
+            fflush(stdout);
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(status_pipe[0]);
+
+    xpc_object_t stop_req = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(stop_req, "operation", "stop");
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    xpc_connection_send_message_with_reply(connection, stop_req, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
+        (void)reply;
+        dispatch_semaphore_signal(stopped);
+    });
+    xpc_release(stop_req);
+    (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    xpc_connection_cancel(connection);
+    xpc_release(connection);
+    return 0;
+}

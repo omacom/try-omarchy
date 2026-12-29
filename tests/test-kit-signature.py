@@ -37,10 +37,16 @@ class KitSignatureTests(unittest.TestCase):
             '#include <stdio.h>\n#include <stdlib.h>\n'
             'int main(void) { puts(getenv("DAEMON_SERVICE") ? getenv("DAEMON_SERVICE") : "dev.tryomarchy.kit.network");'
             ' return 0; }\n')
+        (build / "usb_daemon.c").write_text(
+            '#include <stdio.h>\n#include <stdlib.h>\n'
+            'int main(void) { puts(getenv("USB_DAEMON_SERVICE") ? getenv("USB_DAEMON_SERVICE") : "dev.tryomarchy.kit.usb");'
+            ' return 0; }\n')
         subprocess.run(["cc", "-o", build / "tool", build / "tool.c"], check=True)
         subprocess.run(["cc", "-dynamiclib", "-o", build / "library.dylib", build / "library.c"], check=True)
         subprocess.run(["cc", "-o", build / "daemon", build / "daemon.c"], check=True)
+        subprocess.run(["cc", "-o", build / "usb_daemon", build / "usb_daemon.c"], check=True)
         cls.daemon = build / "daemon"
+        cls.usb_daemon = build / "usb_daemon"
         cls.tool = build / "tool"
         cls.library = build / "library.dylib"
 
@@ -55,7 +61,8 @@ class KitSignatureTests(unittest.TestCase):
         self.kit = self.work / "TryOmarchyKit.bundle"
         contents = self.kit / "Contents"
         runtime = contents / "Resources/runtime"
-        for directory in (contents / "MacOS", runtime / "bin", runtime / "lib", contents / "Resources/network"):
+        for directory in (contents / "MacOS", runtime / "bin", runtime / "lib",
+                          contents / "Resources/network", contents / "Resources/usb"):
             directory.mkdir(parents=True)
         (contents / "Info.plist").write_bytes(plistlib.dumps({
             "CFBundleExecutable": "omarchy-vm-helper", "CFBundlePackageType": "BNDL",
@@ -65,8 +72,11 @@ class KitSignatureTests(unittest.TestCase):
         shutil.copy2(self.tool, runtime / "bin/zstd")
         shutil.copy2(self.library, runtime / "lib/libfixture.dylib")
         shutil.copy2(self.daemon, contents / "MacOS/omarchy-network-daemon")
+        shutil.copy2(self.usb_daemon, contents / "MacOS/omarchy-usb-daemon")
         for name in ("socket_vmnet", "omarchy-network-supervisor", "omarchy-network-client"):
             shutil.copy2(self.tool, contents / "Resources/network" / name)
+        for name in ("omarchy-usb-server", "omarchy-usb-client"):
+            shutil.copy2(self.tool, contents / "Resources/usb" / name)
         (contents / "Resources/run-qemu-gpu.sh").write_text("#!/bin/sh\n")
         (runtime / "lib/libfixture.1.dylib").symlink_to("libfixture.dylib")
         self.layout = kit_signature.layout(self.kit)
@@ -112,7 +122,10 @@ class KitSignatureTests(unittest.TestCase):
             "Contents/Resources/network/omarchy-network-client",
             "Contents/Resources/network/omarchy-network-supervisor",
             "Contents/Resources/network/socket_vmnet",
+            "Contents/Resources/usb/omarchy-usb-client",
+            "Contents/Resources/usb/omarchy-usb-server",
             "Contents/MacOS/omarchy-network-daemon",
+            "Contents/MacOS/omarchy-usb-daemon",
             "Contents/Resources/runtime/bin/Try Omarchy",
             "Contents/MacOS/omarchy-vm-helper",
         ])
@@ -202,6 +215,7 @@ class KitSignatureTests(unittest.TestCase):
             "Contents/MacOS/omarchy-vm-helper is not notarized",
             "Contents/Resources/runtime/bin/Try Omarchy is not notarized",
             "Contents/MacOS/omarchy-network-daemon is not notarized",
+            "Contents/MacOS/omarchy-usb-daemon is not notarized",
             "TryOmarchyKit.bundle has no valid stapled ticket",
         ])
         os.environ["NOTARIZED"] = "1"

@@ -60,7 +60,7 @@ ditto "$app" "$kit"
 # The embedding app owns its updates, so the kit drops Sparkle; the helper
 # links it weakly.
 rm -rf "$contents/_CodeSignature" "$contents/Library" "$contents/MacOS/omarchy-network-daemon" \
-  "$contents/Frameworks"
+  "$contents/MacOS/omarchy-usb-daemon" "$contents/Frameworks"
 
 [[ -f $guest/download.json && ! -L $guest/download.json ]] ||
   fail "the app carries no factory download manifest; build it with --configuration production"
@@ -86,27 +86,38 @@ python3 "$repo_dir/scripts/kit_manifest.py" --root "$repo_dir" --app "$app" --ou
 team=()
 [[ ! $sign_identity =~ \(([A-Z0-9]+)\)$ ]] || team=(--team "${BASH_REMATCH[1]}")
 
-# The kit's own networking service, so an app that embeds it never shares the
-# full app's registration. The daemon pins the client and payloads it is
-# built with, so they are signed before it, and nobody re-signs them after.
+# The kit's own networking and USB services, so an app that embeds it never
+# shares the full app's registrations. Each daemon pins the client and payloads
+# it is built with, so they are signed before the daemons and never re-signed.
 network_service=dev.tryomarchy.kit.network
+usb_service=dev.tryomarchy.kit.usb
 network="$contents/Resources/network"
+usb="$contents/Resources/usb"
 network_daemon="$contents/MacOS/omarchy-network-daemon"
+usb_daemon="$contents/MacOS/omarchy-usb-daemon"
 network_build=$(mktemp -d /private/tmp/omarchy-kit-network.XXXXXX)
-trap 'rm -rf "$network_build"' EXIT
+usb_build=$(mktemp -d /private/tmp/omarchy-kit-usb.XXXXXX)
+trap 'rm -rf "$network_build" "$usb_build"' EXIT
 OMARCHY_NETWORK_SERVICE_NAME=$network_service bash "$macos_dir/network-helper/build.sh" "$network_build"
 install -m 0755 "$network_build/omarchy-network-client" "$network/omarchy-network-client"
+OMARCHY_USB_SERVICE_NAME=$usb_service bash "$macos_dir/usb-helper/build-client.sh" "$usb_build"
+install -m 0755 "$usb_build/omarchy-usb-client" "$usb/omarchy-usb-client"
 python3 "$repo_dir/scripts/kit_signature.py" sign --pinned --identity "$sign_identity" "$kit"
 OMARCHY_NETWORK_SERVICE_NAME=$network_service \
   bash "$macos_dir/network-helper/build-daemon.sh" "$network_daemon" "$contents/Resources"
+OMARCHY_USB_SERVICE_NAME=$usb_service \
+  bash "$macos_dir/usb-helper/build-daemon.sh" "$usb_daemon" "$contents/Resources"
 python3 - "$macos_dir/network-helper/dev.tryomarchy.network.plist" "$network/launchd.plist" \
-  "$network_service" "${network_daemon#"$kit/"}" <<'PYTHON'
+  "$network_service" "${network_daemon#"$kit/"}" \
+  "$macos_dir/usb-helper/dev.tryomarchy.usb.plist" "$usb/launchd.plist" \
+  "$usb_service" "${usb_daemon#"$kit/"}" <<'PYTHON'
 import plistlib, sys
 from pathlib import Path
-source, destination, service, program = sys.argv[1:]
-value = plistlib.loads(Path(source).read_bytes())
-value.update(Label=service, MachServices={service: True}, BundleProgram=program)
-Path(destination).write_bytes(plistlib.dumps(value))
+for i in (1, 5):
+    source, destination, service, program = sys.argv[i:i + 4]
+    value = plistlib.loads(Path(source).read_bytes())
+    value.update(Label=service, MachServices={service: True}, BundleProgram=program)
+    Path(destination).write_bytes(plistlib.dumps(value))
 PYTHON
 
 python3 "$repo_dir/scripts/kit_signature.py" sign --identity "$sign_identity" "$kit"

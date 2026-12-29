@@ -20,8 +20,8 @@ code.
   QEMU's `pc-bios/edk2-licenses.txt`, bundled beside the firmware as
   `Contents/Resources/firmware/edk2-licenses.txt`. It is extracted unchanged
   from the pinned QEMU source archive.
-- **ANGLE, VirGLRenderer, libepoxy, SDL, libslirp, GLib, Pixman, and other QEMU
-  dependencies** — retain their respective upstream licenses.
+- **ANGLE, VirGLRenderer, libepoxy, SDL, libslirp, libusb, usbredir, GLib, Pixman, and other QEMU
+  dependencies** — retain their respective upstream licenses (`usbredir` is LGPL-2.1-or-later).
 - **OmacVM** — MIT, Copyright (c) 2026 Gilles Goetsch,
   [github.com/gillesgoetsch/OmacVM](https://github.com/gillesgoetsch/OmacVM).
   The QEMU patches `qemu-hda-no-catch-up`, `qemu-sdl-audio-capture-thread`,
