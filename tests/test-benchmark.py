@@ -31,6 +31,35 @@ class WorkerTests(unittest.TestCase):
         subprocess.run([sys.executable, vm.HERE / "run.py", "--help"], check=True, stdout=subprocess.PIPE)
         compile((vm.HERE / "guest.py").read_text(), "guest.py", "exec")
 
+    @unittest.skipUnless((platform.system(), platform.machine()) == ("Darwin", "arm64"), "Mac VM harness")
+    def test_prepare_creates_private_state_and_refuses_reuse(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            work = root / "new vm"
+            commands = {
+                "docker": "exit 0",
+                "ssh-keygen": 'touch "$9.pub"',
+                "Contents/MacOS/omarchy-vm-helper": "exit 1",
+                "Contents/Resources/scripts/run-qemu-gpu.sh": """
+test "$OMARCHY_QEMU_GPU_DRY_RUN" = 1 || exit 1
+mkdir -p "$OMARCHY_QEMU_GPU_STATE_ROOT/shell"
+touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
+""",
+            }
+            for name, body in commands.items():
+                command = root / name
+                command.parent.mkdir(parents=True, exist_ok=True)
+                command.write_text("#!/bin/sh\n" + body + "\n")
+                command.chmod(0o700)
+            args = [ROOT / "tests/e2e/run.sh", "--app", root, "--out", root / "logs", "--prepare-in", work]
+            env = dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"])
+            subprocess.run(args, env=env, capture_output=True, check=True)
+            self.assertEqual(work.stat().st_mode & 0o777, 0o700)
+            disk = work / "state/shell/disk.img"
+            disk.write_text("existing")
+            self.assertNotEqual(subprocess.run(args, env=env, capture_output=True).returncode, 0)
+            self.assertEqual(disk.read_text(), "existing")
+
     @unittest.skipUnless(platform.machine() in ("arm64", "aarch64"), "the CPU kernel uses AArch64")
     def test_workloads(self):
         expected = {
@@ -136,7 +165,11 @@ def trial(ms):
 
 
 def run_fixture():
-    run = {"trials": 3}
+    run = {
+        "format": 1, "trials": 3, "workload_sha256": "a" * 64, "factory_sha256": "b" * 64,
+        "app": "dev", "boot_seconds": 9, "fullscreen": False, "idle_seconds": 5, "settle_seconds": 10,
+        "host": {"cpus": 8, "chip": "Test", "macos": "15", "memory_mib": 16384, "compiler": "clang"},
+    }
     for key, times in (("before", [8, 10, 60]), ("after", [9, 12, 100]), ("try", [21, 22, 23])):
         run[key] = {}
         for case in measure.CASES:
@@ -145,8 +178,24 @@ def run_fixture():
             trials = [trial(ms) for ms in times]
             if case in measure.GRAPHICS:
                 for t in trials:
-                    t["frames_ns"] = [1000] * 110 + [9000] * 10
+                    interval, remainder = divmod(t["wall_ns"], 120)
+                    t["frames_ns"] = [interval] * 119 + [interval + remainder]
             run[key][case] = {"detail": "GPU", "trials": trials}
+    return run
+
+
+def complete_run():
+    run = run_fixture()
+    interval = {
+        "seconds": 1, "system_cpu_percent": 7, "system_gpu_percent": None,
+        "cpu_ms": 100, "gpu_ms": None, "footprint_mib_by_process": {"qemu": 800},
+        "cpu_seconds_by_process": {"qemu": 0.1}, "interrupt_wakeups": 8, "package_idle_wakeups": 2,
+        "pageins": 1, "disk_read_bytes": 4, "disk_written_bytes": 3,
+    }
+    for window in ("mac_idle", "mac_after", "try_idle", "try_after"):
+        run[window] = {"intervals": [interval] * run["idle_seconds"], "mac_locked": False}
+        if window.startswith("try"):
+            run[window].update(guest_start=DESKTOP, guest_end=dict(DESKTOP, ticks=[11, 0, 2, 97, 0, 0, 0, 0]))
     return run
 
 
@@ -160,7 +209,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["cpu"]["throughput_percent_of_native"], 50)
         self.assertAlmostEqual(result["cpu"]["drift_percent"], 20)
         self.assertEqual(result["shared"], result["files"])
-        self.assertEqual(result["draw"]["native"]["frame_p95_ms"], 0.009)
+        self.assertEqual(result["draw"]["native"]["frame_p95_ms"], 0.833333)
         self.assertIsNone(result["cpu"]["native"]["host_gpu_ms"])
         json.dumps(result, allow_nan=False)
 
@@ -177,15 +226,50 @@ class ReportTests(unittest.TestCase):
     def test_native_report_can_stand_alone(self):
         run = run_fixture()
         del run["try"], run["after"]
-        run.update(host={"cpus": 8, "chip": "Test", "macos": "15", "memory_mib": 16384},
-                   idle_seconds=5, mac_idle={"intervals": [{"seconds": 1, "system_cpu_percent": 7,
-                                                           "system_gpu_percent": None}]})
+        run["mac_idle"] = {"intervals": [{"seconds": 1, "system_cpu_percent": 7, "system_gpu_percent": None}] * 5}
         run["summary"] = report.summarize(run)
         text = report.markdown(run)
         self.assertIn("Short run", text)
         self.assertIn("7.00%", text)
         self.assertNotIn("Extra time", text)
         self.assertNotIn("shared", run["summary"]["work"])
+
+    def test_compare_reports_separates_native_and_try_changes(self):
+        baseline = complete_run()
+        baseline["summary"] = report.summarize(baseline)
+        self.assertIn("Native medians shifted", report.markdown(baseline))
+        current = deepcopy(baseline)
+        current["fullscreen"] = True
+        for sample in current["try"]["cpu"]["trials"]:
+            sample["wall_ns"] //= 2
+        with tempfile.TemporaryDirectory() as scratch:
+            paths = [Path(scratch) / name for name in ("before.json", "after.json")]
+            for path, run in zip(paths, (baseline, current)):
+                path.write_text(json.dumps(run))
+            text = subprocess.check_output([sys.executable, vm.HERE / "run.py", "--compare", *paths], text=True)
+            self.assertIn("Conditions changed", text)
+            self.assertIn("| +0.0% | -50.0% | 2.00× | 1.00× |", text)
+        current["workload_sha256"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "sources differ"):
+            report.compare(baseline, current)
+
+    def test_compare_refuses_corrupt_samples(self):
+        baseline = complete_run()
+        current = deepcopy(baseline)
+        current["try_idle"]["intervals"].pop()
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            report.compare(baseline, current)
+        for value in (0, -1, float("nan"), True):
+            current = deepcopy(baseline)
+            current["try"]["cpu"]["trials"][0]["wall_ns"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Invalid"):
+                report.compare(baseline, current)
+        current = deepcopy(baseline)
+        for phase in ("before", "after", "try"):
+            for sample in current[phase]["cpu"]["trials"]:
+                sample["check"] += 1
+        with self.assertRaisesRegex(ValueError, "different results"):
+            report.compare(baseline, current)
 
     def test_idle_uses_deltas_and_keeps_guest_and_host_separate(self):
         process = {"identity": 7, "cpu_seconds": 1, "reaped_cpu_seconds": 2, "physical_footprint_mib": 500,

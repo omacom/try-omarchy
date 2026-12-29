@@ -3,7 +3,7 @@
 import math
 from statistics import mean, median
 
-from measure import CASES, GRAPHICS
+from measure import CASES, GRAPHICS, validate_trial
 
 LABELS = {
     "cpu": "200M integer iterations",
@@ -94,6 +94,9 @@ def summarize(run):
     result = {"idle": {}, "work": {}}
     for key in ("mac_idle", "try_idle", "try_after", "mac_after"):
         if key in run:
+            samples = run[key]["intervals"]
+            if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
+                raise ValueError(f"Incomplete {key} sample")
             result["idle"][key] = idle_summary(run[key])
     for case in CASES:
         if case == "shared" and "try" not in run:
@@ -103,7 +106,7 @@ def summarize(run):
         if "try" in run:
             phases.extend([run["after"][native]["trials"], run["try"][case]["trials"]])
         if (any(len(phase) != run["trials"] for phase in phases) or
-                len({trial["check"] for phase in phases for trial in phase}) != 1):
+                len({validate_trial(case, trial)["check"] for phase in phases for trial in phase}) != 1):
             raise ValueError(f"{case} did not complete identical work")
         if "try" not in run:
             entry = {"native": distribution(phases[0])}
@@ -130,6 +133,15 @@ def number(value):
     if value is not None and 0 < value < 0.01:
         return "<0.01"
     return "—" if value is None else f"{value:.2f}"
+
+
+def drift_warning(work):
+    drift = [f'{LABELS[k]} ({v["before_ms"]:.2f} → {v["after_ms"]:.2f} ms)'
+             for k, v in work.items() if abs(v["drift_percent"]) > 10]
+    if not drift:
+        return None
+    return ("Native medians shifted by over 10% for " + ", ".join(drift) +
+            ". Repeat these cases before relying on the ratios.")
 
 
 def markdown(run):
@@ -186,20 +198,26 @@ def markdown(run):
         lines.append(f'| {label} | {number(cpu)} | {number(start["footprint_mib_by_process"].get(name))} |')
     lines += [
         "", "## Time for equal work", "",
-        "Medians pool both native runs with Try stopped. Drift compares the second native median with the first. "
-        "Positive extra time means Try took longer. CPU columns show median Mac CPU time consumed per trial.", "",
-        "| Work | macOS ms | Try ms | Ratio | Extra time | Native drift | Mac CPU ms | Try CPU ms |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "Ratios use median times. The native results pool both runs with Try stopped. Drift compares the second native median with the first. "
+        "Positive extra time means Try took longer.", "",
+        "| Work | macOS p50 / p95 ms | Try p50 / p95 ms | Ratio | Extra time | Native drift |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, entry in work.items():
         n, t = entry["native"], entry["try"]
-        lines.append(f'| {LABELS[key]} | {n["median_ms"]:.2f} | {t["median_ms"]:.2f} | {entry["time_ratio"]:.2f}× '
-                     f'| {entry["extra_time_percent"]:+.1f}% | {entry["drift_percent"]:+.1f}% '
-                     f'| {n["host_cpu_ms"]:.1f} | {t["host_cpu_ms"]:.1f} |')
-    drift = [LABELS[k] for k, v in work.items() if abs(v["drift_percent"]) > 10]
-    if drift:
-        lines += ["", "Native medians shifted by over 10% for " + ", ".join(drift) +
-                  ". Repeat these cases before relying on the ratios."]
+        lines.append(f'| {LABELS[key]} | {n["median_ms"]:.2f} / {n["p95_ms"]:.2f} '
+                     f'| {t["median_ms"]:.2f} / {t["p95_ms"]:.2f} | {entry["time_ratio"]:.2f}× '
+                     f'| {entry["extra_time_percent"]:+.1f}% | {entry["drift_percent"]:+.1f}% |')
+    if warning := drift_warning(work):
+        lines += ["", warning]
+    lines += ["",
+              "## Mac CPU cost for equal work", "",
+              "Median CPU time across cores for the native worker or the whole Try session. The last column isolates the worker inside Linux.", "",
+              "| Work | Native CPU ms | Try CPU ms | Guest worker CPU ms |",
+              "| --- | ---: | ---: | ---: |"]
+    for key, entry in work.items():
+        n, t = entry["native"], entry["try"]
+        lines.append(f'| {LABELS[key]} | {n["host_cpu_ms"]:.1f} | {t["host_cpu_ms"]:.1f} | {t["process_cpu_ms"]:.1f} |')
     lines += [
         "", "## Offscreen graphics", "",
         f'{run["before"]["draw"]["detail"]} and {run["try"]["draw"]["detail"]}. '
@@ -215,3 +233,49 @@ def markdown(run):
     lines += ["", "Results include operating system, libraries, scheduling and storage semantics. "
               "Raw trials, counter intervals and timing distributions are in results.json."]
     return "\n".join(lines) + "\n"
+
+
+def compare(before, after):
+    if any(not isinstance(run, dict) or run.get("format") != 1 or "try" not in run for run in (before, after)):
+        raise ValueError("expected two complete format 1 VM runs")
+    if before["workload_sha256"] != after["workload_sha256"]:
+        raise ValueError("the worker sources differ")
+    old, new = summarize(before), summarize(after)
+    if any(before["try"][k]["trials"][0]["check"] != after["try"][k]["trials"][0]["check"] for k in CASES):
+        raise ValueError("the two runs produced different results")
+    lines = ["# Change from the first run to the second", ""]
+    for name, result in (("First", old), ("Second", new)):
+        if warning := drift_warning(result["work"]):
+            lines += [f"{name} run. {warning}", ""]
+    differences = []
+    for group, fields in (("host", ("chip", "cpus", "memory_mib", "macos", "compiler")),
+                          ("guest", ("cpus", "total_mib", "display", "kernel", "omarchy", "compiler", "mesa", "package"))):
+        a, b = [run["host"] if group == "host" else run["try_idle"]["guest_start"] for run in (before, after)]
+        differences += [f"{group} {field}" for field in fields if a[field] != b[field]]
+    differences += [key for key in ("fullscreen", "idle_seconds", "settle_seconds", "trials", "factory_sha256")
+                    if before[key] != after[key]]
+    if before["try_idle"]["mac_locked"] != after["try_idle"]["mac_locked"]:
+        differences.append("Mac lock state")
+    if differences:
+        lines += ["Conditions changed between runs (" + ", ".join(differences) + ").", ""]
+    lines += ["| Idle metric | Before | After | After − before |", "| --- | ---: | ---: | ---: |"]
+    for phase, key, label in (
+        ("try_idle", "cpu_one_core_percent", "CPU, % of one core"),
+        ("try_idle", "footprint_mib", "Footprint, MiB"),
+        ("try_idle", "gpu_ms_per_s", "QEMU GPU, ms/s"),
+        ("try_after", "footprint_mib", "After work, MiB"),
+    ):
+        a, b = old["idle"][phase][key], new["idle"][phase][key]
+        delta = "—" if None in (a, b) else f"{b - a:+.2f}"
+        lines.append(f"| {label} | {number(a)} | {number(b)} | {delta} |")
+    lines += [
+        "", "Negative time changes mean the work finished sooner. The last columns divide Try time by native time.", "",
+        "| Work | Native time change | Try time change | Before | After |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for key in CASES:
+        a, b = old["work"][key], new["work"][key]
+        native = 100 * (b["native"]["median_ms"] / a["native"]["median_ms"] - 1)
+        guest = 100 * (b["try"]["median_ms"] / a["try"]["median_ms"] - 1)
+        lines.append(f'| {LABELS[key]} | {native:+.1f}% | {guest:+.1f}% | {a["time_ratio"]:.2f}× | {b["time_ratio"]:.2f}× |')
+    return "\n".join(lines)

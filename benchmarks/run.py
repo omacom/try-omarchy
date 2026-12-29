@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from measure import Host, compile_native, idle, profile, run_suite
-from report import summarize, markdown
+from report import compare, markdown, summarize
 from vm import HERE, ROOT, VM, processes
 
 
@@ -46,8 +46,7 @@ def collect(args, directory):
     host = Host(directory)
     if not args.native_only:
         print("Preparing a disposable VM and building the guest worker on first boot")
-        args.app = args.app.resolve()
-        vm = VM(args.app, directory, args.fullscreen)
+        vm = VM(args.app.resolve(), directory, args.fullscreen)
         with vm.boot():
             vm.prepare()
     result = {
@@ -88,6 +87,8 @@ def collect(args, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="compare two results.json files without starting Try")
     parser.add_argument("--app", type=Path, default=ROOT / "dist/app.noindex/Try Omarchy.app")
     parser.add_argument("--native-only", action="store_true", help="run just the Mac half without Docker or Try")
     parser.add_argument("--fullscreen", action="store_true", help="open Try in immersive full screen")
@@ -97,6 +98,12 @@ def main():
     parser.add_argument("--settle", type=int, default=60, help="seconds to leave the VM alone before sampling")
     parser.add_argument("--out", type=Path, help="new report directory (default dist/benchmarks/<UTC>)")
     args = parser.parse_args()
+    if args.compare:
+        try:
+            print(compare(*(json.loads(path.read_text()) for path in args.compare)))
+        except (ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError) as error:
+            parser.error(f"cannot compare reports ({error})")
+        return
     if args.quick:
         args.trials, args.seconds, args.settle = 3, 5, 10
     if not (3 <= args.trials <= 100 and 3 <= args.seconds <= 3600 and 1 <= args.settle <= 3600):

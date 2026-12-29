@@ -8,16 +8,19 @@ presentation costs. See [architecture](architecture.md) and QEMU's
 
 ## Benchmark Try against this Mac
 
-Use an Apple Silicon Mac with Docker running and a development app from `make app`. Leave the Mac on power, with a quiet desktop and the same display settings between runs. A Try window opens twice. Close other test VMs first.
+Use an Apple Silicon Mac with Docker running and a development app from `make app`. Leave the Mac on power, with a quiet desktop and the same display settings between runs. A Try window opens twice. Close other test VMs first. `--native-only` skips Docker and the app. `make test-benchmark` checks the worker and reporting without booting a VM.
 
 ```sh
 make benchmark
 make benchmark BENCHMARK_ARGS="--quick"
 make benchmark BENCHMARK_ARGS="--fullscreen --trials 20 --seconds 120"
 make benchmark BENCHMARK_ARGS="--native-only"
+make benchmark BENCHMARK_ARGS="--compare before/results.json after/results.json"
 ```
 
 The default run takes about ten minutes. Read `results.md` in the new `dist/benchmarks/<UTC>/` directory. `results.json` keeps every timed trial, frame, one-second sample, version and workload digest. Use `--out DIR` for a new directory or `--app PATH` for another development build. `--quick` checks the setup with three trials and five-second windows. Use the full run for decisions.
+
+To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources.
 
 The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loopback SSH port. The app's run mode starts QEMU and the Mac bridges with default resources and a single window. The first boot provisions the desktop and builds the worker with tools in the image. No package install is needed. The VM and its test key are removed on exit.
 
@@ -30,13 +33,13 @@ The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loo
 
 The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run.
 
-**Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. Check the spread and drift between native runs before drawing conclusions. Repeat small differences on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
+**Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. The report shows the median (p50) and the 95th percentile (p95) and flags native medians that drift by over 10%. Repeat small differences on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
 
 | Work | What the comparison includes |
 | --- | --- |
 | Compute and memory | One and four threads, a zlib round trip, 32 copies of 128 MiB and dependent loads over a shuffled 128 MiB array |
 | SQLite | 50,000 indexed inserts in 100 WAL transactions with full synchronization and a checked aggregate |
-| Files | Create, write 4 KiB, rename, read, verify and unlink. Compare the guest disk and the Mac share separately with native APFS on the same volume |
+| Files | Create, write 4 KiB, rename, read, verify and unlink. Compare the guest disk and the Mac share separately with native files on the same Mac volume |
 | Streaming I/O | Buffered writes with one `fsync` and repeated cached reads. Filesystem caches and durability semantics differ. Neither measures raw SSD speed |
 | TCP | The same Mac loopback echo server, directly or through Try's NAT. Small requests measure latency. Larger requests move 32 MiB each way |
 | Graphics | Accelerated native OpenGL and guest VirGL. Each offscreen 1920×1080 frame draws 576 tiles or uploads and draws a new RGBA texture. Timings include the wait for GPU completion and exclude presentation and input latency |

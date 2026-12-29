@@ -144,16 +144,22 @@ def echo_server():
             thread.join()
 
 
-def parse_trial(case, line):
-    fields = line.split(" ")
-    if (len(fields) != (123 if case in GRAPHICS else 3) or
-            any(not re.fullmatch(r"[0-9]{1,20}", field) for field in fields)):
-        raise ValueError(f"Malformed {case} trial")
-    wall, cpu, check, *frames = map(int, fields)
-    if not (0 < wall <= 30e9 and 0 <= cpu <= 30e9 * 128 and check < 2**64 and
+def validate_trial(case, trial):
+    wall, cpu, check, frames = (trial[k] for k in ("wall_ns", "cpu_ns", "check", "frames_ns"))
+    if not (isinstance(frames, list) and len(frames) == (120 if case in GRAPHICS else 0) and
+            all(type(n) is int for n in (wall, cpu, check, *frames)) and
+            0 < wall <= 30e9 and 0 <= cpu <= 30e9 * 128 and 0 <= check < 2**64 and
             all(n > 0 for n in frames) and (not frames or sum(frames) == wall)):
         raise ValueError(f"Invalid {case} timing")
-    return {"wall_ns": wall, "cpu_ns": cpu, "check": check, "frames_ns": frames}
+    return trial
+
+
+def parse_trial(case, line):
+    fields = line.split(" ")
+    if len(fields) < 3 or any(not re.fullmatch(r"[0-9]{1,20}", field) for field in fields):
+        raise ValueError(f"Malformed {case} trial")
+    wall, cpu, check, *frames = map(int, fields)
+    return validate_trial(case, {"wall_ns": wall, "cpu_ns": cpu, "check": check, "frames_ns": frames})
 
 
 def workload(host, case, repeats, directory, port, pids, vm=None, monitor=None):
