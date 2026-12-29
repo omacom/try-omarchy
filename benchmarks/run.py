@@ -58,17 +58,18 @@ def collect(args, directory):
     result = {
         "format": 1,
         "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "trials": args.trials,
+        "trials": 0 if args.idle_only else args.trials,
         "settle_seconds": args.settle,
         "idle_seconds": args.seconds,
         "fullscreen": args.fullscreen,
         **host_info,
     }
-    print(f"Sampling macOS with Try stopped ({args.seconds}s)")
-    result["mac_idle"] = idle(host, args.seconds, {})
-    result["before"] = run_suite(host, "Native macOS", args.trials, directory)
-    if args.native_only:
-        return result
+    if not args.idle_only:
+        print(f"Sampling macOS with Try stopped ({args.seconds}s)")
+        result["mac_idle"] = idle(host, args.seconds, {})
+        result["before"] = run_suite(host, "Native macOS", args.trials, directory)
+        if args.native_only:
+            return result
 
     print("Starting the provisioned VM")
     with vm.boot():
@@ -80,6 +81,9 @@ def collect(args, directory):
             pids = processes(vm.helper_pid, vm.qmp)
             print(f"Sampling Try idle ({args.seconds}s)")
             result["try_idle"] = idle(host, args.seconds, pids, monitor, vm)
+            if args.idle_only:
+                monitor.check()
+                return result
             result["try"] = run_suite(host, "Try Omarchy", args.trials, directory, pids, vm, monitor)
             print(f"Settling and sampling after work ({args.settle}s + {args.seconds}s)")
             time.sleep(args.settle)
@@ -93,13 +97,14 @@ def collect(args, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    saved = parser.add_mutually_exclusive_group()
-    saved.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
-                       help="compare two results.json files without starting Try")
-    saved.add_argument("--combine", nargs="+", type=Path, metavar="RUN",
-                       help="pool repeated runs on the same setup and show the observed range")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                      help="compare two results.json files without starting Try")
+    mode.add_argument("--combine", nargs="+", type=Path, metavar="RUN",
+                      help="pool repeated runs on the same setup and show the observed range")
+    mode.add_argument("--idle-only", action="store_true", help="measure just the settled Try desktop")
+    mode.add_argument("--native-only", action="store_true", help="run just the Mac half without Docker or Try")
     parser.add_argument("--app", type=Path, default=ROOT / "dist/app.noindex/Try Omarchy.app")
-    parser.add_argument("--native-only", action="store_true", help="run just the Mac half without Docker or Try")
     parser.add_argument("--fullscreen", action="store_true", help="open Try in immersive full screen")
     parser.add_argument("--quick", action="store_true", help="smoke test with three trials and short idle windows")
     parser.add_argument("--trials", type=int, default=12, help="timed trials per phase (default 12)")

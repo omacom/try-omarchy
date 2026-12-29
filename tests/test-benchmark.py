@@ -165,6 +165,24 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
             with self.assertRaisesRegex(RuntimeError, "Could not check"):
                 host.check_session()
 
+    def test_idle_only_samples_one_settled_window_and_closes_the_vm(self):
+        args = SimpleNamespace(app=ROOT, native_only=False, idle_only=True, fullscreen=False,
+                               trials=12, settle=30, seconds=600)
+        with patch.object(driver, "environment", return_value={}), patch.object(driver, "compile_native"), \
+                patch.object(driver, "Host") as host, patch.object(driver, "VM") as session, \
+                patch.object(driver, "processes", return_value={"qemu": 42}), \
+                patch.object(driver.profile, "QMPStatus") as guard, patch("run.time.sleep") as settle, \
+                patch.object(driver, "idle") as sample, patch.object(driver, "run_suite") as workloads, \
+                patch("run.print"):
+            host.return_value.check_display.return_value = {"mac_locked": False, "display_asleep": False}
+            result = driver.collect(args, ROOT)
+            settle.assert_called_once_with(30)
+            sample.assert_called_once_with(host.return_value, 600, {"qemu": 42},
+                                           guard.return_value.__enter__.return_value, session.return_value)
+            workloads.assert_not_called()
+            self.assertEqual(result["trials"], 0)
+            self.assertEqual(session.return_value.boot.return_value.__exit__.call_count, 2)
+
     def test_checks_real_window_bounds_and_guest_pixels_in_full_screen(self):
         host = measure.Host.__new__(measure.Host)
         host.window = None
@@ -298,6 +316,32 @@ def run_fixture():
 
 
 class ReportTests(unittest.TestCase):
+    def test_idle_only_reports_compare_and_pool_without_inventing_baselines(self):
+        first = run_fixture()
+        for key in ("before", "after", "try", "mac_idle", "mac_after", "try_after"):
+            del first[key]
+        first["trials"] = 0
+        first["idle_seconds"] = 120
+        first["try_idle"]["intervals"] *= 24
+        first["summary"] = report.summarize(first)
+        text = report.markdown(first)
+        self.assertIn("Idle only", text)
+        self.assertIn("61–120", text)
+        for missing in ("Before Try", "After work", "Time for equal work", "Short run"):
+            self.assertNotIn(missing, text)
+        second = deepcopy(first)
+        second["started_utc"] = "2026-01-02T10:00:00+00:00"
+        for sample in second["try_idle"]["intervals"]:
+            sample["footprint_mib_by_process"]["qemu"] = 1000
+        self.assertIn("| Footprint, MiB | 800.00 | 1000.00 | +200.00 |", report.compare(first, second))
+        combined = report.combined_markdown([first, second])
+        self.assertIn("| Idle | 10.00 | 900.00 | — |", combined)
+        self.assertNotIn("native trials", combined)
+        with self.assertRaisesRegex(ValueError, "cannot mix"):
+            report.compare(first, run_fixture())
+        with self.assertRaisesRegex(ValueError, "Unexpected workload"):
+            report.summarize(dict(run_fixture(), trials=0))
+
     def test_idle_timeline_distinguishes_bursts_from_sustained_writes(self):
         run = run_fixture()
         self.assertEqual(report.idle_by_minute(run), [])

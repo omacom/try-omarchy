@@ -100,20 +100,39 @@ def distribution(trials):
     return result
 
 
+def try_windows(run):
+    windows = {"try_idle": "Idle"}
+    if run["trials"]:
+        windows["try_after"] = "After work"
+    return windows
+
+
 def summarize(run):
     result = {"idle": {}, "work": {}}
-    windows = ("mac_idle", "try_idle", "try_after", "mac_after") if "try" in run else ("mac_idle",)
+    trials = run["trials"]
+    if type(trials) is not int or (trials != 0 and not 3 <= trials <= 100):
+        raise ValueError("Invalid trial count")
+    if trials == 0:
+        if any(key in run for key in ("mac_idle", "before", "try", "try_after", "mac_after", "after")):
+            raise ValueError("Unexpected workload data in an idle-only run")
+        windows = ("try_idle",)
+    elif "try" in run:
+        windows = ("mac_idle", "try_idle", "try_after", "mac_after")
+    elif "try_idle" in run:
+        raise ValueError("Missing Try workload trials")
+    else:
+        windows = ("mac_idle",)
     if len({(run[k]["mac_locked"], run[k].get("display_asleep")) for k in windows}) != 1:
         raise ValueError("Mac lock state or display sleep changed between phases")
-    if "try" in run:
+    if "try_idle" in windows:
         first = run["try_idle"]["guest_start"]
         if first.get("stay_awake") is not True:
             raise ValueError("Omarchy’s Stay Awake setting was off or unverified")
-        if any(first[k] != run[phase][edge][k] for phase in ("try_idle", "try_after")
+        if any(first[k] != run[phase][edge][k] for phase in try_windows(run)
                for edge in ("guest_start", "guest_end") for k in GUEST_SETTINGS):
             raise ValueError("Guest configuration changed between phases")
         window = run["try_idle"].get("mac_window")
-        if not window or window != run["try_after"].get("mac_window"):
+        if not window or any(window != run[phase].get("mac_window") for phase in try_windows(run)):
             raise ValueError("Missing or inconsistent Mac window measurements")
         if run["fullscreen"] and (window["frame_points"] != window["display_points"] or
                                   window["display_pixels"] != first["display"][:2]):
@@ -126,6 +145,8 @@ def summarize(run):
         if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
             raise ValueError(f"Incomplete {key} sample")
         result["idle"][key] = idle_summary(run[key])
+    if not trials:
+        return result
     for case in CASES:
         if case in SHARED and "try" not in run:
             continue
@@ -182,8 +203,9 @@ def drift_warning(work):
 
 def host_description(run):
     host = run["host"]
-    locked = {True: "Mac locked", False: "Mac unlocked", None: "Mac lock state unknown"}[run["mac_idle"]["mac_locked"]]
-    display = {True: "display asleep", False: "display awake", None: "display state unknown"}[run["mac_idle"].get("display_asleep")]
+    window = run["mac_idle"] if run["trials"] else run["try_idle"]
+    locked = {True: "Mac locked", False: "Mac unlocked", None: "Mac lock state unknown"}[window["mac_locked"]]
+    display = {True: "display asleep", False: "display awake", None: "display state unknown"}[window.get("display_asleep")]
     return (f'{host["chip"]}, {host["cpus"]} cores, {host["memory_mib"] / 1024:g} GiB, macOS {host["macos"]}. '
             f"{locked}, {display}.")
 
@@ -207,7 +229,7 @@ def idle_by_minute(run):
         "| Window | Samples | CPU % of one core | Footprint MiB | QEMU GPU ms/s | Written MiB | Busiest sample MiB |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for phase, label in (("try_idle", "Idle"), ("try_after", "After work")):
+    for phase, label in try_windows(run).items():
         samples = run[phase]["intervals"]
         for offset in range(0, len(samples), 60):
             batch = samples[offset:offset + 60]
@@ -224,13 +246,14 @@ def markdown(run):
     summary = run["summary"]
     idle, work = summary["idle"], summary["work"]
     host = run["host"]
-    lines = [
-        "# Try Omarchy benchmark", "", host_description(run),
-        f'{run["trials"]} timed trials per phase after two warmups. Idle windows last {run["idle_seconds"]} s.', "",
-    ]
-    if run["trials"] < 5 or run["idle_seconds"] < 30:
+    lines = ["# Try Omarchy benchmark", "", host_description(run)]
+    if work:
+        lines += [f'{run["trials"]} timed trials per phase after two warmups. Idle windows last {run["idle_seconds"]} s.', ""]
+    else:
+        lines += [f'Idle only. Sampled Try for {run["idle_seconds"]} s without a native baseline or workload trials.', ""]
+    if 0 < run["trials"] < 5 or run["idle_seconds"] < 30:
         lines += ["**Short run.** Check the setup with these numbers. Use a full run for performance decisions.", ""]
-    if "try" not in run:
+    if "try_idle" not in idle:
         mac = idle["mac_idle"]
         lines += [f'Mac idle CPU {number(mac["system_cpu_percent"])}%, GPU {number(mac["system_gpu_percent"])}%.', ""]
         lines += ["| Native workload | Median ms | p95 ms |", "| --- | ---: | ---: |"]
@@ -249,6 +272,8 @@ def markdown(run):
     ]
     for key, label in (("mac_idle", "Before Try"), ("try_idle", "Try idle"),
                        ("try_after", "Try after work"), ("mac_after", "After shutdown")):
+        if key not in idle:
+            continue
         values = [idle[key].get(k) for k in ("system_cpu_percent", "system_gpu_percent", "cpu_one_core_percent",
                                              "footprint_mib", "gpu_ms_per_s")]
         lines.append(f'| {label} | ' + " | ".join(map(number, values)) + " |")
@@ -268,6 +293,8 @@ def markdown(run):
         label = "QEMU" if name == "qemu" else name.replace("_", " ")
         lines.append(f'| {label} | {number(cpu)} | {number(start["footprint_mib_by_process"].get(name))} |')
     lines += idle_by_minute(run)
+    if not work:
+        return "\n".join(lines) + "\n"
     lines += [
         "", "## Time for equal work", "",
         "Ratios use median times. The native results pool both runs with Try stopped. Drift compares the second native median with the first. "
@@ -311,11 +338,14 @@ def markdown(run):
 
 
 def differences_between(before, after):
-    if any(not isinstance(run, dict) or run.get("format") != 1 or "try" not in run for run in (before, after)):
+    if any(not isinstance(run, dict) or run.get("format") != 1 or "try_idle" not in run for run in (before, after)):
         raise ValueError("expected two complete format 1 VM runs")
+    if bool(before["trials"]) != bool(after["trials"]):
+        raise ValueError("cannot mix idle-only and full runs")
     if before["workload_sha256"] != after["workload_sha256"]:
         raise ValueError("the worker sources differ")
-    if any(before["try"][k]["trials"][0]["check"] != after["try"][k]["trials"][0]["check"] for k in CASES):
+    if before["trials"] and any(before["try"][k]["trials"][0]["check"] != after["try"][k]["trials"][0]["check"]
+                                for k in CASES):
         raise ValueError("the two runs produced different results")
     differences = []
     for group, fields in (("host", ("chip", "cpus", "memory_mib", "macos", "compiler")),
@@ -324,10 +354,11 @@ def differences_between(before, after):
         differences += [f"{group} {field}" for field in fields if a[field] != b[field]]
     differences += [key for key in ("app", "fullscreen", "idle_seconds", "settle_seconds", "trials", "factory_sha256")
                     if before[key] != after[key]]
-    for phase, label in (("before", "native"), ("try", "guest")):
-        for case in ("archive", "sqlite", "git", "draw", "upload"):
-            if before[phase][case]["detail"] != after[phase][case]["detail"]:
-                differences.append(f"{label} {case} backend")
+    if before["trials"]:
+        for phase, label in (("before", "native"), ("try", "guest")):
+            for case in ("archive", "sqlite", "git", "draw", "upload"):
+                if before[phase][case]["detail"] != after[phase][case]["detail"]:
+                    differences.append(f"{label} {case} backend")
     if before["try_idle"]["mac_locked"] != after["try_idle"]["mac_locked"]:
         differences.append("Mac lock state")
     if before["try_idle"].get("display_asleep") != after["try_idle"].get("display_asleep"):
@@ -351,11 +382,16 @@ def compare(before, after):
         ("try_idle", "cpu_one_core_percent", "CPU, % of one core"),
         ("try_idle", "footprint_mib", "Footprint, MiB"),
         ("try_idle", "gpu_ms_per_s", "QEMU GPU, ms/s"),
+        ("try_idle", "interrupt_wakeups_per_s", "Interrupt wakeups per second"),
         ("try_after", "footprint_mib", "After work, MiB"),
     ):
+        if phase not in old["idle"]:
+            continue
         a, b = old["idle"][phase][key], new["idle"][phase][key]
         delta = "—" if None in (a, b) else f"{b - a:+.2f}"
         lines.append(f"| {label} | {number(a)} | {number(b)} | {delta} |")
+    if not old["work"]:
+        return "\n".join(lines)
     lines += [
         "", "Negative time changes mean the work finished sooner. The last columns divide Try time by native time.", "",
         "| Work | Native time change | Try time change | Before | After |",
@@ -381,9 +417,9 @@ def combine(runs):
 
     summaries = [summarize(r) for r in runs]
     idle = {key: process_summary([s for r in runs for s in r[key]["intervals"]])
-            for key in ("try_idle", "try_after")}
+            for key in try_windows(runs[0])}
     work = {}
-    for key in CASES:
+    for key in summaries[0]["work"]:
         case = SHARED.get(key, key)
         native = distribution([t for r in runs for phase in ("before", "after") for t in r[phase][case]["trials"]])
         guest = distribution([t for r in runs for t in r["try"][key]["trials"]])
@@ -404,13 +440,15 @@ def combined_markdown(runs):
     lines = [
         "# Repeated Try Omarchy measurements", "", host_description(runs[0]), guest_description(runs[0]), "",
         f'{count} runs with {runs[0]["idle_seconds"]} s idle windows after {runs[0]["settle_seconds"]} s of settling. '
-        f"Each case pools {trials} Try trials and {2 * trials} native trials.", "",
+        + (f"Each case pools {trials} Try trials and {2 * trials} native trials." if trials else "Idle only."), "",
         "| Window | CPU % of one core | Footprint MiB | QEMU GPU ms/s |", "| --- | ---: | ---: | ---: |",
     ]
-    for phase, label in (("try_idle", "Idle"), ("try_after", "After work")):
+    for phase, label in try_windows(runs[0]).items():
         idle = result["idle"][phase]
         lines.append(f'| {label} | {idle["cpu_one_core_percent"]:.2f} | {idle["footprint_mib"]:.2f} '
                      f'| {number(idle["gpu_ms_per_s"])} |')
+    if not trials:
+        return "\n".join(lines)
     lines += [
         "", "Mac CPU covers all cores and apps with Try stopped, before and after each VM.", "",
         "| Start (UTC) | Mac CPU before / after % | Try idle CPU % of one core | Idle MiB |",

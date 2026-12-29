@@ -13,6 +13,7 @@ Use an Apple Silicon Mac with Docker running and a development app from `make ap
 ```sh
 make benchmark
 make benchmark BENCHMARK_ARGS="--quick"
+make benchmark BENCHMARK_ARGS="--idle-only --seconds 600"
 make benchmark BENCHMARK_ARGS="--fullscreen --trials 20 --seconds 120"
 make benchmark BENCHMARK_ARGS="--native-only"
 make benchmark BENCHMARK_ARGS="--compare before/results.json after/results.json"
@@ -20,6 +21,8 @@ make benchmark BENCHMARK_ARGS="--combine run-1/results.json run-2/results.json r
 ```
 
 The default run takes about ten minutes. Read `results.md` in the new `dist/benchmarks/<UTC>/` directory. `results.json` keeps every timed trial, frame, one-second sample, version and workload digest. Use `--out DIR` for a new directory or `--app PATH` for another development build. `--quick` checks the setup with three trials and five-second windows. Use the full run for decisions.
+
+Use `--idle-only` to measure the empty desktop once after it settles. It skips both native controls and all workloads. This is the shortest way to check a change to idle CPU, memory, wakeups or GPU use. Idle-only reports can be compared or pooled with other idle-only reports.
 
 To check a change, save a run before and after the change on the same Mac. `--compare` reads both JSON files offline. It reports idle deltas, changes in native and Try times, and both Try/native ratios. It flags changes in test conditions and refuses different worker sources.
 
