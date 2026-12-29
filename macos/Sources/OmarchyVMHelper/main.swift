@@ -238,21 +238,44 @@ do {
         guard (arguments.count == 4 || (arguments.count == 6 && arguments[4] == "--state-root")),
               let pid = Int32(arguments[1]), pid > 1,
               let selector = FIDODevicePolicy.selector(arguments[3]) else { usage() }
+        let socketPath = arguments[2]
         let stateRootPath = arguments.count == 6 ? arguments[5] : nil
+        let sessionLockURL = URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("fido-ambiguous.lock", isDirectory: false)
+        let persistedStore: SecurityKeyPreferenceStore? = stateRootPath.flatMap { path in
+            guard path.hasPrefix("/") else { return nil }
+            let root = URL(fileURLWithPath: path, isDirectory: true)
+            let settings = LauncherSettingsFile.vmSettings(
+                legacy: nil,
+                legacyIsWritable: false,
+                adoptsLegacy: { false },
+                root: { root }
+            )
+            return SecurityKeyPreferenceStore(storage: settings)
+        }
+        let sessionLocked = FileManager.default.fileExists(atPath: sessionLockURL.path)
+        let persistedLocked: Bool = persistedStore.map { store in
+            let pref = store.load()
+            return pref.key?.selector == selector && pref.requiresReselection
+        } ?? false
         let supervisor = try NativeFIDOSupervisor(
             targetPID: pid,
-            socketPath: arguments[2],
+            socketPath: socketPath,
             selector: selector,
+            initiallyAmbiguousLocked: sessionLocked || persistedLocked,
             onAmbiguousSerial: {
-                guard let stateRootPath, stateRootPath.hasPrefix("/") else { return }
-                let root = URL(fileURLWithPath: stateRootPath, isDirectory: true)
-                let settings = LauncherSettingsFile.vmSettings(
-                    legacy: nil,
-                    legacyIsWritable: false,
-                    adoptsLegacy: { false },
-                    root: { root }
-                )
-                SecurityKeyPreferenceStore(storage: settings).recordAmbiguousIfMatching(selector)
+                let fd = Darwin.open(sessionLockURL.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                let sessionOK: Bool
+                if fd >= 0 {
+                    Darwin.close(fd)
+                    sessionOK = true
+                } else {
+                    fputs("[fido-bridge] Could not write session ambiguity lock: \(String(cString: strerror(errno)))\n", stderr)
+                    sessionOK = false
+                }
+                let persistedOK = persistedStore?.recordAmbiguousIfMatching(selector) ?? true
+                return sessionOK && persistedOK
             }
         )
         for signalNumber in [SIGINT, SIGTERM] {

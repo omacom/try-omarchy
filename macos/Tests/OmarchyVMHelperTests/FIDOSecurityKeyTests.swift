@@ -803,4 +803,116 @@ struct FIDOSecurityKeyTests {
         supervisor.stop()
         #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
     }
+
+    @Test("supervisor retries failed ambiguity persistence, honors startup lockout after restart, and fails closed without sleep observation")
+    func supervisorAmbiguityRetryRestartAndSleepObserverFailClosed() throws {
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+
+        // 1. Sleep observer registration failure fails closed instead of running unprotected.
+        let unprotected = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: { true },
+            matchDevice: { .connected(yubiKey) },
+            connect: { throw HelperError.io("should not connect") },
+            observeSystemSleep: true,
+            startSleepObserver: { _, _ in nil },
+            openDevice: { _, _, _ in FIDOSimulatedDevice() }
+        )
+        #expect(throws: HelperError.self) {
+            try unprotected.run()
+        }
+
+        // 2. Transient persistence failure retries on subsequent evaluations until persisted.
+        final class RetryState: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var status: FIDODeviceMatchStatus = .ambiguous
+            var persistCalls = 0
+            var connects = 0
+            let persisted = DispatchSemaphore(value: 0)
+        }
+        let state = RetryState()
+        let retrying = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                state.lock.lock(); defer { state.lock.unlock() }
+                return state.alive
+            },
+            matchDevice: {
+                state.lock.lock(); defer { state.lock.unlock() }
+                return state.status
+            },
+            connect: {
+                state.lock.lock(); state.connects += 1; state.lock.unlock()
+                throw HelperError.io("should never connect while ambiguous")
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 20,
+            onAmbiguousSerial: {
+                state.lock.lock()
+                state.persistCalls += 1
+                let count = state.persistCalls
+                // Remove second twin after the first (failed) persistence attempt.
+                state.status = .connected(yubiKey)
+                state.lock.unlock()
+                if count >= 2 {
+                    state.persisted.signal()
+                    return true
+                }
+                return false
+            },
+            openDevice: { _, _, _ in FIDOSimulatedDevice() }
+        )
+        let done1 = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try retrying.run() } catch { Issue.record("Unexpected supervisor error: \(error)") }
+            done1.signal()
+        }
+        #expect(state.persisted.wait(timeout: .now() + .seconds(2)) == .success)
+        state.lock.lock()
+        let connects1 = state.connects
+        let persistCalls = state.persistCalls
+        state.alive = false
+        state.lock.unlock()
+        retrying.stop()
+        #expect(done1.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(connects1 == 0)
+        #expect(persistCalls >= 2)
+
+        // 3. A restarted supervisor initialized with initiallyAmbiguousLocked refuses to connect even with only one key attached.
+        final class RestartState: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var connects = 0
+        }
+        let restartState = RestartState()
+        let restarted = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                restartState.lock.lock(); defer { restartState.lock.unlock() }
+                return restartState.alive
+            },
+            matchDevice: { .connected(yubiKey) },
+            connect: {
+                restartState.lock.lock(); restartState.connects += 1; restartState.lock.unlock()
+                throw HelperError.io("should never connect when locked at startup")
+            },
+            absentPollMilliseconds: 20,
+            initiallyAmbiguousLocked: true,
+            openDevice: { _, _, _ in FIDOSimulatedDevice() }
+        )
+        let done2 = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try restarted.run() } catch { Issue.record("Unexpected supervisor error: \(error)") }
+            done2.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        restartState.lock.lock()
+        let connects2 = restartState.connects
+        restartState.alive = false
+        restartState.lock.unlock()
+        restarted.stop()
+        #expect(done2.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(connects2 == 0)
+    }
 }

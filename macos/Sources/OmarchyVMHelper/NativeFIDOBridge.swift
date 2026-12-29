@@ -13,7 +13,7 @@ private final class HostPowerSleepObserver: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
 
-    init(onWillSleep: @escaping (@escaping () -> Void) -> Void, onDidWake: @escaping () -> Void) {
+    init?(onWillSleep: @escaping (@escaping () -> Void) -> Void, onDidWake: @escaping () -> Void) {
         self.onWillSleep = onWillSleep
         self.onDidWake = onDidWake
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -24,7 +24,12 @@ private final class HostPowerSleepObserver: @unchecked Sendable {
             let observer = Unmanaged<HostPowerSleepObserver>.fromOpaque(refcon).takeUnretainedValue()
             observer.handle(messageType: messageType, messageArgument: messageArgument)
         }, &object)
-        guard root != 0, let port else { return }
+        guard root != 0, let port else {
+            if object != 0 { IODeregisterForSystemPower(&object) }
+            if let port { IONotificationPortDestroy(port) }
+            if root != 0 { IOServiceClose(root) }
+            return nil
+        }
         rootPort = root
         notificationPort = port
         notifier = object
@@ -352,8 +357,9 @@ final class NativeFIDOBridge: @unchecked Sendable {
     }
 
     func run() throws {
-        let sleepObserver: HostPowerSleepObserver? = observeSystemSleep
-            ? HostPowerSleepObserver(
+        let sleepObserver: HostPowerSleepObserver?
+        if observeSystemSleep {
+            guard let observer = HostPowerSleepObserver(
                 onWillSleep: { [weak self] acknowledge in
                     guard let self else { acknowledge(); return }
                     self.requestSleepRelease(acknowledge: acknowledge)
@@ -361,8 +367,14 @@ final class NativeFIDOBridge: @unchecked Sendable {
                 onDidWake: { [weak self] in
                     self?.handleSystemWake()
                 }
-            )
-            : nil
+            ) else {
+                fputs("[fido-bridge] Could not observe Mac sleep events; refusing FIDO forwarding without sleep protection.\n", stderr)
+                throw HelperError.io("cannot observe Mac sleep events for FIDO forwarding")
+            }
+            sleepObserver = observer
+        } else {
+            sleepObserver = nil
+        }
         defer {
             let negotiated = session != nil
             stateLock.lock()
@@ -520,6 +532,10 @@ final class NativeFIDOBridge: @unchecked Sendable {
 
 final class NativeFIDOSupervisor: @unchecked Sendable {
     typealias WatcherStarter = (@escaping @Sendable () -> Void) -> () -> Void
+    typealias SleepObserverStarter = (
+        _ onWillSleep: @escaping (@escaping () -> Void) -> Void,
+        _ onDidWake: @escaping () -> Void
+    ) -> (() -> Void)?
     typealias AttachmentDeviceOpener = (_ expectedRegistryID: UInt64, _ received: @escaping ([UInt8]) -> Void, _ failed: @escaping () -> Void) throws -> FIDOReportDevice
 
     private let selector: FIDODeviceSelector
@@ -529,8 +545,9 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
     private let openDevice: AttachmentDeviceOpener
     private let now: () -> ContinuousClock.Instant
     private let observeSystemSleep: Bool
+    private let startSleepObserver: SleepObserverStarter
     private let startWatcher: WatcherStarter
-    private let onAmbiguousSerial: () -> Void
+    private let onAmbiguousSerial: () -> Bool
     private let busyBackoffMilliseconds: Int32
     private let absentPollMilliseconds: Int32
     private let lock = NSLock()
@@ -539,14 +556,26 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
     private var activeBridge: NativeFIDOBridge?
     private var activeRegistryID: UInt64?
     private var ambiguousSerialObserved = false
+    private var ambiguousSerialPersisted = false
     private var wakeRead: Int32
     private var wakeWrite: Int32
+
+    static func defaultSleepObserverStarter(
+        onWillSleep: @escaping (@escaping () -> Void) -> Void,
+        onDidWake: @escaping () -> Void
+    ) -> (() -> Void)? {
+        guard let observer = HostPowerSleepObserver(onWillSleep: onWillSleep, onDidWake: onDidWake) else {
+            return nil
+        }
+        return { observer.stop() }
+    }
 
     convenience init(
         targetPID: pid_t,
         socketPath: String,
         selector: FIDODeviceSelector,
-        onAmbiguousSerial: @escaping () -> Void = {}
+        initiallyAmbiguousLocked: Bool = false,
+        onAmbiguousSerial: @escaping () -> Bool = { true }
     ) throws {
         guard getuid() != 0,
               let identity = KernelProcessIdentity.capture(processIdentifier: targetPID),
@@ -563,6 +592,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 let watcher = HostFIDODeviceWatcher(onChange: onChange)
                 return { watcher.stop() }
             },
+            initiallyAmbiguousLocked: initiallyAmbiguousLocked,
             onAmbiguousSerial: onAmbiguousSerial,
             openDevice: { expectedRegistryID, received, failed in
                 try HostFIDODevices.open(
@@ -582,10 +612,12 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         connect: @escaping () throws -> Int32,
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
         observeSystemSleep: Bool = false,
+        startSleepObserver: @escaping SleepObserverStarter = NativeFIDOSupervisor.defaultSleepObserverStarter,
         busyBackoffMilliseconds: Int32 = 1000,
         absentPollMilliseconds: Int32 = 2000,
         startWatcher: @escaping WatcherStarter = { _ in {} },
-        onAmbiguousSerial: @escaping () -> Void = {},
+        initiallyAmbiguousLocked: Bool = false,
+        onAmbiguousSerial: @escaping () -> Bool = { true },
         openDevice: @escaping AttachmentDeviceOpener
     ) throws {
         self.selector = selector
@@ -594,9 +626,12 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         self.connect = connect
         self.now = now
         self.observeSystemSleep = observeSystemSleep
+        self.startSleepObserver = startSleepObserver
         self.busyBackoffMilliseconds = busyBackoffMilliseconds
         self.absentPollMilliseconds = absentPollMilliseconds
         self.startWatcher = startWatcher
+        self.ambiguousSerialObserved = initiallyAmbiguousLocked && selector.isSerialSelector
+        self.ambiguousSerialPersisted = self.ambiguousSerialObserved
         self.onAmbiguousSerial = onAmbiguousSerial
         self.openDevice = openDevice
         let pipe = try makeWakePipe()
@@ -655,43 +690,59 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
         return hostSleeping
     }
 
-    private func recordAmbiguousSerialLocked() -> Bool {
-        guard selector.isSerialSelector, !ambiguousSerialObserved else { return false }
+    private func markAmbiguousAndPersistIfNeeded() {
+        guard selector.isSerialSelector else { return }
+        lock.lock()
         ambiguousSerialObserved = true
-        return true
+        let needsPersist = !ambiguousSerialPersisted
+        lock.unlock()
+        if needsPersist, onAmbiguousSerial() {
+            lock.lock()
+            ambiguousSerialPersisted = true
+            lock.unlock()
+        }
     }
 
     private func evaluatePresence() -> FIDODeviceMatchStatus {
         let status = matchDevice()
-        var newlyAmbiguous = false
         lock.lock()
-        if case .ambiguous = status {
-            newlyAmbiguous = recordAmbiguousSerialLocked()
-        }
-        let invalidated = ambiguousSerialObserved
+        let alreadyAmbiguous = ambiguousSerialObserved
+        let needsPersist = alreadyAmbiguous && !ambiguousSerialPersisted
         lock.unlock()
-        if newlyAmbiguous { onAmbiguousSerial() }
-        if invalidated { return .ambiguous }
+        if case .ambiguous = status {
+            markAmbiguousAndPersistIfNeeded()
+            if selector.isSerialSelector { return .ambiguous }
+        } else if needsPersist {
+            markAmbiguousAndPersistIfNeeded()
+        }
+        if alreadyAmbiguous { return .ambiguous }
         return status
     }
 
     func run() throws {
+        let stopSleepObserver: (() -> Void)?
+        if observeSystemSleep {
+            guard let stop = startSleepObserver(
+                { [weak self] acknowledge in
+                    guard let self else { acknowledge(); return }
+                    self.handleSystemSleep(acknowledge: acknowledge)
+                },
+                { [weak self] in
+                    self?.handleSystemWake()
+                }
+            ) else {
+                fputs("[fido-bridge] Could not observe Mac sleep events; refusing FIDO forwarding without sleep protection.\n", stderr)
+                throw HelperError.io("cannot observe Mac sleep events for FIDO forwarding")
+            }
+            stopSleepObserver = stop
+        } else {
+            stopSleepObserver = nil
+        }
+        defer { stopSleepObserver?() }
         let stopWatcher = startWatcher { [weak self] in
             self?.handlePresenceChange()
         }
         defer { stopWatcher() }
-        let sleepObserver: HostPowerSleepObserver? = observeSystemSleep
-            ? HostPowerSleepObserver(
-                onWillSleep: { [weak self] acknowledge in
-                    guard let self else { acknowledge(); return }
-                    self.handleSystemSleep(acknowledge: acknowledge)
-                },
-                onDidWake: { [weak self] in
-                    self?.handleSystemWake()
-                }
-            )
-            : nil
-        defer { sleepObserver?.stop() }
         var loggedState: String?
         while !hasStopped, processAlive() {
             if isHostSleeping {
@@ -782,10 +833,7 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 fputs("[fido-bridge] Selected FIDO key was disconnected; waiting for it to return.\n", stderr)
                 waitInterruptibly(milliseconds: 200, wakeOnPresent: true)
             } catch FIDODeviceOpenError.ambiguous {
-                lock.lock()
-                let newlyAmbiguous = recordAmbiguousSerialLocked()
-                lock.unlock()
-                if newlyAmbiguous { onAmbiguousSerial() }
+                markAmbiguousAndPersistIfNeeded()
                 waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
             } catch FIDODeviceOpenError.unsupported {
                 fputs("[fido-bridge] Selected FIDO interface has an unsupported report layout.\n", stderr)

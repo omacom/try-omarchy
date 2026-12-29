@@ -586,12 +586,20 @@ struct SecurityKeyPreferenceStore {
         try storage.setSettingData(data, forKey: Self.key)
     }
 
-    func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector) {
-        guard selector.isSerialSelector else { return }
+    @discardableResult
+    func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector) -> Bool {
+        guard selector.isSerialSelector else { return true }
         var preference = load()
-        guard preference.key?.selector == selector, !preference.requiresReselection else { return }
+        guard preference.key?.selector == selector else { return true }
+        guard !preference.requiresReselection else { return true }
         preference.requiresReselection = true
-        try? save(preference)
+        do {
+            try save(preference)
+            return true
+        } catch {
+            fputs("[fido-bridge] Could not persist duplicate-serial lockout: \(error.localizedDescription)\n", stderr)
+            return false
+        }
     }
 
     func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
@@ -601,7 +609,11 @@ struct SecurityKeyPreferenceStore {
            !preference.requiresReselection,
            FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
             preference.requiresReselection = true
-            try? save(preference)
+            do {
+                try save(preference)
+            } catch {
+                fputs("[fido-bridge] Could not persist duplicate-serial lockout: \(error.localizedDescription)\n", stderr)
+            }
         }
         return preference
     }
