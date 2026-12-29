@@ -3,7 +3,8 @@ import Foundation
 import ServiceManagement
 
 struct USBServiceLayout: Equatable {
-    static let fullAppJobName = "dev.tryomarchy.usb.plist"
+    static let fullAppServiceName = "dev.tryomarchy.usb"
+    static let fullAppJobName = fullAppServiceName + ".plist"
     static let kitJobName = "launchd.plist"
     static let daemonName = "omarchy-usb-daemon"
     static let clientName = "omarchy-usb-client"
@@ -86,12 +87,6 @@ enum USBHelperAvailability: Equatable {
     case unavailable(String)
 }
 
-enum USBRemovalReservation: Equatable {
-    case reserved
-    case active(String)
-    case unavailable
-}
-
 enum USBServiceCheck {
     static func run(client: URL, resources: URL) -> String? {
         let process = Process()
@@ -111,35 +106,6 @@ enum USBServiceCheck {
         let text = String(decoding: detail.prefix(4_096), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? "USB helper did not respond." : text
-    }
-
-    static func reserveRemoval(client: URL, reader: FileHandle) -> USBRemovalReservation {
-        let process = Process()
-        process.executableURL = client
-        process.arguments = ["reserve-removal"]
-        process.standardInput = reader
-        process.standardOutput = FileHandle.nullDevice
-        let errors = Pipe()
-        process.standardError = errors
-        do {
-            try process.run()
-        } catch {
-            return .unavailable
-        }
-        let detail = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        switch process.terminationStatus {
-        case 0:
-            return .reserved
-        case 77:
-            let text = String(decoding: detail.prefix(4_096), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return .active(text.isEmpty
-                ? "A USB device is still attached to Omarchy. Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper."
-                : text)
-        default:
-            return .unavailable
-        }
     }
 }
 
@@ -194,37 +160,56 @@ enum USBService {
     }
 
     static func remove() async throws {
-        let clientURL = layout.client
-        let status = service.status
         try await remove(
-            isServiceRegistered: status != .notRegistered && status != .notFound,
-            reserve: { reader in
-                guard let clientURL else { return .unavailable }
-                return await Task.detached(priority: .userInitiated) {
-                    USBServiceCheck.reserveRemoval(client: clientURL, reader: reader)
-                }.value
-            },
+            status: { service.status },
+            startDaemon: { try? await verifyConnection() },
             unregister: { try await service.unregister() }
         )
     }
 
     static func remove(
-        isServiceRegistered: Bool,
-        reserve: (FileHandle) async -> USBRemovalReservation,
+        status: () -> SMAppService.Status,
+        lockPath: String = "/private/var/run/\(USBServiceLayout.fullAppServiceName).session",
+        lockOwner: uid_t = 0,
+        startDaemon: () async -> Void,
         unregister: () async throws -> Void
     ) async throws {
-        guard isServiceRegistered else { return }
-        let reservation = Pipe()
-        defer { try? reservation.fileHandleForWriting.close() }
-        switch await reserve(reservation.fileHandleForReading) {
-        case .reserved:
-            try Task.checkCancellation()
-            try await unregister()
-        case .active(let reason):
-            throw HelperError.io(reason)
-        case .unavailable:
-            throw HelperError.io("Could not confirm that USB sharing has stopped. Check that the USB helper is approved and try again from the app that registered it.")
+        let initialStatus = status()
+        let unavailable = HelperError.io("Could not confirm that USB sharing has stopped. Quit Omarchy and try again after restarting your Mac.")
+        switch initialStatus {
+        case .notRegistered, .notFound: return
+        case .enabled, .requiresApproval: break
+        @unknown default: throw unavailable
         }
+
+        func reserve() throws -> FileHandle? {
+            let fd = open(lockPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if fd < 0 && errno == ENOENT { return nil }
+            guard fd >= 0 else { throw unavailable }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == lockOwner, info.st_nlink == 1, info.st_mode & 0o022 == 0 else {
+                throw unavailable
+            }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                guard errno == EWOULDBLOCK else { throw unavailable }
+                throw HelperError.io("The USB helper is busy. Turn off USB sharing in all running VMs before removing or repairing it.")
+            }
+            return handle
+        }
+
+        var reservation = try reserve()
+        if reservation == nil && initialStatus == .enabled {
+            await startDaemon()
+            reservation = try reserve()
+        }
+        defer { try? reservation?.close() }
+        try Task.checkCancellation()
+        guard reservation != nil || (initialStatus == .requiresApproval && status() == .requiresApproval) else {
+            throw unavailable
+        }
+        try await unregister()
     }
 
     static func repair() async throws {

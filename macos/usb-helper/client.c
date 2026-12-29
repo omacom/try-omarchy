@@ -110,36 +110,19 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "check") == 0) {
         return run_check(argv[2]);
     }
-    if (argc == 2 && (strcmp(argv[1], "ping") == 0 || strcmp(argv[1], "reserve-removal") == 0)) {
-        bool reserve_removal = strcmp(argv[1], "reserve-removal") == 0;
+    if (argc == 2 && strcmp(argv[1], "ping") == 0) {
         xpc_connection_t connection = xpc_connection_create_mach_service(
             USB_SERVICE_NAME, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
         xpc_connection_set_event_handler(connection, ^(xpc_object_t event) { (void)event; });
         xpc_connection_resume(connection);
         xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
-        xpc_dictionary_set_string(request, "operation", reserve_removal ? "reserve-removal" : "ping");
-        if (reserve_removal) {
-            xpc_dictionary_set_int64(request, "owner", getppid());
-            xpc_dictionary_set_fd(request, "removal_pipe", STDIN_FILENO);
-        }
+        xpc_dictionary_set_string(request, "operation", "ping");
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block int result = 1;
         xpc_connection_send_message_with_reply(connection, request, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t reply) {
             if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_connection_get_euid(connection) == 0 &&
                 !xpc_dictionary_get_string(reply, "error")) {
-                if (reserve_removal) {
-                    xpc_object_t active_val = xpc_dictionary_get_value(reply, "active");
-                    if (!active_val || xpc_get_type(active_val) != XPC_TYPE_BOOL) {
-                        result = 1;
-                    } else if (xpc_bool_get_value(active_val)) {
-                        fprintf(stderr, "A USB device is still attached to Omarchy. Turn off USB device sharing or quit Omarchy before removing or repairing the USB helper.\n");
-                        result = 77;
-                    } else if (xpc_dictionary_get_bool(reply, "reserved")) {
-                        result = 0;
-                    }
-                } else {
-                    result = 0;
-                }
+                result = 0;
             }
             dispatch_semaphore_signal(done);
         });

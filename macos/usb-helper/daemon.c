@@ -26,7 +26,7 @@ static pid_t session_pid = -1;
 static pid_t active_qemu_pid = -1;
 static xpc_connection_t active_peer = NULL;
 static char active_stage[PATH_MAX] = {0};
-static int removal_pipe = -1;
+static const char session_lock_path[] = "/private/var/run/" USB_SERVICE_NAME ".session";
 static char resources[PATH_MAX];
 static char helper[PATH_MAX];
 static char qemu_path[PATH_MAX];
@@ -278,11 +278,6 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     }
 
     reap_finished_session();
-    if (usb_removal_pending(&removal_pipe)) {
-        close(qemu_fd);
-        close(status_fd);
-        return "USB helper is stopping for removal or repair.";
-    }
     if (session_pid > 0 && active_qemu_pid > 0 && active_qemu_pid != (pid_t)qemu) {
         close(qemu_fd);
         close(status_fd);
@@ -362,6 +357,14 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
         status_fd = moved;
     }
 
+    int session_lock = usb_acquire_session_lock(session_lock_path);
+    if (session_lock < 0) {
+        close(qemu_fd);
+        close(status_fd);
+        cleanup_stage(stage);
+        return "Cannot start USB sharing while the helper is busy or being removed.";
+    }
+
     char *environment[] = {"PATH=/usr/bin:/bin", NULL};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -380,6 +383,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
         if (!error) error = posix_spawn(&session_pid, executable, &actions, &attributes, args, environment);
         posix_spawnattr_destroy(&attributes);
     }
+    close(session_lock);
     posix_spawn_file_actions_destroy(&actions);
     close(qemu_fd);
     close(status_fd);
@@ -450,6 +454,10 @@ int main(int argc, char **argv) {
     if (checking) return check();
     if (argc != 1 || geteuid() != 0) return 1;
 
+    int lock = usb_open_session_lock(session_lock_path);
+    if (lock < 0) return 1;
+    close(lock);
+
     signal(SIGTERM, SIG_IGN);
     termination = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(termination, ^{
@@ -478,17 +486,6 @@ int main(int argc, char **argv) {
                 error = start_session(peer, event);
             } else if (operation && !strcmp(operation, "stop")) {
                 if (active_peer == peer) stop_active_session();
-            } else if (operation && !strcmp(operation, "reserve-removal")) {
-                pid_t owner = xpc_dictionary_get_int64(event, "owner");
-                if (!valid_owner_chain(xpc_connection_get_pid(peer), owner, owner, xpc_connection_get_euid(peer))) {
-                    error = "Only the bundled app can reserve USB helper removal.";
-                } else {
-                    reap_finished_session();
-                    bool active = session_pid > 0;
-                    bool reserved = usb_reserve_removal(&removal_pipe, active, event);
-                    xpc_dictionary_set_bool(reply, "active", active);
-                    xpc_dictionary_set_bool(reply, "reserved", reserved);
-                }
             } else if (operation && !strcmp(operation, "ping")) {
                 reap_finished_session();
                 xpc_dictionary_set_bool(reply, "active", session_pid > 0);

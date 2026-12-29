@@ -47,7 +47,7 @@ Choose one external USB device in the launcher's **Sharing** pane — or in **Se
 - **Changes apply live.** You can attach, switch, turn off, unplug, and replug devices while Omarchy is running without restarting or stalling the VM.
 - **Driverless devices work right away.** Debug probes, SDR receivers, and custom boards attach without extra setup.
 - **macOS-managed devices use the USB helper.** Drives, serial adapters, audio interfaces, webcams, and phones need a one-time approval of the USB helper in System Settings (use **Set Up / Repair USB Helper…** inside the USB Device picker).
-- Before removing or repairing the USB helper, turn off sharing in every running VM. If the helper can’t confirm that sharing has stopped, check its approval in System Settings and retry from the app that registered it.
+- Before removing or repairing the USB helper, turn off sharing in every running VM. You can remove a pending registration without approving it first. After updating Try Omarchy, use **Set Up / Repair USB Helper…** if the old helper no longer connects.
 - **Drives hand off safely.** Mounted USB drives unmount on macOS before Omarchy takes them, and flush and unmount cleanly inside Omarchy before returning to macOS on turn-off, switching, or Mac sleep. If files are open on macOS or inside Omarchy, Try Omarchy keeps the drive on its current side, tells you which volume is busy, and completes the handoff automatically once those files are closed or the drive is ejected.
 - If Omarchy can’t restore write access or ejects only part of a drive, the warning stays visible until the drive ejects cleanly or you reconnect it.
 - **Devices with a serial number follow across ports.** Devices without a unique serial number stay tied to the USB port you selected.

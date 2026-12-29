@@ -1,4 +1,5 @@
 import Foundation
+import ServiceManagement
 import Testing
 @testable import OmarchyVMHelper
 
@@ -529,31 +530,105 @@ struct USBPassthroughTests {
         _ = serverDone.wait(timeout: .now() + .seconds(2))
     }
 
-    @Test("USB helper removal holds the reservation until unregister returns or fails", arguments: [false, true])
+    @Test("Repair after an update excludes new sessions until unregister finishes", arguments: [false, true])
     @MainActor
-    func helperRemovalReservation(fails: Bool) async throws {
-        var reader: FileHandle?
-        func reservationHeld() -> Bool {
-            guard let reader else { return false }
-            var fd = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
-            return poll(&fd, 1, 0) == 0
-        }
+    func repairUpdatedUSBHelper(fails: Bool) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let server = try FileHandle(forReadingFrom: file)
+        defer { try? server.close() }
+        var events = [String]()
         do {
-            try await USBService.remove(
-                isServiceRegistered: true,
-                reserve: { reader = $0; return .reserved },
-                unregister: {
-                    await Task.yield()
-                    #expect(reservationHeld())
-                    if fails { throw HelperError.io("Unregister failed") }
+            try await USBService.repair(
+                isEnabled: true,
+                prepare: { events.append("register") },
+                verify: {
+                    events.append("verify")
+                    if events.count == 1 { throw HelperError.io("Client signature changed") }
+                },
+                remove: {
+                    try await USBService.remove(
+                        status: { .enabled }, lockPath: file.path, lockOwner: getuid(),
+                        startDaemon: { Issue.record("The old daemon rejects the new client") },
+                        unregister: {
+                            events.append("unregister")
+                            await Task.yield()
+                            #expect(flock(server.fileDescriptor, LOCK_EX | LOCK_NB) == -1)
+                            if fails { throw HelperError.io("Unregister failed") }
+                        }
+                    )
                 }
             )
             #expect(!fails)
         } catch {
             #expect(fails)
         }
-        #expect(reader != nil)
-        #expect(!reservationHeld())
+        #expect(events == (fails ? ["verify", "unregister"] : ["verify", "unregister", "register", "verify"]))
+        #expect(flock(server.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+    }
+
+    @Test("Only a registration still awaiting approval can be removed without a session lock")
+    @MainActor
+    func removeUnapprovedUSBHelper() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var unregistered = 0
+        var starts = 0
+        var status = SMAppService.Status.requiresApproval
+        func remove() async throws {
+            try await USBService.remove(
+                status: { status }, lockPath: file.path, lockOwner: getuid(),
+                startDaemon: { starts += 1 },
+                unregister: { unregistered += 1 }
+            )
+        }
+        try await remove()
+        #expect(unregistered == 1)
+        #expect(starts == 0)
+        status = .notRegistered
+        try await remove()
+        #expect(unregistered == 1)
+        status = .enabled
+        await #expect(throws: Error.self) { try await remove() }
+        #expect(starts == 1)
+        #expect(unregistered == 1)
+
+        try Data().write(to: file)
+        let server = try FileHandle(forReadingFrom: file)
+        defer { try? server.close() }
+        #expect(flock(server.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        await #expect(throws: Error.self) { try await remove() }
+        status = .requiresApproval
+        await #expect(throws: Error.self) { try await remove() }
+        #expect(unregistered == 1)
+    }
+
+    @Test("An enabled USB helper must establish its session lock before removal")
+    @MainActor
+    func removeUSBHelperDuringApproval() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var approved = false
+        var unregistered = false
+        await #expect(throws: Error.self) {
+            try await USBService.remove(
+                status: {
+                    defer { approved = true }
+                    return approved ? .enabled : .requiresApproval
+                },
+                lockPath: file.path, lockOwner: getuid(),
+                startDaemon: { Issue.record("Unexpected daemon launch") },
+                unregister: { unregistered = true }
+            )
+        }
+        #expect(!unregistered)
+        try await USBService.remove(
+            status: { .enabled }, lockPath: file.path, lockOwner: getuid(),
+            startDaemon: { try? Data().write(to: file) },
+            unregister: { unregistered = true }
+        )
+        #expect(unregistered)
     }
 
     @Test("USB helper removal and repair unregister are refused while a live USB session is active")
@@ -583,23 +658,6 @@ struct USBPassthroughTests {
         active = false
         try await controls.remove?()
         #expect(removedCount == 1)
-
-        var unregistered = 0
-        for refusal in [USBRemovalReservation.active("USB drive still attached"), .unavailable] {
-            await #expect(throws: Error.self) {
-                try await USBService.remove(
-                    isServiceRegistered: true,
-                    reserve: { _ in refusal },
-                    unregister: { unregistered += 1 }
-                )
-            }
-        }
-        try await USBService.remove(
-            isServiceRegistered: false,
-            reserve: { _ in Issue.record("Unexpected reservation"); return .unavailable },
-            unregister: { unregistered += 1 }
-        )
-        #expect(unregistered == 0)
 
         // Live session blocker fails closed when usb-control.json exists without readable status.
         let runDir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-blocker-\(UUID().uuidString)")

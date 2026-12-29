@@ -2,6 +2,9 @@
 #include "usb-safety.h"
 #include "usb-removal.h"
 #include <assert.h>
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,22 +15,35 @@ static void sha256_hex(const char *data, size_t len, char out[65]) {
 }
 
 static void test_removal_reservation(void) {
-    int reader = -1;
-    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
-    assert(!usb_reserve_removal(&reader, false, request));
-    int ends[2];
-    assert(pipe(ends) == 0);
-    xpc_dictionary_set_fd(request, "removal_pipe", ends[0]);
-    close(ends[0]);
-    assert(!usb_reserve_removal(&reader, true, request));
-    assert(!usb_removal_pending(&reader));
-    assert(usb_reserve_removal(&reader, false, request));
-    assert(!usb_reserve_removal(&reader, false, request));
-    xpc_release(request);
-    assert(usb_removal_pending(&reader));
-    close(ends[1]);
-    assert(!usb_removal_pending(&reader));
-    assert(reader == -1);
+    char path[] = "/private/tmp/omarchy-usb-session.XXXXXX";
+    int removal = mkstemp(path);
+    assert(removal >= 0);
+    assert(flock(removal, LOCK_EX | LOCK_NB) == 0);
+    assert(usb_acquire_session_lock(path) < 0);
+    assert(flock(removal, LOCK_UN) == 0);
+
+    int session = usb_acquire_session_lock(path);
+    assert(session >= 5);
+    int input[2];
+    assert(pipe(input) == 0);
+    posix_spawn_file_actions_t actions;
+    assert(posix_spawn_file_actions_init(&actions) == 0);
+    assert(posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) == 0);
+    assert(posix_spawn_file_actions_addclose(&actions, input[1]) == 0);
+    pid_t pid;
+    char *args[] = {"/bin/cat", NULL};
+    char *env[] = {NULL};
+    assert(posix_spawn(&pid, args[0], &actions, NULL, args, env) == 0);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input[0]);
+    close(session);
+    assert(flock(removal, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK);
+    close(input[1]);
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(flock(removal, LOCK_EX | LOCK_NB) == 0);
+    close(removal);
+    unlink(path);
 }
 
 int main(void) {
