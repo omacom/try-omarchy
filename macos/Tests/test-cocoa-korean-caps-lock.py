@@ -984,11 +984,11 @@ int main(void)
         self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(), expected.group(1))
         self.assertIn('verify_file_sha "Try Omarchy Cocoa Korean Caps Lock patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.MULTILINE)
-        # Only the pointer-mapping, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons and full-screen launch patches, made against this one, come later.
+        # Only the pointer-mapping, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons, full-screen launch and full-screen title bar patches, made against this one, come later.
         self.assertEqual(applied[applied.index("korean_caps_lock_patch") + 1:],
                          ["pointer_mapping_patch", "pointer_modifiers_patch", "multi_display_patch",
                           "guest_layout_patch", "host_shortcuts_patch", "release_key_patch",
-                          "side_buttons_patch", "fullscreen_launch_patch"])
+                          "side_buttons_patch", "fullscreen_launch_patch", "fullscreen_title_bar_patch"])
 
     def test_runner_sets_the_mode_only_from_the_helper_and_never_on_jis(self) -> None:
         runner = RUNNER.read_text(encoding="utf-8")

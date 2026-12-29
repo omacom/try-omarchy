@@ -39,14 +39,15 @@ def block(text: str, start: str) -> str:
 
 
 class CocoaFullscreenLaunchTests(unittest.TestCase):
-    def test_builder_verifies_and_applies_patch_last(self) -> None:
+    def test_builder_verifies_and_applies_patch_after_side_buttons(self) -> None:
         builder = BUILDER.read_text(encoding="utf-8")
         expected = re.search(r"^fullscreen_launch_patch_sha256=([a-f0-9]{64})$", builder, re.M)
         self.assertIsNotNone(expected)
         self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(), expected.group(1))
         self.assertIn('verify_file_sha "Try Omarchy Cocoa full-screen launch patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.M)
-        self.assertEqual(applied[-2:], ["side_buttons_patch", "fullscreen_launch_patch"])
+        self.assertEqual(applied[-3:], ["side_buttons_patch", "fullscreen_launch_patch",
+                                        "fullscreen_title_bar_patch"])
 
     def test_resizable_is_set_before_adding_heads_and_entering_full_screen(self) -> None:
         text = patched()

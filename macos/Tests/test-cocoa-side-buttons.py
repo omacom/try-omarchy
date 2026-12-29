@@ -83,14 +83,15 @@ class CocoaSideButtonTests(unittest.TestCase):
         for button in ("LEFT", "RIGHT", "MIDDLE", "SIDE", "EXTRA"):
             self.assertIn(f"qemu_input_queue_btn(head->dcl.con, INPUT_BUTTON_{button}, false);", raise_all)
 
-    def test_runtime_verifies_and_applies_it_last(self) -> None:
+    def test_runtime_verifies_and_applies_it_after_the_release_key(self) -> None:
         builder = BUILDER.read_text(encoding="utf-8")
         expected = re.search(r"^side_buttons_patch_sha256=([a-f0-9]{64})$", builder, re.M)
         self.assertIsNotNone(expected)
         self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(), expected.group(1))
         self.assertIn('verify_file_sha "Try Omarchy Cocoa side-buttons patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.M)
-        self.assertEqual(applied[-3:], ["release_key_patch", "side_buttons_patch", "fullscreen_launch_patch"])
+        self.assertEqual(applied[-4:], ["release_key_patch", "side_buttons_patch", "fullscreen_launch_patch",
+                                        "fullscreen_title_bar_patch"])
 
 
 if __name__ == "__main__":
