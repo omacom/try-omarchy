@@ -26,6 +26,8 @@ The USB helper follows the same trust model as the bridged networking daemon:
 - `omarchy-usb-client` connects to QEMU's `usb-redir.sock` unprivileged, verifies `LOCAL_PEERPID` matches the VM's QEMU process, and passes the connected descriptor over XPC. The root daemon verifies the active console user, the app and bridge process chain, the QEMU executable path, and `LOCAL_PEERPID` on the received socket before staging a SHA-256-verified copy of `omarchy-usb-server`.
 - Before seizing a mass-storage device, `omarchy-usb-server` snapshots only the volumes currently mounted on macOS (`kDADiskDescriptionVolumePathKey`), unmounts each individually deepest-first without Eject (so macOS does not power the drive down), and emits `STATUS:UNMOUNTING` progress heartbeats so multi-volume unmounts do not trip startup timeouts. If a volume is busy on macOS, attach stops and reports the volume name instead of force-unmounting. On failed attach, rollback remounts only the volumes that were previously mounted and reports any remount refusal or timeout.
 
+Removal and repair require the daemon to confirm that no session is active and block new sessions in the same operation. The app holds that reservation through unregister. Closing the pipe releases it, including on failure or app exit. An unreachable helper cannot confirm that another login is idle, so the app leaves it registered.
+
 ## Safety and identity
 
 - **Blocklist:** USB hubs, built-in Mac devices, non-removable devices, the disk holding macOS (`/`), and the disk holding the active Omarchy VM workspace are blocked in both the Swift picker/bridge and the C server/daemon. Both layers fail closed and block sharing if protected disk lookup fails.

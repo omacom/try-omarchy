@@ -529,6 +529,33 @@ struct USBPassthroughTests {
         _ = serverDone.wait(timeout: .now() + .seconds(2))
     }
 
+    @Test("USB helper removal holds the reservation until unregister returns or fails", arguments: [false, true])
+    @MainActor
+    func helperRemovalReservation(fails: Bool) async throws {
+        var reader: FileHandle?
+        func reservationHeld() -> Bool {
+            guard let reader else { return false }
+            var fd = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            return poll(&fd, 1, 0) == 0
+        }
+        do {
+            try await USBService.remove(
+                isServiceRegistered: true,
+                reserve: { reader = $0; return .reserved },
+                unregister: {
+                    await Task.yield()
+                    #expect(reservationHeld())
+                    if fails { throw HelperError.io("Unregister failed") }
+                }
+            )
+            #expect(!fails)
+        } catch {
+            #expect(fails)
+        }
+        #expect(reader != nil)
+        #expect(!reservationHeld())
+    }
+
     @Test("USB helper removal and repair unregister are refused while a live USB session is active")
     @MainActor
     func helperRemovalBlockedWhileLiveSessionActive() async throws {
@@ -557,38 +584,22 @@ struct USBPassthroughTests {
         try await controls.remove?()
         #expect(removedCount == 1)
 
-        // Shared USBService.remove() (used by CLI --usb-service-remove/--usb-service-repair
-        // as well as UI) refuses to unregister on an active daemon or when status is
-        // unavailable while a VM/client is running, while still allowing repair when idle.
         var unregistered = 0
-        await #expect(throws: Error.self) {
-            try await USBService.remove(
-                isServiceRegistered: true,
-                isServiceEnabled: true,
-                checkIdle: { .active("USB drive still attached") },
-                hasActiveVMOrUSBClient: { false },
-                unregister: { unregistered += 1 }
-            )
+        for refusal in [USBRemovalReservation.active("USB drive still attached"), .unavailable] {
+            await #expect(throws: Error.self) {
+                try await USBService.remove(
+                    isServiceRegistered: true,
+                    reserve: { _ in refusal },
+                    unregister: { unregistered += 1 }
+                )
+            }
         }
-        await #expect(throws: Error.self) {
-            try await USBService.remove(
-                isServiceRegistered: true,
-                isServiceEnabled: true,
-                checkIdle: { .unavailable },
-                hasActiveVMOrUSBClient: { true },
-                unregister: { unregistered += 1 }
-            )
-        }
-        #expect(unregistered == 0)
-
         try await USBService.remove(
-            isServiceRegistered: true,
-            isServiceEnabled: true,
-            checkIdle: { .unavailable },
-            hasActiveVMOrUSBClient: { false },
+            isServiceRegistered: false,
+            reserve: { _ in Issue.record("Unexpected reservation"); return .unavailable },
             unregister: { unregistered += 1 }
         )
-        #expect(unregistered == 1)
+        #expect(unregistered == 0)
 
         // Live session blocker fails closed when usb-control.json exists without readable status.
         let runDir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-blocker-\(UUID().uuidString)")

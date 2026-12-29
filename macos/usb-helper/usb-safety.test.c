@@ -1,5 +1,6 @@
 #define USB_SAFETY_NO_FRAMEWORKS 1
 #include "usb-safety.h"
+#include "usb-removal.h"
 #include <assert.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -10,7 +11,27 @@ static void sha256_hex(const char *data, size_t len, char out[65]) {
     for (size_t i = 0; i < sizeof(digest); ++i) sprintf(out + 2 * i, "%02x", digest[i]);
 }
 
+static void test_removal_reservation(void) {
+    int reader = -1;
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    assert(!usb_reserve_removal(&reader, false, request));
+    int ends[2];
+    assert(pipe(ends) == 0);
+    xpc_dictionary_set_fd(request, "removal_pipe", ends[0]);
+    close(ends[0]);
+    assert(!usb_reserve_removal(&reader, true, request));
+    assert(!usb_removal_pending(&reader));
+    assert(usb_reserve_removal(&reader, false, request));
+    assert(!usb_reserve_removal(&reader, false, request));
+    xpc_release(request);
+    assert(usb_removal_pending(&reader));
+    close(ends[1]);
+    assert(!usb_removal_pending(&reader));
+    assert(reader == -1);
+}
+
 int main(void) {
+    test_removal_reservation();
     uint8_t bus = 99;
     uint8_t ports[6] = {0};
     size_t count = 0;

@@ -20,12 +20,13 @@
 #include <xpc/xpc.h>
 #include "usb-build.h"
 #include "usb-safety.h"
+#include "usb-removal.h"
 
 static pid_t session_pid = -1;
 static pid_t active_qemu_pid = -1;
 static xpc_connection_t active_peer = NULL;
 static char active_stage[PATH_MAX] = {0};
-static int64_t quiesce_until_ms = 0;
+static int removal_pipe = -1;
 static char resources[PATH_MAX];
 static char helper[PATH_MAX];
 static char qemu_path[PATH_MAX];
@@ -277,7 +278,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     }
 
     reap_finished_session();
-    if (quiesce_until_ms > 0 && usb_monotonic_ms() < quiesce_until_ms) {
+    if (usb_removal_pending(&removal_pipe)) {
         close(qemu_fd);
         close(status_fd);
         return "USB helper is stopping for removal or repair.";
@@ -477,19 +478,26 @@ int main(int argc, char **argv) {
                 error = start_session(peer, event);
             } else if (operation && !strcmp(operation, "stop")) {
                 if (active_peer == peer) stop_active_session();
-            } else if (operation && !strcmp(operation, "quiesce")) {
-                reap_finished_session();
-                if (session_pid <= 0) {
-                    quiesce_until_ms = usb_monotonic_ms() + 10000;
+            } else if (operation && !strcmp(operation, "reserve-removal")) {
+                pid_t owner = xpc_dictionary_get_int64(event, "owner");
+                if (!valid_owner_chain(xpc_connection_get_pid(peer), owner, owner, xpc_connection_get_euid(peer))) {
+                    error = "Only the bundled app can reserve USB helper removal.";
+                } else {
+                    reap_finished_session();
+                    bool active = session_pid > 0;
+                    bool reserved = usb_reserve_removal(&removal_pipe, active, event);
+                    xpc_dictionary_set_bool(reply, "active", active);
+                    xpc_dictionary_set_bool(reply, "reserved", reserved);
                 }
-            } else if (!operation || strcmp(operation, "ping")) {
+            } else if (operation && !strcmp(operation, "ping")) {
+                reap_finished_session();
+                xpc_dictionary_set_bool(reply, "active", session_pid > 0);
+            } else {
                 error = "Unsupported USB operation.";
             }
             if (error) {
                 xpc_dictionary_set_string(reply, "error", error);
             } else {
-                reap_finished_session();
-                xpc_dictionary_set_bool(reply, "active", session_pid > 0);
                 xpc_dictionary_set_string(reply, "resources", resources);
                 xpc_dictionary_set_string(reply, "server_sha256", SERVER_SHA256);
             }
