@@ -319,7 +319,12 @@ final class VMRunSettingsWindow {
                 do { try securityKeyStore.save(preference); return nil } catch { return error.localizedDescription }
             },
             startSecurityKeyWatcher: { onChange in
-                let watcher = HostFIDODeviceWatcher(onChange: onChange)
+                let watcher = HostFIDODeviceWatcher(
+                    recordTracked: { tracked in
+                        _ = securityKeyStore.loadAndRecordAmbiguity(connected: tracked)
+                    },
+                    onChange: onChange
+                )
                 return { watcher.stop() }
             },
             usbDeviceStatus: {

@@ -71,7 +71,7 @@ final class SecurityKeyEditor: NSObject {
                 addItem(title: "\(device.displayName) (unsupported report layout)", key: nil, enabled: false)
             } else {
                 hasUnselectableConnectedKey = true
-                addItem(title: "\(device.displayName) (missing USB serial or port — cannot be saved)", key: nil, enabled: false)
+                addItem(title: "\(device.displayName) (cannot be saved automatically)", key: nil, enabled: false)
             }
         }
         if let saved = savedPreference.key,
@@ -108,7 +108,7 @@ final class SecurityKeyEditor: NSObject {
                 Keys with a unique serial number work on any USB port and survive replugging. Keys without a serial number authorize that specific USB port.
                 """
         } else if hasUnselectableConnectedKey {
-            detail.stringValue = "Connected security keys cannot be saved automatically because they lack a usable USB serial number or port, or use an unsupported report layout."
+            detail.stringValue = "Connected security keys cannot be saved automatically because they lack usable USB identifiers or use an unsupported report layout."
         } else {
             detail.stringValue = "No supported USB security keys are connected to this Mac. Plug one in — it will appear here automatically."
         }

@@ -298,8 +298,13 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             saveSecurityKey: { [weak self] preference in
                 self?.saveSecurityKey(preference)
             },
-            startSecurityKeyWatcher: { onChange in
-                let watcher = HostFIDODeviceWatcher(onChange: onChange)
+            startSecurityKeyWatcher: { [securityKeyStore] onChange in
+                let watcher = HostFIDODeviceWatcher(
+                    recordTracked: { tracked in
+                        _ = securityKeyStore.loadAndRecordAmbiguity(connected: tracked)
+                    },
+                    onChange: onChange
+                )
                 return { watcher.stop() }
             },
             usbDeviceStatus: { [weak self] in

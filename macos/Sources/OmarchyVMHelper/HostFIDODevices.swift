@@ -566,7 +566,7 @@ private enum PendingKeyLockout {
     }
 }
 
-struct SecurityKeyPreferenceStore {
+struct SecurityKeyPreferenceStore: @unchecked Sendable {
     static let key = "securityKeyPreferences"
     static let selectionEnvironmentKey = "OMARCHY_QEMU_GPU_FIDO_SELECTION_ID"
     static let schemaVersion = 1
@@ -769,7 +769,8 @@ struct SecurityKeyMenuState: Equatable {
     }
 }
 
-final class SecurityKeySessionStore {
+final class SecurityKeySessionStore: @unchecked Sendable {
+    private let lock = NSLock()
     private let persistent: SecurityKeyPreferenceStore
     private let isDisposable: Bool
     private var ephemeralPreference: SecurityKeyPreference = .disabled
@@ -785,6 +786,8 @@ final class SecurityKeySessionStore {
 
     func load() -> SecurityKeyPreference {
         guard isDisposable else { return persistent.load() }
+        lock.lock()
+        defer { lock.unlock() }
         if PendingKeyLockout.contains(ephemeralPreference.selectionID) {
             ephemeralPreference.requiresReselection = true
         }
@@ -793,22 +796,30 @@ final class SecurityKeySessionStore {
 
     func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
         if isDisposable {
+            lock.lock()
+            defer { lock.unlock() }
             if let key = ephemeralPreference.key,
                key.selector.isSerialSelector,
                !ephemeralPreference.requiresReselection,
                FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
                 ephemeralPreference.requiresReselection = true
             }
-            return load()
+            if PendingKeyLockout.contains(ephemeralPreference.selectionID) {
+                ephemeralPreference.requiresReselection = true
+            }
+            return ephemeralPreference
         }
         return persistent.loadAndRecordAmbiguity(connected: connected)
     }
 
     func save(_ preference: SecurityKeyPreference) throws {
         if isDisposable {
-            PendingKeyLockout.clear(ephemeralPreference.selectionID)
+            lock.lock()
+            let previousID = ephemeralPreference.selectionID
             ephemeralPreference = preference
             ephemeralPreference.selectionID = preference.key?.selector.isSerialSelector == true ? UUID() : nil
+            lock.unlock()
+            PendingKeyLockout.clear(previousID)
         } else {
             try persistent.save(preference)
         }
@@ -891,9 +902,7 @@ enum HostFIDODevices {
     }
 
     static func identity(_ device: IOHIDDevice) -> FIDODeviceIdentity? {
-        var id: UInt64 = 0
-        guard IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(device), &id) == KERN_SUCCESS,
-              id != 0 else { return nil }
+        guard let id = registryID(of: device) else { return nil }
         func integer(_ key: String) -> Int? { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue }
         func location(_ key: String) -> Int? { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber).map { Int($0.uint32Value) } }
         let supported = FIDODevicePolicy.supports(
@@ -937,12 +946,6 @@ final class HostFIDODeviceTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var liveByRegistryID: [UInt64: FIDODeviceIdentity] = [:]
 
-    init(initial: [FIDODeviceIdentity] = []) {
-        for device in initial {
-            liveByRegistryID[device.registryID] = device
-        }
-    }
-
     @discardableResult
     func apply(_ event: HostFIDODeviceEvent) -> [FIDODeviceIdentity] {
         lock.lock()
@@ -955,12 +958,6 @@ final class HostFIDODeviceTracker: @unchecked Sendable {
         case .unknownChange:
             break
         }
-        return Array(liveByRegistryID.values)
-    }
-
-    func snapshot() -> [FIDODeviceIdentity] {
-        lock.lock()
-        defer { lock.unlock() }
         return Array(liveByRegistryID.values)
     }
 }
@@ -1011,8 +1008,25 @@ final class HostFIDODeviceWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var box: Box?
 
-    convenience init(onChange: @escaping @Sendable () -> Void) {
-        self.init(onEvent: { _ in onChange() })
+    static func handleLauncherEvent(
+        _ event: HostFIDODeviceEvent,
+        tracker: HostFIDODeviceTracker,
+        recordTracked: ([FIDODeviceIdentity]) -> Void,
+        onChange: () -> Void
+    ) {
+        let tracked = tracker.apply(event)
+        recordTracked(tracked)
+        onChange()
+    }
+
+    convenience init(
+        recordTracked: @escaping @Sendable ([FIDODeviceIdentity]) -> Void,
+        onChange: @escaping @Sendable () -> Void
+    ) {
+        let tracker = HostFIDODeviceTracker()
+        self.init(onEvent: { event in
+            Self.handleLauncherEvent(event, tracker: tracker, recordTracked: recordTracked, onChange: onChange)
+        })
     }
 
     init(onEvent: @escaping @Sendable (HostFIDODeviceEvent) -> Void) {

@@ -1144,6 +1144,59 @@ struct FIDOSecurityKeyTests {
         #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
     }
 
+    @Test("launcher watcher records overlapping same-serial keys before the refresh scan so the next launch requires reselection")
+    func launcherWatcherOverlapLocksNextLaunchEvenIfScanSeesOnlyReplacement() throws {
+        let suite = "omarchy-fido-launcher-overlap-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SecurityKeyPreferenceStore(defaults: defaults)
+        let savedKey = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try store.save(SecurityKeyPreference(key: savedKey, isEnabled: true))
+
+        let replacement = FIDODeviceIdentity(
+            registryID: 0x509,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0240_0000
+        )
+        let tracker = HostFIDODeviceTracker()
+        var refreshCalls = 0
+        let deliver: (HostFIDODeviceEvent) -> Void = { event in
+            HostFIDODeviceWatcher.handleLauncherEvent(
+                event,
+                tracker: tracker,
+                recordTracked: { tracked in
+                    _ = store.loadAndRecordAmbiguity(connected: tracked)
+                },
+                onChange: {
+                    refreshCalls += 1
+                }
+            )
+        }
+
+        // Initial key connected, then replacement plugs in briefly before original unplugs.
+        deliver(.attached(yubiKey))
+        deliver(.attached(replacement))
+        deliver(.removed(registryID: yubiKey.registryID))
+        #expect(refreshCalls == 3)
+
+        // Even when both the UI refresh and the next VM launch only ever scan `[replacement]`,
+        // the saved preference is already locked and the launch refuses to forward `replacement`.
+        let reloaded = store.loadAndRecordAmbiguity(connected: [replacement])
+        #expect(reloaded.requiresReselection)
+        #expect(reloaded.activeKey == nil)
+        let launch = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [:],
+            preference: reloaded,
+            connected: [replacement]
+        )
+        #expect(launch.key == nil)
+        #expect(launch.environment[FIDODevicePolicy.environmentKey] == nil)
+    }
+
     @Test("clean unplug before replug does not falsely lock out even when a scan races removal")
     func cleanUnplugBeforeReplugNeverFalselyLocksOut() throws {
         let tracker = HostFIDODeviceTracker()
@@ -1362,10 +1415,10 @@ struct FIDOSecurityKeyTests {
         #expect(dev.closes == 1)
     }
 
-    @Test("a supported security key without a usable serial or port appears disabled with an explanation, and disconnecting the last key shows the empty-state message")
+    @Test("a supported security key missing usable USB identifiers appears disabled with a neutral explanation, and disconnecting the last key shows the empty-state message")
     func supportedKeyWithoutSerialOrPortShowsDisabledRow() throws {
         _ = NSApplication.shared
-        let unsaveableKey = FIDODeviceIdentity(
+        let noSerialOrPort = FIDODeviceIdentity(
             registryID: 0x601,
             name: "Mystery FIDO Key",
             isSupported: true,
@@ -1374,19 +1427,31 @@ struct FIDOSecurityKeyTests {
             serialNumber: nil,
             locationId: nil
         )
+        let missingVendorID = FIDODeviceIdentity(
+            registryID: 0x602,
+            name: "Vendorless Key",
+            isSupported: true,
+            vendorId: nil,
+            productId: 0x0407,
+            serialNumber: "SER12345",
+            locationId: 0x0110_0000
+        )
         let editor = SecurityKeyEditor(
             preference: .disabled,
-            connected: [unsaveableKey],
+            connected: [noSerialOrPort, missingVendorID],
             save: { _ in nil },
             didClose: {}
         )
         let popup = try #require(Mirror(reflecting: editor).children.first { $0.label == "devices" }?.value as? NSPopUpButton)
         let detail = try #require(Mirror(reflecting: editor).children.first { $0.label == "detail" }?.value as? NSTextField)
-        #expect(popup.numberOfItems == 1)
+        #expect(popup.numberOfItems == 2)
         #expect(popup.item(at: 0)?.isEnabled == false)
         #expect(popup.item(at: 0)?.title.contains("Mystery FIDO Key") == true)
-        #expect(popup.item(at: 0)?.title.contains("cannot be saved") == true)
-        #expect(detail.stringValue.contains("lack a usable USB serial number or port"))
+        #expect(popup.item(at: 0)?.title.contains("cannot be saved automatically") == true)
+        #expect(popup.item(at: 1)?.isEnabled == false)
+        #expect(popup.item(at: 1)?.title.contains("Vendorless Key") == true)
+        #expect(popup.item(at: 1)?.title.contains("cannot be saved automatically") == true)
+        #expect(detail.stringValue.contains("lack usable USB identifiers"))
         #expect(editor.selectedKey == nil)
         #expect(!editor.saveEnabled)
 
