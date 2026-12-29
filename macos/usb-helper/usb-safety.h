@@ -201,6 +201,7 @@ static inline bool usb_cf_truthy(CFDictionaryRef dict, CFStringRef key) {
 
 static inline uint32_t usb_iokit_ancestor_location_checked(io_registry_entry_t entry, bool *out_error) {
     if (out_error) *out_error = false;
+    io_registry_entry_t root_entry = IORegistryGetRootEntry(kIOMainPortDefault);
     io_registry_entry_t current = entry;
     IOObjectRetain(current);
     uint32_t result = 0;
@@ -215,19 +216,26 @@ static inline uint32_t usb_iokit_ancestor_location_checked(io_registry_entry_t e
             }
             if (prop) CFRelease(prop);
             IOObjectRelease(current);
+            if (root_entry != IO_OBJECT_NULL) IOObjectRelease(root_entry);
             if (result == 0 && out_error) *out_error = true;
             return result;
+        }
+        if (root_entry != IO_OBJECT_NULL && IOObjectIsEqualTo(current, root_entry)) {
+            IOObjectRelease(current);
+            IOObjectRelease(root_entry);
+            return 0;
         }
         io_registry_entry_t parent = IO_OBJECT_NULL;
         kern_return_t kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
         IOObjectRelease(current);
-        if (kr == kIOReturnNoDevice) return 0;
         if (kr != KERN_SUCCESS) {
+            if (root_entry != IO_OBJECT_NULL) IOObjectRelease(root_entry);
             if (out_error) *out_error = true;
             return 0;
         }
         current = parent;
     }
+    if (root_entry != IO_OBJECT_NULL) IOObjectRelease(root_entry);
     if (current != IO_OBJECT_NULL) {
         IOObjectRelease(current);
         if (out_error) *out_error = true;
@@ -396,30 +404,40 @@ static inline int usb_unmount_device_volumes(
     struct { char bsd[64]; int depth; } targets[32];
     size_t target_count = 0;
     bool enumeration_error = false;
-    io_service_t media = IO_OBJECT_NULL;
-    while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-        bool ancestor_error = false;
-        uint32_t ancestor_loc = usb_iokit_ancestor_location_checked(media, &ancestor_error);
-        if (ancestor_error) {
-            enumeration_error = true;
-        } else if (ancestor_loc == location) {
-            if (target_count >= 32) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        target_count = 0;
+        enumeration_error = false;
+        io_service_t media = IO_OBJECT_NULL;
+        while ((media = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+            bool ancestor_error = false;
+            uint32_t ancestor_loc = usb_iokit_ancestor_location_checked(media, &ancestor_error);
+            if (ancestor_error) {
                 enumeration_error = true;
-            } else {
-                CFTypeRef bsd_ref = IORegistryEntryCreateCFProperty(media, CFSTR(kIOBSDNameKey), kCFAllocatorDefault, 0);
-                char bsd[64] = {0};
-                if (!bsd_ref || CFGetTypeID(bsd_ref) != CFStringGetTypeID() ||
-                    !CFStringGetCString((CFStringRef)bsd_ref, bsd, sizeof(bsd), kCFStringEncodingUTF8) || !bsd[0]) {
+            } else if (ancestor_loc == location) {
+                if (target_count >= 32) {
                     enumeration_error = true;
                 } else {
-                    snprintf(targets[target_count].bsd, sizeof(targets[target_count].bsd), "%s", bsd);
-                    targets[target_count].depth = usb_iokit_depth_to_usb(media);
-                    target_count++;
+                    CFTypeRef bsd_ref = IORegistryEntryCreateCFProperty(media, CFSTR(kIOBSDNameKey), kCFAllocatorDefault, 0);
+                    char bsd[64] = {0};
+                    if (!bsd_ref || CFGetTypeID(bsd_ref) != CFStringGetTypeID() ||
+                        !CFStringGetCString((CFStringRef)bsd_ref, bsd, sizeof(bsd), kCFStringEncodingUTF8) || !bsd[0]) {
+                        enumeration_error = true;
+                    } else {
+                        snprintf(targets[target_count].bsd, sizeof(targets[target_count].bsd), "%s", bsd);
+                        targets[target_count].depth = usb_iokit_depth_to_usb(media);
+                        target_count++;
+                    }
+                    if (bsd_ref) CFRelease(bsd_ref);
                 }
-                if (bsd_ref) CFRelease(bsd_ref);
             }
+            IOObjectRelease(media);
         }
-        IOObjectRelease(media);
+        if (IOIteratorIsValid(iterator)) break;
+        if (attempt == 2) {
+            enumeration_error = true;
+        } else {
+            IOIteratorReset(iterator);
+        }
     }
     IOObjectRelease(iterator);
     if (enumeration_error) {
