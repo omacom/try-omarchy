@@ -1,0 +1,1270 @@
+diff --git a/hw/net/virtio-net.c b/hw/net/virtio-net.c
+index 814b99a..5c33bb4 100644
+--- a/hw/net/virtio-net.c
++++ b/hw/net/virtio-net.c
+@@ -425,7 +425,24 @@ static int virtio_net_set_status(struct VirtIODevice *vdev, uint8_t status)
+             virtio_net_started(n, queue_status) && !n->vhost_started;
+ 
+         if (queue_started) {
++            if (q->tx_unnotified_descs > 0) {
++                if (q->tx_notify_timer) {
++                    timer_del(q->tx_notify_timer);
++                }
++                q->tx_unnotified_descs = 0;
++                virtio_notify(vdev, q->tx_vq);
++            }
+             qemu_flush_queued_packets(ncs);
++        } else {
++            if (q->tx_notify_timer) {
++                timer_del(q->tx_notify_timer);
++            }
++            if (q->tx_unnotified_descs > 0) {
++                q->tx_unnotified_descs = 0;
++                if (queue_status & VIRTIO_CONFIG_S_DRIVER_OK) {
++                    virtio_notify(vdev, q->tx_vq);
++                }
++            }
+         }
+ 
+         if (!q->tx_waiting) {
+@@ -580,6 +597,14 @@ static void virtio_net_queue_reset(VirtIODevice *vdev, uint32_t queue_index)
+         return;
+     }
+ 
++    if (queue_index & 1) {
++        VirtIONetQueue *q = &n->vqs[vq2q(queue_index)];
++        if (q->tx_notify_timer) {
++            timer_del(q->tx_notify_timer);
++        }
++        q->tx_unnotified_descs = 0;
++    }
++
+     nc = qemu_get_subqueue(n->nic, vq2q(queue_index));
+ 
+     if (!nc->peer) {
+@@ -2707,6 +2732,10 @@ static void virtio_net_tx_complete(NetClientState *nc, ssize_t len)
+     VirtIODevice *vdev = VIRTIO_DEVICE(n);
+     int ret;
+ 
++    if (q->tx_notify_timer) {
++        timer_del(q->tx_notify_timer);
++        q->tx_unnotified_descs = 0;
++    }
+     virtqueue_push(q->tx_vq, q->async_tx.elem, 0);
+     virtio_notify(vdev, q->tx_vq);
+ 
+@@ -2732,6 +2761,21 @@ static void virtio_net_tx_complete(NetClientState *nc, ssize_t len)
+     }
+ }
+ 
++static void virtio_net_tx_notify_cb(void *opaque)
++{
++    VirtIONetQueue *q = opaque;
++    VirtIONet *n = q->n;
++    VirtIODevice *vdev = VIRTIO_DEVICE(n);
++
++    if (q->tx_unnotified_descs == 0) {
++        return;
++    }
++    q->tx_unnotified_descs = 0;
++    if (vdev->vm_running && (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
++        virtio_notify(vdev, q->tx_vq);
++    }
++}
++
+ /* TX */
+ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+ {
+@@ -2739,6 +2783,7 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+     VirtIODevice *vdev = VIRTIO_DEVICE(n);
+     VirtQueueElement *elem;
+     int32_t num_packets = 0;
++    uint32_t pushed_descs = 0;
+     int queue_index = vq2q(virtio_get_queue_index(q->tx_vq));
+     if (!(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
+         return num_packets;
+@@ -2815,21 +2860,50 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+         if (ret == 0) {
+             virtio_queue_set_notification(q->tx_vq, 0);
+             q->async_tx.elem = elem;
++            if (pushed_descs > 0) {
++                if (q->tx_notify_timer) {
++                    timer_del(q->tx_notify_timer);
++                }
++                q->tx_unnotified_descs = 0;
++                virtio_notify(vdev, q->tx_vq);
++            }
+             return -EBUSY;
+         }
+ 
+ drop:
++        pushed_descs += elem->out_num;
+         virtqueue_push(q->tx_vq, elem, 0);
+-        virtio_notify(vdev, q->tx_vq);
+         g_free(elem);
+ 
+         if (++num_packets >= n->tx_burst) {
+             break;
+         }
+     }
++    if (pushed_descs > 0) {
++        uint32_t tx_notify_limit = MAX(1U, MIN(64U,
++            virtio_queue_get_num(vdev, virtio_get_queue_index(q->tx_vq)) / 4));
++        q->tx_unnotified_descs += pushed_descs;
++        if (!q->tx_notify_timer || q->tx_unnotified_descs >= tx_notify_limit) {
++            if (q->tx_notify_timer) {
++                timer_del(q->tx_notify_timer);
++            }
++            q->tx_unnotified_descs = 0;
++            virtio_notify(vdev, q->tx_vq);
++        } else if (!timer_pending(q->tx_notify_timer)) {
++            timer_mod(q->tx_notify_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000 * 1000);
++        }
++    }
+     return num_packets;
+ 
+ detach:
++    if (pushed_descs > 0) {
++        if (q->tx_notify_timer) {
++            timer_del(q->tx_notify_timer);
++        }
++        q->tx_unnotified_descs = 0;
++        virtio_notify(vdev, q->tx_vq);
++    }
+     virtqueue_detach_element(q->tx_vq, elem, 0);
+     g_free(elem);
+     return -EINVAL;
+@@ -2870,6 +2944,7 @@ static void virtio_net_handle_tx_bh(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIONet *n = VIRTIO_NET(vdev);
+     VirtIONetQueue *q = &n->vqs[vq2q(virtio_get_queue_index(vq))];
++    int32_t ret;
+ 
+     if (unlikely(n->vhost_started)) {
+         return;
+@@ -2883,13 +2958,37 @@ static void virtio_net_handle_tx_bh(VirtIODevice *vdev, VirtQueue *vq)
+     if (unlikely(q->tx_waiting)) {
+         return;
+     }
+-    q->tx_waiting = 1;
+     /* This happens when device was stopped but VCPU wasn't. */
+     if (!vdev->vm_running) {
++        q->tx_waiting = 1;
+         return;
+     }
++    if (unlikely(replay_mode != REPLAY_MODE_NONE)) {
++        q->tx_waiting = 1;
++        virtio_queue_set_notification(vq, 0);
++        replay_bh_schedule_event(q->tx_bh);
++        return;
++    }
++    if (unlikely(!(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK))) {
++        return;
++    }
++
+     virtio_queue_set_notification(vq, 0);
+-    replay_bh_schedule_event(q->tx_bh);
++    ret = virtio_net_flush_tx(q);
++    if (ret == -EBUSY || ret == -EINVAL) {
++        return;
++    }
++    if (ret >= n->tx_burst) {
++        q->tx_waiting = 1;
++        replay_bh_schedule_event(q->tx_bh);
++        return;
++    }
++    virtio_queue_set_notification(vq, 1);
++    if (unlikely(!virtio_queue_empty(vq))) {
++        virtio_queue_set_notification(vq, 0);
++        q->tx_waiting = 1;
++        replay_bh_schedule_event(q->tx_bh);
++    }
+ }
+ 
+ static void virtio_net_tx_timer(void *opaque)
+@@ -3014,6 +3113,10 @@ static void virtio_net_add_queue(VirtIONet *n, int index)
+                                                     &n->vqs[index]);
+     }
+ 
++    n->vqs[index].tx_notify_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                                 virtio_net_tx_notify_cb,
++                                                 &n->vqs[index]);
++    n->vqs[index].tx_unnotified_descs = 0;
+     n->vqs[index].tx_waiting = 0;
+     n->vqs[index].n = n;
+ }
+@@ -3034,6 +3137,11 @@ static void virtio_net_del_queue(VirtIONet *n, int index)
+         qemu_bh_delete(q->tx_bh);
+         q->tx_bh = NULL;
+     }
++    if (q->tx_notify_timer) {
++        timer_free(q->tx_notify_timer);
++        q->tx_notify_timer = NULL;
++    }
++    q->tx_unnotified_descs = 0;
+     q->tx_waiting = 0;
+     virtio_del_queue(vdev, index * 2 + 1);
+ }
+@@ -4147,6 +4255,10 @@ static void virtio_net_reset(VirtIODevice *vdev)
+ 
+     /* Flush any async TX */
+     for (i = 0;  i < n->max_queue_pairs; i++) {
++        if (n->vqs[i].tx_notify_timer) {
++            timer_del(n->vqs[i].tx_notify_timer);
++        }
++        n->vqs[i].tx_unnotified_descs = 0;
+         flush_or_purge_queued_packets(qemu_get_subqueue(n->nic, i));
+     }
+ 
+@@ -4172,11 +4284,25 @@ static void virtio_net_instance_init(Object *obj)
+ static int virtio_net_pre_save(void *opaque)
+ {
+     VirtIONet *n = opaque;
++    VirtIODevice *vdev = VIRTIO_DEVICE(n);
+ 
+     /* At this point, backend must be stopped, otherwise
+      * it might keep writing to memory. */
+     assert(!n->vhost_started);
+ 
++    for (int i = 0; i < n->max_queue_pairs; i++) {
++        VirtIONetQueue *q = &n->vqs[i];
++        if (q->tx_notify_timer) {
++            timer_del(q->tx_notify_timer);
++        }
++        if (q->tx_unnotified_descs > 0) {
++            q->tx_unnotified_descs = 0;
++            if (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK) {
++                virtio_notify(vdev, q->tx_vq);
++            }
++        }
++    }
++
+     return 0;
+ }
+ 
+diff --git a/include/hw/virtio/virtio-net.h b/include/hw/virtio/virtio-net.h
+index 371e376..5a9496a 100644
+--- a/include/hw/virtio/virtio-net.h
++++ b/include/hw/virtio/virtio-net.h
+@@ -160,6 +160,8 @@ typedef struct VirtIONetQueue {
+     VirtQueue *tx_vq;
+     QEMUTimer *tx_timer;
+     QEMUBH *tx_bh;
++    QEMUTimer *tx_notify_timer;
++    uint32_t tx_unnotified_descs;
+     uint32_t tx_waiting;
+     struct {
+         VirtQueueElement *elem;
+diff --git a/net/slirp.c b/net/slirp.c
+index 9e9941f..a879dc1 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -33,7 +33,18 @@
+ #endif
+ #include "net/eth.h"
+ #include "net/net.h"
++#include "net/checksum.h"
++#include "standard-headers/linux/virtio_net.h"
++#include "qemu/bswap.h"
++#include "qemu/iov.h"
++#include "qemu/thread.h"
++#include "qemu/rcu.h"
++#include "system/replay.h"
+ #include "clients.h"
++#ifdef CONFIG_DARWIN
++#include <sys/event.h>
++#include <pthread/qos.h>
++#endif
+ #include "hub.h"
+ #include "monitor/monitor.h"
+ #include "qemu/error-report.h"
+@@ -87,18 +98,394 @@ struct GuestFwd {
+     Slirp *slirp;
+ };
+ 
++#ifdef CONFIG_DARWIN
++#define SLIRP_KQ_WAKE_IDENT 1
++
++typedef struct SlirpPollEntry {
++    int fd;
++    int events;
++    int revents;
++} SlirpPollEntry;
++
++typedef struct SlirpKqReg {
++    int fd;
++    int events;
++    int idx;
++} SlirpKqReg;
++#endif
++
+ typedef struct SlirpState {
+     NetClientState nc;
+     QTAILQ_ENTRY(SlirpState) entry;
+     Slirp *slirp;
+     Notifier poll_notifier;
+     Notifier exit_notifier;
++    int vnet_hdr_len;
++    uint32_t guest_offloads;
++    QEMUTimer *delack_timer;
++    uint8_t tx_buf[NET_BUFSIZE];
++#ifdef CONFIG_DARWIN
++    int kq;
++    bool io_thread_started;
++    bool io_stopping;
++    bool kq_dirty;
++    bool in_io_poll;
++    QemuThread io_thread;
++    GArray *poll_entries;
++    GArray *kq_regs;
++#endif
+ #if defined(CONFIG_SMBD_COMMAND)
+     gchar *smb_dir;
+ #endif
+     GSList *fwd;
+ } SlirpState;
+ 
++#ifdef CONFIG_DARWIN
++static void net_slirp_kq_wake(SlirpState *s)
++{
++    if (!s->io_thread_started || s->kq < 0) {
++        return;
++    }
++    s->kq_dirty = true;
++    if (s->in_io_poll) {
++        return;
++    }
++    struct kevent ev;
++    EV_SET(&ev, SLIRP_KQ_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++    (void)kevent(s->kq, &ev, 1, NULL, 0, NULL);
++}
++
++static void net_slirp_kq_forget_fd(SlirpState *s, int fd)
++{
++    if (!s->io_thread_started || s->kq < 0 || fd < 0) {
++        return;
++    }
++    struct kevent del[2];
++    int ndel = 0;
++
++    if (s->kq_regs) {
++        for (guint i = 0; i < s->kq_regs->len; i++) {
++            SlirpKqReg *reg = &g_array_index(s->kq_regs, SlirpKqReg, i);
++            if (reg->fd == fd) {
++                if (reg->events & SLIRP_POLL_IN) {
++                    EV_SET(&del[ndel++], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
++                }
++                if (reg->events & SLIRP_POLL_OUT) {
++                    EV_SET(&del[ndel++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
++                }
++                g_array_remove_index_fast(s->kq_regs, i);
++                break;
++            }
++        }
++    }
++    if (ndel > 0) {
++        (void)kevent(s->kq, del, ndel, NULL, 0, NULL);
++    }
++    if (s->poll_entries) {
++        for (guint i = 0; i < s->poll_entries->len; i++) {
++            SlirpPollEntry *pe = &g_array_index(s->poll_entries, SlirpPollEntry, i);
++            if (pe->fd == fd) {
++                pe->fd = -1;
++                pe->revents = 0;
++            }
++        }
++    }
++}
++
++static int net_slirp_kq_add_poll(slirp_os_socket fd, int events, void *opaque)
++{
++    SlirpState *s = opaque;
++    int masked = 0;
++    if (events & (SLIRP_POLL_IN | SLIRP_POLL_PRI)) {
++        masked |= SLIRP_POLL_IN;
++    }
++    if (events & SLIRP_POLL_OUT) {
++        masked |= SLIRP_POLL_OUT;
++    }
++    SlirpPollEntry entry = {
++        .fd = fd,
++        .events = masked,
++        .revents = 0,
++    };
++    int idx = (int)s->poll_entries->len;
++    g_array_append_val(s->poll_entries, entry);
++    return idx;
++}
++
++static int net_slirp_kq_get_revents(int idx, void *opaque)
++{
++    SlirpState *s = opaque;
++    if (idx < 0 || (guint)idx >= s->poll_entries->len) {
++        return 0;
++    }
++    return g_array_index(s->poll_entries, SlirpPollEntry, idx).revents;
++}
++
++static void net_slirp_kq_sync(SlirpState *s)
++{
++    guint n_new = s->poll_entries->len;
++    guint n_old = s->kq_regs->len;
++
++    if (n_new == n_old) {
++        bool same = true;
++        for (guint i = 0; i < n_new; i++) {
++            const SlirpPollEntry *pe =
++                &g_array_index(s->poll_entries, SlirpPollEntry, i);
++            const SlirpKqReg *reg =
++                &g_array_index(s->kq_regs, SlirpKqReg, i);
++            if (pe->fd != reg->fd || pe->events != reg->events ||
++                (int)i != reg->idx) {
++                same = false;
++                break;
++            }
++        }
++        if (same) {
++            return;
++        }
++    }
++
++    GArray *changes = g_array_new(FALSE, FALSE, sizeof(struct kevent));
++    for (guint i = 0; i < n_old; i++) {
++        const SlirpKqReg *reg = &g_array_index(s->kq_regs, SlirpKqReg, i);
++        int desired = 0;
++        for (guint j = 0; j < n_new; j++) {
++            const SlirpPollEntry *pe =
++                &g_array_index(s->poll_entries, SlirpPollEntry, j);
++            if (pe->fd == reg->fd) {
++                desired = pe->events;
++                break;
++            }
++        }
++        if ((reg->events & SLIRP_POLL_IN) && !(desired & SLIRP_POLL_IN)) {
++            struct kevent ev;
++            EV_SET(&ev, reg->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
++            g_array_append_val(changes, ev);
++        }
++        if ((reg->events & SLIRP_POLL_OUT) && !(desired & SLIRP_POLL_OUT)) {
++            struct kevent ev;
++            EV_SET(&ev, reg->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
++            g_array_append_val(changes, ev);
++        }
++    }
++
++    GArray *next_regs = g_array_sized_new(FALSE, FALSE, sizeof(SlirpKqReg), n_new);
++    for (guint j = 0; j < n_new; j++) {
++        const SlirpPollEntry *pe =
++            &g_array_index(s->poll_entries, SlirpPollEntry, j);
++        int prev_events = 0;
++        int prev_idx = -1;
++        for (guint i = 0; i < n_old; i++) {
++            const SlirpKqReg *reg = &g_array_index(s->kq_regs, SlirpKqReg, i);
++            if (reg->fd == pe->fd) {
++                prev_events = reg->events;
++                prev_idx = reg->idx;
++                break;
++            }
++        }
++        if ((pe->events & SLIRP_POLL_IN) &&
++            (!(prev_events & SLIRP_POLL_IN) || prev_idx != (int)j)) {
++            struct kevent ev;
++            EV_SET(&ev, pe->fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(intptr_t)j);
++            g_array_append_val(changes, ev);
++        }
++        if ((pe->events & SLIRP_POLL_OUT) &&
++            (!(prev_events & SLIRP_POLL_OUT) || prev_idx != (int)j)) {
++            struct kevent ev;
++            EV_SET(&ev, pe->fd, EVFILT_WRITE, EV_ADD, 0, 0, (void *)(intptr_t)j);
++            g_array_append_val(changes, ev);
++        }
++        SlirpKqReg nr = { .fd = pe->fd, .events = pe->events, .idx = (int)j };
++        g_array_append_val(next_regs, nr);
++    }
++
++    if (changes->len > 0) {
++        GArray *receipts = g_array_sized_new(FALSE, FALSE, sizeof(struct kevent),
++                                             changes->len);
++        for (guint i = 0; i < changes->len; i++) {
++            g_array_index(changes, struct kevent, i).flags |= EV_RECEIPT;
++        }
++        g_array_set_size(receipts, changes->len);
++        int nr = kevent(s->kq, (struct kevent *)changes->data,
++                        (int)changes->len,
++                        (struct kevent *)receipts->data,
++                        (int)receipts->len, NULL);
++        if (nr != (int)changes->len) {
++            g_array_free(receipts, TRUE);
++            g_array_free(changes, TRUE);
++            g_array_free(next_regs, TRUE);
++            return;
++        }
++        for (int i = 0; i < nr; i++) {
++            const struct kevent *rc = &g_array_index(receipts, struct kevent, i);
++            const struct kevent *ch = &g_array_index(changes, struct kevent, i);
++            if (!(rc->flags & EV_ERROR) || rc->data == 0) {
++                continue;
++            }
++            int bit = (ch->filter == EVFILT_READ) ? SLIRP_POLL_IN :
++                      (ch->filter == EVFILT_WRITE) ? SLIRP_POLL_OUT : 0;
++            if (!bit) {
++                continue;
++            }
++            if (ch->flags & EV_ADD) {
++                for (guint k = 0; k < next_regs->len; k++) {
++                    SlirpKqReg *reg = &g_array_index(next_regs, SlirpKqReg, k);
++                    if (reg->fd == (int)ch->ident) {
++                        reg->events &= ~bit;
++                        break;
++                    }
++                }
++            } else if ((ch->flags & EV_DELETE) &&
++                       rc->data != ENOENT && rc->data != EBADF) {
++                bool found = false;
++                for (guint k = 0; k < next_regs->len; k++) {
++                    SlirpKqReg *reg = &g_array_index(next_regs, SlirpKqReg, k);
++                    if (reg->fd == (int)ch->ident) {
++                        reg->events |= bit;
++                        found = true;
++                        break;
++                    }
++                }
++                if (!found) {
++                    SlirpKqReg retained = {
++                        .fd = (int)ch->ident,
++                        .events = bit,
++                        .idx = -1,
++                    };
++                    g_array_append_val(next_regs, retained);
++                }
++            }
++        }
++        g_array_free(receipts, TRUE);
++    }
++    g_array_free(changes, TRUE);
++    g_array_free(s->kq_regs, TRUE);
++    s->kq_regs = next_regs;
++}
++
++static void *net_slirp_io_thread(void *opaque)
++{
++    SlirpState *s = opaque;
++    struct kevent evs[64];
++    int64_t deadline_us = INT64_MAX;
++
++    rcu_register_thread();
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++
++    bql_lock();
++    if (!qatomic_read(&s->io_stopping)) {
++        uint32_t timeout_ms = UINT32_MAX;
++        g_array_set_size(s->poll_entries, 0);
++        slirp_pollfds_fill_socket(s->slirp, &timeout_ms,
++                                  net_slirp_kq_add_poll, s);
++        net_slirp_kq_sync(s);
++        s->kq_dirty = false;
++        deadline_us = (timeout_ms == UINT32_MAX)
++                      ? INT64_MAX
++                      : g_get_monotonic_time() + (int64_t)timeout_ms * 1000LL;
++    }
++    bql_unlock();
++
++    for (;;) {
++        if (qatomic_read(&s->io_stopping)) {
++            break;
++        }
++
++        struct timespec ts;
++        struct timespec *tsp = NULL;
++        if (deadline_us != INT64_MAX) {
++            int64_t rem_us = deadline_us - g_get_monotonic_time();
++            if (rem_us < 0) {
++                rem_us = 0;
++            }
++            ts.tv_sec = rem_us / 1000000LL;
++            ts.tv_nsec = (long)(rem_us % 1000000LL) * 1000L;
++            tsp = &ts;
++        }
++
++        int n = kevent(s->kq, NULL, 0, evs, ARRAY_SIZE(evs), tsp);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++
++        if (qatomic_read(&s->io_stopping)) {
++            break;
++        }
++
++        int64_t now_us = g_get_monotonic_time();
++        bool timer_due = (deadline_us != INT64_MAX && now_us >= deadline_us);
++        int select_error = (n < 0) ? 1 : 0;
++        bool need_poll = (n <= 0) || timer_due;
++        bool need_sync = (n <= 0) || timer_due;
++
++        bql_lock();
++        if (!qatomic_read(&s->io_stopping)) {
++            s->in_io_poll = true;
++            for (guint i = 0; i < s->poll_entries->len; i++) {
++                g_array_index(s->poll_entries, SlirpPollEntry, i).revents = 0;
++            }
++            if (n > 0) {
++                for (int i = 0; i < n; i++) {
++                    if (evs[i].filter == EVFILT_USER) {
++                        need_sync = true;
++                        continue;
++                    }
++                    int idx = (int)(intptr_t)evs[i].udata;
++                    if (idx >= 0 && (guint)idx < s->poll_entries->len) {
++                        SlirpPollEntry *pe =
++                            &g_array_index(s->poll_entries, SlirpPollEntry, idx);
++                        if (pe->fd == (int)evs[i].ident) {
++                            int rev = 0;
++                            if (evs[i].filter == EVFILT_READ) {
++                                rev |= SLIRP_POLL_IN;
++                            } else if (evs[i].filter == EVFILT_WRITE) {
++                                rev |= SLIRP_POLL_OUT;
++                                need_sync = true;
++                            }
++                            if (evs[i].flags & EV_EOF) {
++                                rev |= SLIRP_POLL_HUP;
++                                need_sync = true;
++                            }
++                            if (evs[i].flags & EV_ERROR) {
++                                rev |= SLIRP_POLL_ERR;
++                                need_sync = true;
++                            }
++                            pe->revents |= rev;
++                            need_poll = true;
++                        }
++                    }
++                }
++            }
++            if (need_poll) {
++                slirp_pollfds_poll(s->slirp, select_error,
++                                   net_slirp_kq_get_revents, s);
++            }
++            if (need_sync || s->kq_dirty) {
++                uint32_t timeout_ms = UINT32_MAX;
++                g_array_set_size(s->poll_entries, 0);
++                slirp_pollfds_fill_socket(s->slirp, &timeout_ms,
++                                          net_slirp_kq_add_poll, s);
++                net_slirp_kq_sync(s);
++                s->kq_dirty = false;
++                int64_t cand_us = (timeout_ms == UINT32_MAX)
++                                  ? INT64_MAX
++                                  : g_get_monotonic_time() +
++                                    (int64_t)timeout_ms * 1000LL;
++                if (need_poll) {
++                    deadline_us = cand_us;
++                } else if (cand_us < deadline_us) {
++                    deadline_us = cand_us;
++                }
++            }
++            s->in_io_poll = false;
++        }
++        bql_unlock();
++    }
++
++    rcu_unregister_thread();
++    return NULL;
++}
++#endif
++
+ static struct slirp_config_str *slirp_configs;
+ static QTAILQ_HEAD(, SlirpState) slirp_stacks =
+     QTAILQ_HEAD_INITIALIZER(slirp_stacks);
+@@ -114,32 +501,430 @@ static void slirp_smb_cleanup(SlirpState *s);
+ static inline void slirp_smb_cleanup(SlirpState *s) { }
+ #endif
+ 
++static ssize_t net_slirp_deliver_packet(SlirpState *s, const void *pkt,
++                                        size_t pkt_len,
++                                        const SlirpPacketMeta *meta)
++{
++    uint8_t min_pkt[ETH_ZLEN];
++    size_t min_pktsz = sizeof(min_pkt);
++
++    if (s->vnet_hdr_len == 0) {
++        if (net_peer_needs_padding(&s->nc)) {
++            if (eth_pad_short_frame(min_pkt, &min_pktsz, pkt, pkt_len)) {
++                pkt = min_pkt;
++                pkt_len = min_pktsz;
++            }
++        }
++        return qemu_send_packet(&s->nc, pkt, pkt_len);
++    }
++
++    if ((size_t)s->vnet_hdr_len > sizeof(struct virtio_net_hdr_mrg_rxbuf) ||
++        pkt_len > NET_BUFSIZE - (size_t)s->vnet_hdr_len) {
++        return -1;
++    }
++
++    struct virtio_net_hdr_mrg_rxbuf vhdr = { 0 };
++    if (meta) {
++        if (meta->flags & SLIRP_PKT_CSUM_PARTIAL) {
++            vhdr.hdr.flags |= VIRTIO_NET_HDR_F_NEEDS_CSUM;
++            vhdr.hdr.hdr_len = cpu_to_le16(meta->hdr_len);
++            vhdr.hdr.csum_start = cpu_to_le16(meta->csum_start);
++            vhdr.hdr.csum_offset = cpu_to_le16(meta->csum_offset);
++        } else if (meta->flags & SLIRP_PKT_CSUM_VALID) {
++            vhdr.hdr.flags |= VIRTIO_NET_HDR_F_DATA_VALID;
++        }
++        if (meta->flags & SLIRP_PKT_GSO_TCPV4) {
++            vhdr.hdr.gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
++            vhdr.hdr.gso_size = cpu_to_le16(meta->gso_size);
++        } else if (meta->flags & SLIRP_PKT_GSO_TCPV6) {
++            vhdr.hdr.gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
++            vhdr.hdr.gso_size = cpu_to_le16(meta->gso_size);
++        }
++    }
++
++    struct iovec iov[2] = {
++        { .iov_base = &vhdr, .iov_len = (size_t)s->vnet_hdr_len },
++        { .iov_base = (void *)pkt, .iov_len = pkt_len },
++    };
++
++    ssize_t ret = qemu_sendv_packet(&s->nc, iov, 2);
++    if (ret < 0) {
++        return ret;
++    }
++    if (ret <= s->vnet_hdr_len) {
++        return 0;
++    }
++    return ret - s->vnet_hdr_len;
++}
++
+ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
+                                      void *opaque)
++{
++    return net_slirp_deliver_packet(opaque, pkt, pkt_len, NULL);
++}
++
++static ssize_t net_slirp_send_packet_offload(const void *pkt, size_t pkt_len,
++                                             const SlirpPacketMeta *meta,
++                                             void *opaque)
++{
++    return net_slirp_deliver_packet(opaque, pkt, pkt_len, meta);
++}
++
++static ssize_t net_slirp_send_packet_offload_iov(const SlirpIovec *iov,
++                                                 int iovcnt,
++                                                 const SlirpPacketMeta *meta,
++                                                 void *opaque)
+ {
+     SlirpState *s = opaque;
+-    uint8_t min_pkt[ETH_ZLEN];
+-    size_t min_pktsz = sizeof(min_pkt);
+ 
+-    if (net_peer_needs_padding(&s->nc)) {
+-        if (eth_pad_short_frame(min_pkt, &min_pktsz, pkt, pkt_len)) {
+-            pkt = min_pkt;
+-            pkt_len = min_pktsz;
++    if (s->vnet_hdr_len == 0 || iovcnt <= 0 || iovcnt > 3 ||
++        (size_t)s->vnet_hdr_len > sizeof(struct virtio_net_hdr_mrg_rxbuf)) {
++        return -1;
++    }
++
++    size_t pkt_len = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        pkt_len += iov[i].iov_len;
++    }
++    if (pkt_len > NET_BUFSIZE - (size_t)s->vnet_hdr_len) {
++        return -1;
++    }
++
++    struct virtio_net_hdr_mrg_rxbuf vhdr = { 0 };
++    if (meta) {
++        if (meta->flags & SLIRP_PKT_CSUM_PARTIAL) {
++            vhdr.hdr.flags |= VIRTIO_NET_HDR_F_NEEDS_CSUM;
++            vhdr.hdr.hdr_len = cpu_to_le16(meta->hdr_len);
++            vhdr.hdr.csum_start = cpu_to_le16(meta->csum_start);
++            vhdr.hdr.csum_offset = cpu_to_le16(meta->csum_offset);
++        } else if (meta->flags & SLIRP_PKT_CSUM_VALID) {
++            vhdr.hdr.flags |= VIRTIO_NET_HDR_F_DATA_VALID;
++        }
++        if (meta->flags & SLIRP_PKT_GSO_TCPV4) {
++            vhdr.hdr.gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
++            vhdr.hdr.gso_size = cpu_to_le16(meta->gso_size);
++        } else if (meta->flags & SLIRP_PKT_GSO_TCPV6) {
++            vhdr.hdr.gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
++            vhdr.hdr.gso_size = cpu_to_le16(meta->gso_size);
++        }
++    }
++
++    struct iovec qiov[4];
++    qiov[0].iov_base = &vhdr;
++    qiov[0].iov_len = (size_t)s->vnet_hdr_len;
++    for (int i = 0; i < iovcnt; i++) {
++        qiov[i + 1].iov_base = (void *)iov[i].iov_base;
++        qiov[i + 1].iov_len = iov[i].iov_len;
++    }
++
++    ssize_t ret = qemu_sendv_packet(&s->nc, qiov, iovcnt + 1);
++    if (ret < 0) {
++        return ret;
++    }
++    if (ret <= s->vnet_hdr_len) {
++        return 0;
++    }
++    return ret - s->vnet_hdr_len;
++}
++
++static void net_slirp_delack_timer_cb(void *opaque)
++{
++    SlirpState *s = opaque;
++    slirp_fasttimo(s->slirp);
++}
++
++static void net_slirp_schedule_delack(SlirpState *s)
++{
++    if (s->delack_timer && slirp_needs_fasttimo(s->slirp) &&
++        !timer_pending(s->delack_timer)) {
++        timer_mod(s->delack_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * 1000);
++    }
++}
++
++static void net_slirp_process_tx(SlirpState *s, uint8_t *buf, size_t size)
++{
++    if (s->vnet_hdr_len == 0) {
++        slirp_input(s->slirp, buf, size);
++        net_slirp_schedule_delack(s);
++        return;
++    }
++
++    if (size < (size_t)s->vnet_hdr_len + ETH_HLEN) {
++        return;
++    }
++
++    struct virtio_net_hdr hdr;
++    memcpy(&hdr, buf, sizeof(hdr));
++    uint8_t flags = hdr.flags;
++    uint8_t base_gso = hdr.gso_type & ~VIRTIO_NET_HDR_GSO_ECN;
++    uint16_t gso_size = le16_to_cpu(hdr.gso_size);
++    uint16_t csum_start = le16_to_cpu(hdr.csum_start);
++    uint16_t csum_offset = le16_to_cpu(hdr.csum_offset);
++
++    if (flags & ~(VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID)) {
++        return;
++    }
++    if (base_gso != VIRTIO_NET_HDR_GSO_NONE &&
++        base_gso != VIRTIO_NET_HDR_GSO_TCPV4 &&
++        base_gso != VIRTIO_NET_HDR_GSO_TCPV6) {
++        return;
++    }
++    if (base_gso != VIRTIO_NET_HDR_GSO_NONE) {
++        if (gso_size == 0 || !(flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)) {
++            return;
++        }
++    }
++
++    uint8_t *frame = buf + s->vnet_hdr_len;
++    size_t frame_len = size - (size_t)s->vnet_hdr_len;
++    SlirpPacketMeta meta = { 0 };
++    const SlirpPacketMeta *meta_ptr = NULL;
++
++    if (flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
++        if (csum_start < ETH_HLEN || csum_start >= frame_len ||
++            csum_offset > frame_len - csum_start - 2) {
++            return;
++        }
++
++        uint16_t ethertype = lduw_be_p(frame + 12);
++        bool tcp_offloaded = false;
++        size_t csum_len = frame_len - csum_start;
++        bool is_udp = false;
++
++        if (ethertype == ETH_P_IP && frame_len >= ETH_HLEN + 20) {
++            uint8_t ip_v = frame[ETH_HLEN] >> 4;
++            size_t ihl = (size_t)(frame[ETH_HLEN] & 0x0f) << 2;
++            uint16_t ip_len = lduw_be_p(frame + ETH_HLEN + 2);
++            uint16_t ip_off = lduw_be_p(frame + ETH_HLEN + 6);
++            uint8_t proto = frame[ETH_HLEN + 9];
++
++            if (ip_v == 4 && ihl >= 20 && ihl <= frame_len - ETH_HLEN &&
++                ip_len >= ihl && ip_len <= frame_len - ETH_HLEN) {
++                if ((ip_off & ~0x4000) == 0 && proto == IP_PROTO_TCP &&
++                    ip_len >= ihl + 20 && csum_start == ETH_HLEN + ihl &&
++                    csum_offset == 16 &&
++                    (base_gso == VIRTIO_NET_HDR_GSO_NONE ||
++                     base_gso == VIRTIO_NET_HDR_GSO_TCPV4)) {
++                    meta.flags = SLIRP_PKT_CSUM_VALID;
++                    if (base_gso == VIRTIO_NET_HDR_GSO_TCPV4) {
++                        meta.flags |= SLIRP_PKT_GSO_TCPV4;
++                        meta.gso_size = gso_size;
++                    }
++                    meta_ptr = &meta;
++                    tcp_offloaded = true;
++                } else if (ETH_HLEN + (size_t)ip_len >= csum_start) {
++                    csum_len = ETH_HLEN + (size_t)ip_len - csum_start;
++                    is_udp = ((ip_off & ~0x4000) == 0 &&
++                              proto == IP_PROTO_UDP && csum_offset == 6);
++                }
++            }
++        } else if (ethertype == ETH_P_IPV6 && frame_len >= ETH_HLEN + 40) {
++            uint8_t ip_v = frame[ETH_HLEN] >> 4;
++            uint16_t ip6_pl = lduw_be_p(frame + ETH_HLEN + 4);
++            uint8_t nh = frame[ETH_HLEN + 6];
++
++            if (ip_v == 6 && (size_t)ip6_pl <= frame_len - ETH_HLEN - 40) {
++                if (nh == IP_PROTO_TCP && ip6_pl >= 20 &&
++                    csum_start == ETH_HLEN + 40 && csum_offset == 16 &&
++                    (base_gso == VIRTIO_NET_HDR_GSO_NONE ||
++                     base_gso == VIRTIO_NET_HDR_GSO_TCPV6)) {
++                    meta.flags = SLIRP_PKT_CSUM_VALID;
++                    if (base_gso == VIRTIO_NET_HDR_GSO_TCPV6) {
++                        meta.flags |= SLIRP_PKT_GSO_TCPV6;
++                        meta.gso_size = gso_size;
++                    }
++                    meta_ptr = &meta;
++                    tcp_offloaded = true;
++                } else if (ETH_HLEN + 40 + (size_t)ip6_pl >= csum_start) {
++                    csum_len = ETH_HLEN + 40 + (size_t)ip6_pl - csum_start;
++                    is_udp = (nh == IP_PROTO_UDP && csum_offset == 6);
++                }
++            }
++        }
++
++        if (!tcp_offloaded) {
++            if (base_gso != VIRTIO_NET_HDR_GSO_NONE) {
++                return;
++            }
++            if (csum_len < (size_t)csum_offset + 2) {
++                return;
++            }
++            uint32_t sum = net_checksum_add(csum_len, frame + csum_start);
++            uint16_t csum = net_checksum_finish(sum);
++            if (is_udp && csum == 0) {
++                csum = 0xffff;
++            }
++            stw_be_p(frame + csum_start + csum_offset, csum);
+         }
+     }
+ 
+-    return qemu_send_packet(&s->nc, pkt, pkt_len);
++    slirp_input_offload(s->slirp, frame, frame_len, meta_ptr);
++    net_slirp_schedule_delack(s);
+ }
+ 
+ static ssize_t net_slirp_receive(NetClientState *nc, const uint8_t *buf, size_t size)
+ {
+     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
+ 
+-    slirp_input(s->slirp, buf, size);
++    if (s->vnet_hdr_len == 0) {
++        slirp_input(s->slirp, buf, size);
++        net_slirp_schedule_delack(s);
++        return size;
++    }
++
++    if (size > sizeof(s->tx_buf)) {
++        return size;
++    }
++    memcpy(s->tx_buf, buf, size);
++    net_slirp_process_tx(s, s->tx_buf, size);
++    return size;
++}
++
++static ssize_t net_slirp_receive_iov(NetClientState *nc,
++                                     const struct iovec *iov, int iovcnt)
++{
++    SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
++    size_t size = iov_size(iov, iovcnt);
++
++    if (size > sizeof(s->tx_buf)) {
++        return size;
++    }
++
++    if (s->vnet_hdr_len > 0 && iovcnt > 0 && iovcnt <= 64 &&
++        size >= (size_t)s->vnet_hdr_len + ETH_HLEN + 20) {
++        uint8_t hdr_buf[128];
++        size_t hdr_copy = size < sizeof(hdr_buf) ? size : sizeof(hdr_buf);
++        iov_to_buf(iov, iovcnt, 0, hdr_buf, hdr_copy);
++
++        struct virtio_net_hdr hdr;
++        memcpy(&hdr, hdr_buf, sizeof(hdr));
++        uint8_t flags = hdr.flags;
++        uint8_t base_gso = hdr.gso_type & ~VIRTIO_NET_HDR_GSO_ECN;
++        uint16_t gso_size = le16_to_cpu(hdr.gso_size);
++        uint16_t csum_start = le16_to_cpu(hdr.csum_start);
++        uint16_t csum_offset = le16_to_cpu(hdr.csum_offset);
++
++        if ((flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) &&
++            !(flags & ~(VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID)) &&
++            (base_gso == VIRTIO_NET_HDR_GSO_NONE ||
++             ((base_gso == VIRTIO_NET_HDR_GSO_TCPV4 ||
++               base_gso == VIRTIO_NET_HDR_GSO_TCPV6) && gso_size > 0))) {
++            const uint8_t *frame = hdr_buf + s->vnet_hdr_len;
++            size_t frame_len = size - (size_t)s->vnet_hdr_len;
++            size_t avail_hdr = hdr_copy - (size_t)s->vnet_hdr_len;
++            if (csum_start >= ETH_HLEN && csum_start < frame_len &&
++                csum_offset <= frame_len - csum_start - 2 &&
++                avail_hdr >= ETH_HLEN + 20) {
++                uint16_t ethertype = lduw_be_p(frame + 12);
++                SlirpPacketMeta meta = { 0 };
++                bool tcp_fast = false;
++
++                if (ethertype == ETH_P_IP && avail_hdr >= ETH_HLEN + 20) {
++                    uint8_t ip_v = frame[ETH_HLEN] >> 4;
++                    size_t ihl = (size_t)(frame[ETH_HLEN] & 0x0f) << 2;
++                    uint16_t ip_len = lduw_be_p(frame + ETH_HLEN + 2);
++                    uint16_t ip_off = lduw_be_p(frame + ETH_HLEN + 6);
++                    uint8_t proto = frame[ETH_HLEN + 9];
++                    if (ip_v == 4 && ihl >= 20 && ihl <= avail_hdr - ETH_HLEN &&
++                        ihl <= frame_len - ETH_HLEN &&
++                        ip_len >= ihl + 20 && ip_len <= frame_len - ETH_HLEN &&
++                        (ip_off & ~0x4000) == 0 && proto == IP_PROTO_TCP &&
++                        csum_start == ETH_HLEN + ihl && csum_offset == 16 &&
++                        (base_gso == VIRTIO_NET_HDR_GSO_NONE ||
++                         base_gso == VIRTIO_NET_HDR_GSO_TCPV4)) {
++                        meta.flags = SLIRP_PKT_CSUM_VALID;
++                        if (base_gso == VIRTIO_NET_HDR_GSO_TCPV4) {
++                            meta.flags |= SLIRP_PKT_GSO_TCPV4;
++                            meta.gso_size = gso_size;
++                        }
++                        tcp_fast = true;
++                    }
++                } else if (ethertype == ETH_P_IPV6 && avail_hdr >= ETH_HLEN + 40) {
++                    uint8_t ip_v = frame[ETH_HLEN] >> 4;
++                    uint16_t ip6_pl = lduw_be_p(frame + ETH_HLEN + 4);
++                    uint8_t nh = frame[ETH_HLEN + 6];
++                    if (ip_v == 6 && ip6_pl >= 20 &&
++                        (size_t)ip6_pl <= frame_len - ETH_HLEN - 40 &&
++                        nh == IP_PROTO_TCP && csum_start == ETH_HLEN + 40 &&
++                        csum_offset == 16 &&
++                        (base_gso == VIRTIO_NET_HDR_GSO_NONE ||
++                         base_gso == VIRTIO_NET_HDR_GSO_TCPV6)) {
++                        meta.flags = SLIRP_PKT_CSUM_VALID;
++                        if (base_gso == VIRTIO_NET_HDR_GSO_TCPV6) {
++                            meta.flags |= SLIRP_PKT_GSO_TCPV6;
++                            meta.gso_size = gso_size;
++                        }
++                        tcp_fast = true;
++                    }
++                }
++
++                if (tcp_fast) {
++                    SlirpIovec siov[64];
++                    for (int i = 0; i < iovcnt; i++) {
++                        siov[i].iov_base = iov[i].iov_base;
++                        siov[i].iov_len = iov[i].iov_len;
++                    }
++                    slirp_input_offload_iov(s->slirp, siov, iovcnt,
++                                            (size_t)s->vnet_hdr_len, frame_len,
++                                            &meta);
++                    net_slirp_schedule_delack(s);
++                    return size;
++                }
++            }
++        }
++    }
+ 
++    iov_to_buf(iov, iovcnt, 0, s->tx_buf, size);
++    net_slirp_process_tx(s, s->tx_buf, size);
+     return size;
+ }
+ 
++static bool net_slirp_has_vnet_hdr(NetClientState *nc)
++{
++    return true;
++}
++
++static bool net_slirp_has_vnet_hdr_len(NetClientState *nc, int len)
++{
++    return len == sizeof(struct virtio_net_hdr) ||
++           len == sizeof(struct virtio_net_hdr_mrg_rxbuf);
++}
++
++static void net_slirp_set_vnet_hdr_len(NetClientState *nc, int len)
++{
++    SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
++
++    assert(net_slirp_has_vnet_hdr_len(nc, len));
++    s->vnet_hdr_len = len;
++    slirp_set_offload_iov(s->slirp,
++                          (len > 0 && s->guest_offloads != 0)
++                          ? net_slirp_send_packet_offload_iov
++                          : NULL);
++}
++
++static void net_slirp_set_offload(NetClientState *nc, const NetOffloads *ol)
++{
++    SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
++    uint32_t offloads = 0;
++
++    if (ol->csum) {
++        offloads |= SLIRP_PKT_CSUM_PARTIAL;
++        if (ol->tso4) {
++            offloads |= SLIRP_PKT_GSO_TCPV4;
++        }
++        if (ol->tso6) {
++            offloads |= SLIRP_PKT_GSO_TCPV6;
++        }
++    }
++    s->guest_offloads = offloads;
++    slirp_set_offload_iov(s->slirp,
++                          (s->vnet_hdr_len > 0 && offloads != 0)
++                          ? net_slirp_send_packet_offload_iov
++                          : NULL);
++    slirp_set_offload(s->slirp, offloads, net_slirp_send_packet_offload);
++}
++
+ static void slirp_smb_exit(Notifier *n, void *data)
+ {
+     SlirpState *s = container_of(n, SlirpState, exit_notifier);
+@@ -158,8 +943,36 @@ static void net_slirp_cleanup(NetClientState *nc)
+ {
+     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
+ 
++    if (s->delack_timer) {
++        timer_free(s->delack_timer);
++        s->delack_timer = NULL;
++    }
++#ifdef CONFIG_DARWIN
++    if (s->io_thread_started) {
++        qatomic_set(&s->io_stopping, true);
++        net_slirp_kq_wake(s);
++        bql_unlock();
++        qemu_thread_join(&s->io_thread);
++        bql_lock();
++        s->io_thread_started = false;
++    }
++    if (s->kq >= 0) {
++        close(s->kq);
++        s->kq = -1;
++    }
++    if (s->poll_entries) {
++        g_array_free(s->poll_entries, TRUE);
++        s->poll_entries = NULL;
++    }
++    if (s->kq_regs) {
++        g_array_free(s->kq_regs, TRUE);
++        s->kq_regs = NULL;
++    }
++#endif
+     g_slist_free_full(s->fwd, slirp_free_fwd);
+-    main_loop_poll_remove_notifier(&s->poll_notifier);
++    if (s->poll_notifier.notify) {
++        main_loop_poll_remove_notifier(&s->poll_notifier);
++    }
+     unregister_savevm(NULL, "slirp", s->slirp);
+     slirp_cleanup(s->slirp);
+     if (s->exit_notifier.notify) {
+@@ -173,7 +986,12 @@ static NetClientInfo net_slirp_info = {
+     .type = NET_CLIENT_DRIVER_USER,
+     .size = sizeof(SlirpState),
+     .receive = net_slirp_receive,
++    .receive_iov = net_slirp_receive_iov,
+     .cleanup = net_slirp_cleanup,
++    .has_vnet_hdr = net_slirp_has_vnet_hdr,
++    .has_vnet_hdr_len = net_slirp_has_vnet_hdr_len,
++    .set_vnet_hdr_len = net_slirp_set_vnet_hdr_len,
++    .set_offload = net_slirp_set_offload,
+ };
+ 
+ static void net_slirp_guest_error(const char *msg, void *opaque)
+@@ -267,6 +1085,15 @@ static void net_slirp_register_poll_sock(slirp_os_socket fd, void *opaque)
+         msg = g_win32_error_message(WSAGetLastError());
+         warn_report("failed to WSAEventSelect(): %s", msg);
+     }
++#elif defined(CONFIG_DARWIN)
++    SlirpState *s = opaque;
++    if (s->io_thread_started) {
++        net_slirp_kq_wake(s);
++    } else {
++        qemu_notify_event();
++    }
++#else
++    qemu_notify_event();
+ #endif
+ }
+ 
+@@ -279,11 +1106,28 @@ static void net_slirp_unregister_poll_sock(slirp_os_socket fd, void *opaque)
+         msg = g_win32_error_message(WSAGetLastError());
+         warn_report("failed to WSAEventSelect(): %s", msg);
+     }
++#elif defined(CONFIG_DARWIN)
++    SlirpState *s = opaque;
++    if (s->io_thread_started) {
++        net_slirp_kq_forget_fd(s, fd);
++        net_slirp_kq_wake(s);
++    } else {
++        qemu_notify_event();
++    }
++#else
++    qemu_notify_event();
+ #endif
+ }
+ 
+ static void net_slirp_notify(void *opaque)
+ {
++#ifdef CONFIG_DARWIN
++    SlirpState *s = opaque;
++    if (s->io_thread_started) {
++        net_slirp_kq_wake(s);
++        return;
++    }
++#endif
+     qemu_notify_event();
+ }
+ 
+@@ -664,6 +1508,12 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     cfg.vdnssearch = dnssearch;
+     cfg.vdomainname = vdomainname;
+     s->slirp = slirp_new(&cfg, &slirp_cb, s);
++#ifdef CONFIG_DARWIN
++    s->kq = -1;
++#endif
++    s->delack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                   net_slirp_delack_timer_cb, s);
++    slirp_set_offload(s->slirp, 0, net_slirp_send_packet_offload);
+     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
+ 
+     /*
+@@ -678,8 +1528,30 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     register_savevm_live("slirp", VMSTATE_INSTANCE_ID_ANY,
+                          slirp_state_version(), &savevm_slirp_state, s->slirp);
+ 
++#ifdef CONFIG_DARWIN
++    if (replay_mode == REPLAY_MODE_NONE) {
++        s->kq = kqueue();
++    }
++    if (s->kq >= 0) {
++        struct kevent ev;
++        EV_SET(&ev, SLIRP_KQ_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0,
++               NULL);
++        if (kevent(s->kq, &ev, 1, NULL, 0, NULL) == 0) {
++            s->poll_entries = g_array_new(FALSE, FALSE, sizeof(SlirpPollEntry));
++            s->kq_regs = g_array_new(FALSE, FALSE, sizeof(SlirpKqReg));
++        } else {
++            close(s->kq);
++            s->kq = -1;
++        }
++    }
++    if (s->kq < 0) {
++        s->poll_notifier.notify = net_slirp_poll_notify;
++        main_loop_poll_add_notifier(&s->poll_notifier);
++    }
++#else
+     s->poll_notifier.notify = net_slirp_poll_notify;
+     main_loop_poll_add_notifier(&s->poll_notifier);
++#endif
+ 
+     for (config = slirp_configs; config; config = config->next) {
+         if (config->flags & SLIRP_CFG_HOSTFWD) {
+@@ -700,6 +1572,14 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     }
+ #endif
+ 
++#ifdef CONFIG_DARWIN
++    if (s->kq >= 0) {
++        s->io_thread_started = true;
++        qemu_thread_create(&s->io_thread, "slirp-io",
++                           net_slirp_io_thread, s, QEMU_THREAD_JOINABLE);
++    }
++#endif
++
+     s->exit_notifier.notify = slirp_smb_exit;
+     qemu_add_exit_notifier(&s->exit_notifier);
+     return 0;

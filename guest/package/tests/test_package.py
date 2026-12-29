@@ -55,6 +55,40 @@ class PackageLayout(unittest.TestCase):
         environment = (FILES / "usr/lib/environment.d/90-try-omarchy.conf").read_text()
         self.assertIn("\nAQ_NO_ATOMIC=1\n", environment)
 
+    def test_network_sysctl_enables_socket_busy_read_without_busy_poll(self):
+        sysctl_conf = (FILES / "usr/lib/sysctl.d/90-try-omarchy-network.conf").read_text()
+        self.assertEqual(sysctl_conf.strip(), "net.core.busy_read = 100")
+        self.assertNotIn("busy_poll", sysctl_conf)
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "sysctl.log"
+            fake_sysctl = tmp / "systemd-sysctl"
+            fake_sysctl.write_text('#!/bin/bash\nprintf \'%s\\n\' "$*" >>"$SYSCTL_LOG"\n')
+            fake_sysctl.chmod(0o755)
+            fake_systemctl = tmp / "systemctl"
+            fake_systemctl.write_text("#!/bin/bash\nexit 0\n")
+            fake_systemctl.chmod(0o755)
+            vercmp = tmp / "vercmp"
+            vercmp.write_text('#!/usr/bin/python3\nimport re, sys\n'
+                              'a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\n'
+                              'print((a > b) - (a < b))\n')
+            vercmp.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "SYSCTL_LOG": str(log),
+                "TRY_OMARCHY_SYSTEMD_SYSCTL": str(fake_sysctl),
+            }
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-60 0.1.0-59', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertEqual(log.read_text().splitlines(), ["--prefix=net.core.busy_read"])
+
+            log.write_text("")
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-61 0.1.0-60', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertEqual(log.read_text().splitlines(), [])
+
     def test_pinch_touchpad_alone_skips_libinput_jump_detection(self):
         quirks = (FILES / "usr/share/libinput/90-try-omarchy.quirks").read_text()
         sections = [line for line in quirks.splitlines() if line.startswith("[")]

@@ -91,6 +91,8 @@ blk_iothread_patch="$native_dir/patches/qemu-darwin-blk-iothread.patch"
 slirp_patch="$native_dir/patches/libslirp-darwin-icmp-matching.patch"
 udp_patch="$native_dir/patches/libslirp-ipv4-udp-translation.patch"
 close_patch="$native_dir/patches/libslirp-darwin-async-close.patch"
+slirp_fast_tcp_patch="$native_dir/patches/libslirp-fast-tcp.patch"
+qemu_slirp_fast_tcp_patch="$native_dir/patches/qemu-slirp-fast-tcp.patch"
 fence_poll_patch="$native_dir/patches/qemu-darwin-gpu-fence-poll.patch"
 multi_display_patch="$native_dir/patches/qemu-cocoa-multi-display.patch"
 guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
@@ -170,6 +172,8 @@ blk_iothread_patch_sha256=cc95b3db627f0b975a19a844a2446e962e8e0f037c3c7c3e27d165
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
 slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289a0e
 close_patch_sha256=f9e456afb54f50dbc5dafe5d5215b4e5848b8fab70eacab1e1931f7de39951b1
+slirp_fast_tcp_patch_sha256=8e6de7fa5c78e40dba7bc1c6c6adc16a0cbb023a43cec98ea042de538eb2ad59
+qemu_slirp_fast_tcp_patch_sha256=667b4a094fc4ba7b8be97ad832f73acac71273adf9d3a21a9cb4322ced6789ab
 # Pin the commit behind v4.9.7 so a moved tag cannot change the source archive.
 slirp_commit=ce12dcddf710a71dc0de6450ec95edbadf8e9f66
 slirp_source_root="libslirp-$slirp_commit"
@@ -358,6 +362,10 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing Cocoa side-buttons patch: $side_buttons_patch"
 [[ -f $fullscreen_launch_patch && ! -L $fullscreen_launch_patch ]] || \
   die "missing Cocoa full-screen launch patch: $fullscreen_launch_patch"
+[[ -f $slirp_fast_tcp_patch && ! -L $slirp_fast_tcp_patch ]] || \
+  die "missing libslirp fast-TCP patch: $slirp_fast_tcp_patch"
+[[ -f $qemu_slirp_fast_tcp_patch && ! -L $qemu_slirp_fast_tcp_patch ]] || \
+  die "missing QEMU slirp fast-TCP patch: $qemu_slirp_fast_tcp_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
 [[ -f $verify_tar_tree && ! -L $verify_tar_tree ]] || \
@@ -569,6 +577,8 @@ verify_file_sha "IPv4 UDP reply translation patch" "$udp_patch" "$udp_patch_sha2
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$udp_patch"
 verify_file_sha "Darwin asynchronous TCP close patch" "$close_patch" "$close_patch_sha256"
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$close_patch"
+verify_file_sha "libslirp fast-TCP offload patch" "$slirp_fast_tcp_patch" "$slirp_fast_tcp_patch_sha256"
+patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$slirp_fast_tcp_patch"
 tar -xzf "$qemu_archive" -C "$source_parent"
 mkdir -p "$source_parent/$virgl_source_root"
 tar -xf "$virgl_archive" -C "$source_parent/$virgl_source_root" --strip-components=1
@@ -673,6 +683,8 @@ verify_file_sha "Try Omarchy Darwin main-loop QoS patch" \
   "$main_loop_qos_patch" "$main_loop_qos_patch_sha256"
 verify_file_sha "Try Omarchy Darwin block IOThread patch" \
   "$blk_iothread_patch" "$blk_iothread_patch_sha256"
+verify_file_sha "Try Omarchy QEMU slirp fast-TCP patch" \
+  "$qemu_slirp_fast_tcp_patch" "$qemu_slirp_fast_tcp_patch_sha256"
 
 log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons, and full-screen launch patches"
 patch -d "$source_dir" -p1 -f -i "$texture_patch"
@@ -707,6 +719,7 @@ patch -d "$source_dir" -p1 -f -i "$minimum_guest_size_patch"
 patch -d "$source_dir" -p1 -f -i "$no_app_nap_patch"
 patch -d "$source_dir" -p1 -f -i "$main_loop_qos_patch"
 patch -d "$source_dir" -p1 -f -i "$blk_iothread_patch"
+patch -d "$source_dir" -p1 -f -i "$qemu_slirp_fast_tcp_patch"
 patch -d "$source_dir" -p1 -f -i "$notch_patch"
 patch -d "$source_dir" -p1 -f -i "$command_chord_patch"
 patch -d "$source_dir" -p1 -f -i "$touch_scroll_patch"

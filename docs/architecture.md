@@ -76,6 +76,7 @@ Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`).
 
 Storage, networking, audio, and input use their matching
 QEMU virtual devices and host backends.
+User-mode NAT networking enables virtio-net checksum and TCP segmentation offloads (TSO/GSO) with RFC 1323 window scaling and 512 KiB socket buffers across patched `libslirp` and QEMU's `slirp` backend. On macOS, a dedicated `kqueue` I/O thread monitors host sockets outside QEMU's GLib main-loop poll, `virtio-net` drains TX inline with coalesced TX completion notifications, and the `try-omarchy` package sets `net.core.busy_read = 100` so blocking guest socket reads poll the shared RX ring briefly before sleeping.
 The edk2 firmware has no virtio keyboard driver, so the VM also has a USB keyboard on an xHCI controller for the firmware and Limine's menu. QEMU sends keys to the USB keyboard until Linux starts its virtio keyboard driver, and to the virtio keyboard after that. Each reset hands the keys back to the USB keyboard.
 
 The guest starts at EL1 with QEMU's GICv3 by default. Nested virtualization
