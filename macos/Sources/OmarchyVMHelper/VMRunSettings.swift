@@ -266,7 +266,7 @@ final class VMRunSettingsWindow {
                 SharedFolderPreferenceStore(storage: settings).save(.disabled)
                 try? USBDevicePreferenceStore(storage: settings).save(.disabled)
                 if let socketDirectory = self.socketDirectory {
-                    USBControlPayload.publish(preference: .disabled, in: socketDirectory)
+                    try? USBControlPayload.publish(preference: .disabled, in: socketDirectory)
                 }
                 try? PortForwardingPreferenceStore(storage: settings).save([])
                 try? VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
@@ -307,10 +307,18 @@ final class VMRunSettingsWindow {
             },
             connectedUSBDevices: { HostUSBDevices.connected(vmStoragePath: stateRoot.path) },
             saveUSBDevice: { [weak self] preference in
+                let previous = usbDeviceStore.load()
                 do {
-                    try usbDeviceStore.save(preference)
                     if let socketDirectory = self?.socketDirectory {
-                        USBControlPayload.publish(preference: preference, in: socketDirectory)
+                        try USBControlPayload.publish(preference: preference, in: socketDirectory)
+                    }
+                    do {
+                        try usbDeviceStore.save(preference)
+                    } catch {
+                        if let socketDirectory = self?.socketDirectory {
+                            try? USBControlPayload.publish(preference: previous, in: socketDirectory)
+                        }
+                        throw error
                     }
                     return nil
                 } catch {

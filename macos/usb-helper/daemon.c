@@ -22,6 +22,7 @@
 #include "usb-safety.h"
 
 static pid_t session_pid = -1;
+static pid_t active_qemu_pid = -1;
 static xpc_connection_t active_peer = NULL;
 static char active_stage[PATH_MAX] = {0};
 static char resources[PATH_MAX];
@@ -107,7 +108,7 @@ static void stop_active_session(void) {
         kill(session_pid, SIGTERM);
         int status = 0;
         bool exited = false;
-        for (int attempt = 0; attempt < 50; ++attempt) {
+        for (int attempt = 0; attempt < 30; ++attempt) {
             pid_t done = waitpid(session_pid, &status, WNOHANG);
             if (done == session_pid || (done < 0 && errno == ECHILD)) {
                 exited = true;
@@ -125,6 +126,7 @@ static void stop_active_session(void) {
         cleanup_stage(active_stage);
         active_stage[0] = '\0';
     }
+    active_qemu_pid = -1;
     active_peer = NULL;
 }
 
@@ -137,6 +139,7 @@ static void reap_finished_session(void) {
             cleanup_stage(active_stage);
             active_stage[0] = '\0';
         }
+        active_qemu_pid = -1;
         active_peer = NULL;
     }
 }
@@ -232,6 +235,11 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
     }
 
     reap_finished_session();
+    if (session_pid > 0 && active_qemu_pid > 0 && active_qemu_pid != (pid_t)qemu) {
+        close(qemu_fd);
+        close(status_fd);
+        return "USB helper is already sharing a device with another Omarchy VM.";
+    }
     if (session_pid > 0) {
         stop_active_session();
     }
@@ -329,6 +337,7 @@ static const char *start_session(xpc_connection_t peer, xpc_object_t request) {
         return "The bundled USB server could not start.";
     }
     snprintf(active_stage, sizeof(active_stage), "%s", stage);
+    active_qemu_pid = (pid_t)qemu;
     active_peer = peer;
     return NULL;
 }

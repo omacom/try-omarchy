@@ -402,7 +402,7 @@ if [[ -n $usb_host_properties ]]; then
   # Unpatched QEMU reads hostbus=0 as "any bus" and could take a twin.
   LC_ALL=C grep -aFq 'exact bus 0 matching' "$qemu_bin" ||
     fail "the bundled QEMU lacks exact USB bus matching; run make runtime"
-else
+elif [[ -z $fido_device ]]; then
   if [[ -n $usb_device ]]; then
     "$native_bridge" --validate-usb-device "$usb_device" >/dev/null ||
       fail "OMARCHY_QEMU_GPU_USB_DEVICE is not a valid USB device selector"
@@ -1020,7 +1020,7 @@ if [[ -n $usb_host_properties ]]; then
   qemu_args+=(
     -device "usb-host,bus=omarchy-usb.0,id=omarchy-usb-host,$usb_host_properties"
   )
-else
+elif [[ -z $fido_device ]]; then
   qemu_args+=(
     -chardev "socket,id=omarchy-usb-redir,path=$usb_redir_socket,server=on,wait=off"
     -device 'usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev'
@@ -1061,7 +1061,7 @@ printf '%s\n' "$qemu_pid" >"$work_dir/.qemu.pid"
 for ((attempt = 0; attempt < 200; attempt++)); do
   [[ -S $qmp_socket && -S $guest_socket ]] &&
     { ! bridge_enabled settings || [[ -S $settings_socket ]]; } &&
-    { [[ -n $usb_host_properties || -S $usb_redir_socket ]]; } && break
+    { [[ -n $usb_host_properties || -n $fido_device || -S $usb_redir_socket ]]; } && break
   kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before it was ready"
   sleep 0.05
 done
@@ -1082,7 +1082,7 @@ done
 bridge_names+=(guest-status)
 [[ -z $fido_device ]] || bridge_names+=(fido)
 [[ $QEMU_NETWORK_MODE != bridged ]] || bridge_names+=(network-link)
-if [[ -z $usb_host_properties ]]; then
+if [[ -z $usb_host_properties && -z $fido_device ]]; then
   if [[ -n $usb_device ]]; then
     printf '{"isEnabled":true,"selector":"%s","generation":1}\n' "$usb_device" >"$usb_control_file"
   else

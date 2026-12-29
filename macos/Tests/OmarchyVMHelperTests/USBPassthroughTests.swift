@@ -334,23 +334,55 @@ struct USBPassthroughTests {
         #expect(persistent.load().device == iPhone)
     }
 
-    @Test("private JSON control publishing increments generation monotonically")
+    @Test("atomic ambiguity recording never clobbers a concurrent disable or different selection")
+    func atomicAmbiguityRecordingDoesNotClobber() throws {
+        let suite = "omarchy-usb-atomic-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = USBDevicePreferenceStore(defaults: defaults)
+
+        let serialDevice = USBDeviceIdentity(
+            vendorId: 0x0781, productId: 0x5581, name: "Flash",
+            locationId: nil, serialNumber: "SER99999"
+        )
+        let selector = try #require(USBPassthroughPolicy.wireSelector(for: serialDevice))
+
+        // Different device saved: recording ambiguity for the old selector must not touch it.
+        try store.save(USBDevicePreference(device: iPhone, isEnabled: true))
+        let matchedDifferent = try store.recordAmbiguousIfMatching(selector: selector)
+        #expect(!matchedDifferent)
+        #expect(store.load() == USBDevicePreference(device: iPhone, isEnabled: true))
+
+        // Matching device saved: recording ambiguity sets requiresReselection without losing enabled state.
+        try store.save(USBDevicePreference(device: serialDevice, isEnabled: true))
+        let matchedSame = try store.recordAmbiguousIfMatching(selector: selector)
+        #expect(matchedSame)
+        #expect(store.load().requiresReselection)
+        #expect(store.load().activeDevice == nil)
+    }
+
+    @Test("private JSON control publishing increments generation monotonically and throws on unwritable path")
     func controlPublishIncrementsGeneration() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("usb-ctl-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        USBControlPayload.publish(preference: USBDevicePreference(device: iPhone, isEnabled: true), in: dir)
+        try USBControlPayload.publish(preference: USBDevicePreference(device: iPhone, isEnabled: true), in: dir)
         let first = try #require(USBPrivateJSONFile.read(USBControlPayload.self, from: dir.appendingPathComponent("usb-control.json")))
         #expect(first.generation == 1)
         #expect(first.isEnabled)
         #expect(first.selector == "vid=05ac,pid=12a8,location=0x01100000")
 
-        USBControlPayload.publish(preference: .disabled, in: dir)
+        try USBControlPayload.publish(preference: .disabled, in: dir)
         let second = try #require(USBPrivateJSONFile.read(USBControlPayload.self, from: dir.appendingPathComponent("usb-control.json")))
         #expect(second.generation == 2)
         #expect(!second.isEnabled)
         #expect(second.selector == nil)
+
+        let missingDir = dir.appendingPathComponent("does-not-exist")
+        #expect(throws: Error.self) {
+            try USBControlPayload.publish(preference: .disabled, in: missingDir)
+        }
     }
 
     @Test("a device with no product string still reads as a device")

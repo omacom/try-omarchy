@@ -78,7 +78,7 @@ static int run_check(const char *resources_arg) {
         dispatch_semaphore_signal(done);
     });
     xpc_release(request);
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
         fprintf(stderr, "USB helper did not respond.\n");
         xpc_connection_cancel(connection);
         xpc_release(connection);
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
             dispatch_semaphore_signal(done);
         });
         xpc_release(request);
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) result = 1;
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) result = 1;
         xpc_connection_cancel(connection);
         xpc_release(connection);
         return result;
@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
         dispatch_semaphore_signal(stopped);
     });
     xpc_release(stop_req);
-    (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    (void)dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
     xpc_connection_cancel(connection);
     xpc_release(connection);
     return 0;

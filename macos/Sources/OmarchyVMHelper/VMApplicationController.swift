@@ -531,7 +531,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
         try? usbDeviceStore.reset()
-        publishLiveUSBControl(.disabled)
+        try? publishLiveUSBControl(.disabled)
         try? portForwardingStore.save([])
         try? networkStore.save(VMNetworkPreferences())
         fullscreenPreferenceStore.save(.defaults)
@@ -816,18 +816,24 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     }
 
     private func saveUSBDevice(_ preference: USBDevicePreference) -> String? {
+        let previous = usbDeviceStore.load()
         do {
-            try usbDeviceStore.save(preference)
-            publishLiveUSBControl(preference)
+            try publishLiveUSBControl(preference)
+            do {
+                try usbDeviceStore.save(preference)
+            } catch {
+                try? publishLiveUSBControl(previous)
+                throw error
+            }
             return nil
         } catch {
             return error.localizedDescription
         }
     }
 
-    private func publishLiveUSBControl(_ preference: USBDevicePreference) {
+    private func publishLiveUSBControl(_ preference: USBDevicePreference) throws {
         guard let socketDirectory = activeSocketDirectory else { return }
-        USBControlPayload.publish(preference: preference, in: socketDirectory)
+        try USBControlPayload.publish(preference: preference, in: socketDirectory)
     }
 
     private func setSharedFolderEnabled(_ enabled: Bool) {

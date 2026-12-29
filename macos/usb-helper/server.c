@@ -306,21 +306,29 @@ int main(int argc, char **argv) {
 
     struct pid_identity owner_id = capture_pid((pid_t)owner_pid);
     struct pid_identity qemu_id = capture_pid((pid_t)qemu_pid);
-    if (owner_pid > 1 && !owner_id.valid) return 0;
-    if (qemu_pid > 1 && !qemu_id.valid) return 0;
+    if ((owner_pid > 1 && !owner_id.valid) || (qemu_pid > 1 && !qemu_id.valid)) {
+        if (unmounted_volumes) usb_remount_device_volumes(location);
+        return 0;
+    }
 
     signal(SIGPIPE, SIG_IGN);
     int no_sigpipe = 1;
     (void)setsockopt(qemu_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
     int flags = fcntl(qemu_fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(qemu_fd, F_SETFL, flags | O_NONBLOCK) != 0) return 1;
+    if (flags < 0 || fcntl(qemu_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        if (unmounted_volumes) usb_remount_device_volumes(location);
+        return 1;
+    }
 
     struct server_state state;
     memset(&state, 0, sizeof(state));
     state.qemu_fd = qemu_fd;
     state.status_fd = status_fd;
     state.wake_pipe[0] = state.wake_pipe[1] = -1;
-    if (pipe(state.wake_pipe) != 0) return 1;
+    if (pipe(state.wake_pipe) != 0) {
+        if (unmounted_volumes) usb_remount_device_volumes(location);
+        return 1;
+    }
     for (int i = 0; i < 2; ++i) {
         fcntl(state.wake_pipe[i], F_SETFD, FD_CLOEXEC);
         int pf = fcntl(state.wake_pipe[i], F_GETFL, 0);
@@ -328,6 +336,7 @@ int main(int argc, char **argv) {
     }
 
     if (libusb_init(&state.usb_ctx) != 0) {
+        if (unmounted_volumes) usb_remount_device_volumes(location);
         emit_status(status_fd, "STATUS:ERROR:Could not initialize USB subsystem.\n");
         return 1;
     }
@@ -413,6 +422,7 @@ int main(int argc, char **argv) {
     if (pthread_create(&usb_thread, NULL, libusb_event_thread, &state) != 0) {
         usbredirhost_close(state.host);
         libusb_exit(state.usb_ctx);
+        if (unmounted_volumes) usb_remount_device_volumes(location);
         emit_status(status_fd, "STATUS:ERROR:Could not start USB event thread.\n");
         return 1;
     }

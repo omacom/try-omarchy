@@ -147,11 +147,14 @@ enum USBService {
         }
     }
 
-    static func verifyConnection() throws {
+    static func verifyConnection() async throws {
         guard let client = layout.client, let resources = layout.resources else {
             throw HelperError.io("USB helper is missing from this app.")
         }
-        if let problem = USBServiceCheck.run(client: client, resources: resources) {
+        let problem = await Task.detached(priority: .userInitiated) {
+            USBServiceCheck.run(client: client, resources: resources)
+        }.value
+        if let problem {
             throw HelperError.io(problem)
         }
     }
@@ -174,19 +177,19 @@ enum USBService {
     static func repair(
         isEnabled: Bool,
         prepare: () throws -> Void,
-        verify: () throws -> Void,
+        verify: () async throws -> Void,
         remove: () async throws -> Void
     ) async throws {
         if isEnabled {
             do {
-                try verify()
+                try await verify()
                 return
             } catch {
                 try await remove()
             }
         }
         try prepare()
-        try verify()
+        try await verify()
     }
 }
 
@@ -207,18 +210,55 @@ struct USBServiceControls {
 
     static func forRunMode(layout: USBServiceLayout, productName: String) -> Self {
         if layout.registration == .thisApp { return .thisApp }
-        let embedded = layout.registration == .embeddingApp
-        @MainActor func state() -> (status: String, ready: Bool) {
-            guard embedded else {
-                return ("Only driverless USB devices are available in \(productName).", false)
+        guard layout.registration == .embeddingApp else {
+            let text = "Only driverless USB devices are available in \(productName)."
+            return Self(status: { text }, isReady: { false }, repair: nil, remove: nil)
+        }
+        // Cache helper status off the main actor so opening or refreshing
+        // Settings never stalls on an unresponsive launch daemon.
+        final class CachedStatus: @unchecked Sendable {
+            private let lock = NSLock()
+            private var text = "Checking USB helper…"
+            private var ready = false
+            private var checking = false
+
+            func snapshot() -> (String, Bool) {
+                lock.lock(); defer { lock.unlock() }
+                return (text, ready)
             }
-            switch layout.availability(productName: productName) {
-            case .available:
-                return ("USB helper ready", true)
-            case .unavailable(let reason):
-                return (reason, false)
+
+            func refresh(layout: USBServiceLayout, productName: String) {
+                lock.lock()
+                if checking { lock.unlock(); return }
+                checking = true
+                lock.unlock()
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let availability = layout.availability(productName: productName)
+                    guard let self else { return }
+                    self.lock.lock()
+                    switch availability {
+                    case .available:
+                        self.text = "USB helper ready"
+                        self.ready = true
+                    case .unavailable(let reason):
+                        self.text = reason
+                        self.ready = false
+                    }
+                    self.checking = false
+                    self.lock.unlock()
+                }
             }
         }
-        return Self(status: { state().status }, isReady: { state().ready }, repair: nil, remove: nil)
+        let cache = CachedStatus()
+        cache.refresh(layout: layout, productName: productName)
+        return Self(
+            status: {
+                cache.refresh(layout: layout, productName: productName)
+                return cache.snapshot().0
+            },
+            isReady: { cache.snapshot().1 },
+            repair: nil,
+            remove: nil
+        )
     }
 }

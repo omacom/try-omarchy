@@ -336,11 +336,40 @@ struct USBDevicePreferenceStore {
         if let device = preference.device,
            device.survivesAnyPort,
            !preference.requiresReselection,
-           USBPassthroughPolicy.match(device, from: connected) == .ambiguous {
+           USBPassthroughPolicy.match(device, from: connected) == .ambiguous,
+           let selector = USBPassthroughPolicy.wireSelector(for: device) {
             preference.requiresReselection = true
-            try? save(preference)
+            _ = try? recordAmbiguousIfMatching(selector: selector)
         }
         return preference
+    }
+
+    /// Atomically marks `requiresReselection = true` inside the settings lock
+    /// only if the stored preference still targets `selector`, avoiding
+    /// clobbering concurrent user saves, disables, or reselections.
+    @discardableResult
+    func recordAmbiguousIfMatching(selector: String) throws -> Bool {
+        var matched = false
+        try storage.updateSettingData(forKey: Self.key) { existingData in
+            guard let existingData,
+                  let payload = try? JSONDecoder().decode(Payload.self, from: existingData),
+                  payload.schemaVersion == Self.schemaVersion,
+                  let device = payload.device,
+                  device.survivesAnyPort,
+                  USBPassthroughPolicy.wireSelector(for: device) == selector else {
+                return nil
+            }
+            matched = true
+            if payload.requiresReselection == true { return nil }
+            let updated = Payload(
+                schemaVersion: Self.schemaVersion,
+                device: device,
+                isEnabled: payload.isEnabled,
+                requiresReselection: true
+            )
+            return try? JSONEncoder().encode(updated)
+        }
+        return matched
     }
 
     private struct Payload: Codable {
@@ -705,6 +734,11 @@ struct USBLiveStatus: Equatable, Codable {
     static let idle = Self(state: .idle, detail: nil, deviceName: nil)
 }
 
+struct USBAmbiguityMarker: Equatable, Codable {
+    let selector: String
+    let generation: UInt64
+}
+
 struct USBControlPayload: Equatable, Codable {
     var selector: String?
     var name: String?
@@ -713,7 +747,7 @@ struct USBControlPayload: Equatable, Codable {
 
     static let disabled = Self(selector: nil, name: nil, isEnabled: false, generation: 0)
 
-    static func publish(preference: USBDevicePreference, in socketDirectory: URL) {
+    static func publish(preference: USBDevicePreference, in socketDirectory: URL) throws {
         let url = socketDirectory.appendingPathComponent("usb-control.json")
         let previous = USBPrivateJSONFile.read(Self.self, from: url)?.generation ?? 0
         let active = preference.activeDevice
@@ -723,7 +757,7 @@ struct USBControlPayload: Equatable, Codable {
             isEnabled: active != nil,
             generation: previous &+ 1
         )
-        try? USBPrivateJSONFile.write(payload, to: url)
+        try USBPrivateJSONFile.write(payload, to: url)
     }
 }
 
