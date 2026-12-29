@@ -442,7 +442,11 @@ struct FIDOSecurityKeyTests {
     func disposableSecurityKeyStoreIsolation() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("omarchy-fido-disposable-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         defer { try? FileManager.default.removeItem(at: root) }
 
         let defaultsName = "omarchy-fido-disposable-\(UUID().uuidString)"
@@ -616,6 +620,186 @@ struct FIDOSecurityKeyTests {
         shared.lock.unlock()
         #expect(ids == [replugged.registryID])
 
+        supervisor.stop()
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
+    }
+
+    @Test("duplicate-serial ambiguity persists across launcher checks, supervisor detection, and restarts until reselection")
+    func duplicateSerialAmbiguityPersistsAcrossRestarts() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omarchy-fido-ambiguous-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = root.appendingPathComponent(".omarchy-qemu-storage")
+        try Data("omarchy-qemu-storage-root-v1\n".utf8).write(to: marker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+
+        let settings = LauncherSettingsFile.vmSettings(legacy: nil, legacyIsWritable: false, adoptsLegacy: { false }, root: { root })
+        let store = SecurityKeyPreferenceStore(storage: settings)
+        let saved = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try store.save(SecurityKeyPreference(key: saved, isEnabled: true))
+
+        let twin = FIDODeviceIdentity(
+            registryID: 0x888,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0220_0000
+        )
+
+        // Direct launch check refuses ambiguous serials even before persistence updates.
+        let blockedAtLaunch = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [:],
+            preference: store.load(),
+            connected: [yubiKey, twin]
+        )
+        #expect(blockedAtLaunch.key == nil)
+        #expect(blockedAtLaunch.environment[FIDODevicePolicy.environmentKey] == nil)
+
+        // Observing ambiguity records requiresReselection on disk so unplugging one twin cannot authorize the other.
+        let observed = store.loadAndRecordAmbiguity(connected: [yubiKey, twin])
+        #expect(observed.requiresReselection)
+
+        let afterUnplug = store.load()
+        #expect(afterUnplug.requiresReselection)
+        #expect(afterUnplug.activeKey == nil)
+        let blockedAfterUnplug = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [:],
+            preference: afterUnplug,
+            connected: [yubiKey]
+        )
+        #expect(blockedAfterUnplug.key == nil)
+        #expect(blockedAfterUnplug.environment[FIDODevicePolicy.environmentKey] == nil)
+
+        let menu = SecurityKeyMenuState.make(preference: afterUnplug, connected: [yubiKey], environment: [:])
+        let presentation = StartMenuPresentation.securityKey(state: menu)
+        #expect(!presentation.isGranted)
+        #expect(presentation.warning != nil)
+
+        // Turning off while locked must not offer Turn On without explicit reselection.
+        try store.save(SecurityKeyPreference(key: saved, isEnabled: false, requiresReselection: true))
+        let disabledMenu = SecurityKeyMenuState.make(preference: store.load(), connected: [yubiKey], environment: [:])
+        #expect(StartMenuPresentation.securityKey(state: disabledMenu).toggleActionTitle == nil)
+
+        // Explicit reselection clears the lockout.
+        try store.save(SecurityKeyPreference(key: saved, isEnabled: true))
+        #expect(!store.load().requiresReselection)
+        let restored = SecurityKeyLaunchConfiguration.make(
+            baseEnvironment: [:],
+            preference: store.load(),
+            connected: [yubiKey]
+        )
+        #expect(restored.key == saved)
+        #expect(restored.environment[FIDODevicePolicy.environmentKey] == saved.selector.wireValue)
+
+        // Supervisor runtime detection also persists the lockout via recordAmbiguousIfMatching.
+        store.recordAmbiguousIfMatching(saved.selector)
+        #expect(store.load().requiresReselection)
+    }
+
+    @Test("supervisor keeps host sleep protection across reconnects until system wake")
+    func supervisorKeepsSleepProtectionAcrossReconnects() throws {
+        final class Shared: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var connects = 0
+            var openAttempts = 0
+            var peerSockets: [Int32] = []
+            var signaledFirstBridge = false
+            let firstBridgeRunning = DispatchSemaphore(value: 0)
+            let wakeOpened = DispatchSemaphore(value: 0)
+        }
+        let shared = Shared()
+        defer {
+            shared.lock.lock()
+            let fds = shared.peerSockets
+            shared.lock.unlock()
+            for fd in fds { Darwin.close(fd) }
+        }
+
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+        let supervisor = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                shared.lock.lock()
+                let alive = shared.alive
+                let shouldSignal = !shared.signaledFirstBridge && shared.connects == 1
+                if shouldSignal { shared.signaledFirstBridge = true }
+                shared.lock.unlock()
+                if shouldSignal { shared.firstBridgeRunning.signal() }
+                return alive
+            },
+            matchDevice: { .connected(yubiKey) },
+            connect: {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+                    throw HelperError.io("socketpair failed")
+                }
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                shared.lock.lock()
+                shared.connects += 1
+                let count = shared.connects
+                shared.peerSockets.append(pair[0])
+                shared.lock.unlock()
+                if count == 2 {
+                    let hello = FIDOFrame.hello(Array(repeating: 9, count: 16)).bytes
+                    _ = hello.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+                }
+                return pair[1]
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 40,
+            openDevice: { _, _, _ in
+                shared.lock.lock()
+                shared.openAttempts += 1
+                shared.lock.unlock()
+                shared.wakeOpened.signal()
+                return FIDOSimulatedDevice()
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try supervisor.run() } catch { Issue.record("Supervisor should not exit: \(error)") }
+            done.signal()
+        }
+
+        #expect(shared.firstBridgeRunning.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Enter host sleep, then send HELLO on connection 1 to disconnect it.
+        let ack = DispatchSemaphore(value: 0)
+        supervisor.handleSystemSleep { ack.signal() }
+        #expect(ack.wait(timeout: .now() + .seconds(2)) == .success)
+
+        shared.lock.lock()
+        let firstPeer = shared.peerSockets[0]
+        shared.lock.unlock()
+        let hello = FIDOFrame.hello(Array(repeating: 1, count: 16)).bytes
+        try #require(hello.withUnsafeBytes { Darwin.write(firstPeer, $0.baseAddress, $0.count) } == hello.count)
+
+        // Wait longer than busyBackoffMilliseconds and absentPollMilliseconds: supervisor must stay disconnected.
+        Thread.sleep(forTimeInterval: 0.12)
+        shared.lock.lock()
+        let connectsDuringSleep = shared.connects
+        let opensDuringSleep = shared.openAttempts
+        shared.lock.unlock()
+        #expect(connectsDuringSleep == 1)
+        #expect(opensDuringSleep == 0)
+
+        // Once the Mac wakes, supervisor reconnects and acquires cleanly.
+        supervisor.handleSystemWake()
+        #expect(shared.wakeOpened.wait(timeout: .now() + .seconds(2)) == .success)
+
+        shared.lock.lock()
+        shared.alive = false
+        shared.lock.unlock()
         supervisor.stop()
         #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
     }

@@ -1068,7 +1068,13 @@ start_bridge() { # index
     clipboard) "$native_bridge" --bridge-native-clipboard "$qemu_pid" "$clipboard_socket" 9>&- & ;;
     authentication) "$native_bridge" --bridge-native-authentication "$qemu_pid" "$authentication_socket" 9>&- & ;;
     camera) "$native_bridge" --bridge-native-camera "$qemu_pid" "$camera_socket" 9>&- & ;;
-    fido) "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- & ;;
+    fido)
+      if [[ $storage_mode == persistent ]]; then
+        "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" --state-root "$state_root" 9>&- &
+      else
+        "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- &
+      fi
+      ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;
     timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;

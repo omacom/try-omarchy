@@ -661,9 +661,11 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             preference: usbDeviceStore.load(),
             connected: HostUSBDevices.connected()
         )
+        let connectedFIDO = HostFIDODevices.connected()
         let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
-            preference: securityKeyStore.load(),
+            preference: securityKeyStore.loadAndRecordAmbiguity(connected: connectedFIDO),
+            connected: connectedFIDO,
             usbDevice: usb.device
         )
         let forwarding = PortForwardLaunchConfiguration.make(
@@ -814,9 +816,10 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             preference: usbDeviceStore.load(),
             connected: HostUSBDevices.connected()
         ).device
+        let connectedFIDO = HostFIDODevices.connected()
         return SecurityKeyMenuState.make(
-            preference: securityKeyStore.load(),
-            connected: HostFIDODevices.connected(),
+            preference: securityKeyStore.loadAndRecordAmbiguity(connected: connectedFIDO),
+            connected: connectedFIDO,
             usbDevice: resolvedUSB,
             environment: baseEnvironment
         )

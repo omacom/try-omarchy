@@ -536,11 +536,12 @@ struct SavedSecurityKey: Equatable, Codable {
 struct SecurityKeyPreference: Equatable {
     var key: SavedSecurityKey?
     var isEnabled: Bool
+    var requiresReselection: Bool = false
 
-    static let disabled = Self(key: nil, isEnabled: false)
+    static let disabled = Self(key: nil, isEnabled: false, requiresReselection: false)
 
     var activeKey: SavedSecurityKey? {
-        guard isEnabled, let key, key.selector.isPersistable else { return nil }
+        guard isEnabled, !requiresReselection, let key, key.selector.isPersistable else { return nil }
         return key
     }
 }
@@ -566,7 +567,11 @@ struct SecurityKeyPreferenceStore {
               let key = payload.key, key.selector.isPersistable else {
             return .disabled
         }
-        return SecurityKeyPreference(key: key, isEnabled: payload.isEnabled)
+        return SecurityKeyPreference(
+            key: key,
+            isEnabled: payload.isEnabled,
+            requiresReselection: payload.requiresReselection ?? false
+        )
     }
 
     func save(_ preference: SecurityKeyPreference) throws {
@@ -574,16 +579,38 @@ struct SecurityKeyPreferenceStore {
         let payload = Payload(
             schemaVersion: Self.schemaVersion,
             key: savedKey,
-            isEnabled: preference.isEnabled && savedKey != nil
+            isEnabled: preference.isEnabled && savedKey != nil,
+            requiresReselection: preference.requiresReselection && savedKey != nil
         )
         let data = try JSONEncoder().encode(payload)
         try storage.setSettingData(data, forKey: Self.key)
+    }
+
+    func recordAmbiguousIfMatching(_ selector: FIDODeviceSelector) {
+        guard selector.isSerialSelector else { return }
+        var preference = load()
+        guard preference.key?.selector == selector, !preference.requiresReselection else { return }
+        preference.requiresReselection = true
+        try? save(preference)
+    }
+
+    func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
+        var preference = load()
+        if let key = preference.key,
+           key.selector.isSerialSelector,
+           !preference.requiresReselection,
+           FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
+            preference.requiresReselection = true
+            try? save(preference)
+        }
+        return preference
     }
 
     private struct Payload: Codable {
         let schemaVersion: Int
         let key: SavedSecurityKey?
         let isEnabled: Bool
+        let requiresReselection: Bool?
     }
 }
 
@@ -594,6 +621,7 @@ struct SecurityKeyLaunchConfiguration: Equatable {
     static func make(
         baseEnvironment: [String: String],
         preference: SecurityKeyPreference,
+        connected: [FIDODeviceIdentity] = [],
         usbDevice: USBDeviceIdentity? = nil
     ) -> Self {
         if let override = baseEnvironment[FIDODevicePolicy.environmentKey], !override.isEmpty {
@@ -603,6 +631,7 @@ struct SecurityKeyLaunchConfiguration: Equatable {
         environment.removeValue(forKey: FIDODevicePolicy.environmentKey)
         let usbOverride = baseEnvironment[USBPassthroughPolicy.environmentKey]
         guard let key = preference.activeKey,
+              FIDODevicePolicy.match(selector: key.selector, from: connected) != .ambiguous,
               !FIDODevicePolicy.conflictsWithUSB(
                 selector: key.selector,
                 usbDevice: usbDevice,
@@ -618,16 +647,34 @@ struct SecurityKeyLaunchConfiguration: Equatable {
 struct SecurityKeyMenuState: Equatable {
     let key: SavedSecurityKey?
     let isEnabled: Bool
+    let requiresReselection: Bool
     let matchStatus: FIDODeviceMatchStatus
     let hasConflictWithUSB: Bool
     let environmentOverride: String?
+
+    init(
+        key: SavedSecurityKey?,
+        isEnabled: Bool,
+        requiresReselection: Bool = false,
+        matchStatus: FIDODeviceMatchStatus,
+        hasConflictWithUSB: Bool,
+        environmentOverride: String?
+    ) {
+        self.key = key
+        self.isEnabled = isEnabled
+        self.requiresReselection = requiresReselection
+        self.matchStatus = matchStatus
+        self.hasConflictWithUSB = hasConflictWithUSB
+        self.environmentOverride = environmentOverride
+    }
 
     var isConnected: Bool {
         matchStatus.connectedDevice != nil
     }
 
     static let disabled = Self(
-        key: nil, isEnabled: false, matchStatus: .absent, hasConflictWithUSB: false, environmentOverride: nil
+        key: nil, isEnabled: false, requiresReselection: false, matchStatus: .absent,
+        hasConflictWithUSB: false, environmentOverride: nil
     )
 
     static func make(
@@ -642,6 +689,8 @@ struct SecurityKeyMenuState: Equatable {
         let status: FIDODeviceMatchStatus = preference.key.map {
             FIDODevicePolicy.match(selector: $0.selector, from: connected)
         } ?? .absent
+        let requiresReselection = preference.requiresReselection
+            || (preference.key?.selector.isSerialSelector == true && status == .ambiguous)
         let hasConflict = isEnabled && (preference.key.map {
             FIDODevicePolicy.conflictsWithUSB(
                 selector: $0.selector,
@@ -652,6 +701,7 @@ struct SecurityKeyMenuState: Equatable {
         return Self(
             key: preference.key,
             isEnabled: isEnabled,
+            requiresReselection: requiresReselection,
             matchStatus: status,
             hasConflictWithUSB: hasConflict,
             environmentOverride: (override?.isEmpty == false) ? override : nil
@@ -671,6 +721,19 @@ final class SecurityKeySessionStore {
 
     func load() -> SecurityKeyPreference {
         isDisposable ? ephemeralPreference : persistent.load()
+    }
+
+    func loadAndRecordAmbiguity(connected: [FIDODeviceIdentity]) -> SecurityKeyPreference {
+        if isDisposable {
+            if let key = ephemeralPreference.key,
+               key.selector.isSerialSelector,
+               !ephemeralPreference.requiresReselection,
+               FIDODevicePolicy.match(selector: key.selector, from: connected) == .ambiguous {
+                ephemeralPreference.requiresReselection = true
+            }
+            return ephemeralPreference
+        }
+        return persistent.loadAndRecordAmbiguity(connected: connected)
     }
 
     func save(_ preference: SecurityKeyPreference) throws {

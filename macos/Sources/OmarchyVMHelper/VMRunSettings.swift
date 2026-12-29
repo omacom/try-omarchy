@@ -109,9 +109,11 @@ struct VMRunLaunchSettings {
             preference: USBDevicePreferenceStore(storage: stored).load(),
             connected: connectedUSBDevices()
         )
+        let connectedFIDO = connectedSecurityKeys()
         let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
-            preference: SecurityKeyPreferenceStore(storage: stored).load(),
+            preference: SecurityKeyPreferenceStore(storage: stored).loadAndRecordAmbiguity(connected: connectedFIDO),
+            connected: connectedFIDO,
             usbDevice: usb.device
         )
         let forwarding = PortForwardLaunchConfiguration.make(
@@ -304,9 +306,10 @@ final class VMRunSettingsWindow {
                     preference: usbDeviceStore.load(),
                     connected: HostUSBDevices.connected()
                 ).device
+                let connectedFIDO = HostFIDODevices.connected()
                 return SecurityKeyMenuState.make(
-                    preference: securityKeyStore.load(),
-                    connected: HostFIDODevices.connected(),
+                    preference: securityKeyStore.loadAndRecordAmbiguity(connected: connectedFIDO),
+                    connected: connectedFIDO,
                     usbDevice: resolvedUSB,
                     environment: environment
                 )

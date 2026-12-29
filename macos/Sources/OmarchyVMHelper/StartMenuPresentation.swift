@@ -300,12 +300,23 @@ enum StartMenuPresentation {
                 ],
                 warning: nil,
                 isGranted: false,
-                toggleActionTitle: "Turn On",
+                toggleActionTitle: state.requiresReselection ? nil : "Turn On",
                 actionsEnabled: true
             )
         }
         if state.hasConflictWithUSB {
             let warning = "Also selected as a USB device. Turn off one to use the other."
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(warning)",
+                compactDetailLines: ["Mac key: \(key.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        }
+        if state.requiresReselection {
+            let warning = "More than one security key shared this serial number. Choose the key again to re-enable forwarding."
             return StartMenuSecurityKeyPresentation(
                 detail: "Mac key: \(key.selectionName). \(warning)",
                 compactDetailLines: ["Mac key: \(key.selectionName)"],

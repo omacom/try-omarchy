@@ -852,8 +852,14 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     }
 
     private func changeSecurityKeyEnabled(_ isEnabled: Bool) {
-        guard !controlsBusy, let key = securityKeyStatus().key else { return }
-        if let error = saveSecurityKey(SecurityKeyPreference(key: key, isEnabled: isEnabled)) {
+        guard !controlsBusy else { return }
+        let keyState = securityKeyStatus()
+        guard let key = keyState.key else { return }
+        if let error = saveSecurityKey(SecurityKeyPreference(
+            key: key,
+            isEnabled: isEnabled,
+            requiresReselection: keyState.requiresReselection
+        )) {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Security key couldn’t be saved"
