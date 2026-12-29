@@ -169,6 +169,7 @@ def main():
         )
         proc.stdin.write(guest_program)
         proc.stdin.close()
+        proc.stdin = None
 
         sequence = []
         hello_times = []
@@ -199,7 +200,13 @@ def main():
             if proc.poll() is not None and len(bye_times) >= 2:
                 break
 
-        stdout, stderr = proc.communicate(timeout=5)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            print(f"FAIL FIDO guest roundtrip timed out (seq={sequence}, err={stderr.strip()})", flush=True)
+            sys.exit(1)
         expected_sequence = ["HELLO", "REPORT", "BYE", "HELLO", "REPORT", "BYE"]
         distinct_nonces = len(nonces) == 2 and nonces[0] != nonces[1]
         reacquire_gap = (hello_times[1] - bye_times[0]) if len(hello_times) >= 2 and len(bye_times) >= 1 else 999.0

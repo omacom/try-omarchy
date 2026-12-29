@@ -278,7 +278,9 @@ struct FIDOSecurityKeyTests {
             return device
         })
         weakBridge = bridge
-        try bridge.run()
+        #expect(throws: FIDODeviceOpenError.hostSleeping) {
+            try bridge.run()
+        }
         #expect(ackSem.wait(timeout: .now() + .seconds(2)) == .success)
         #expect(sleepAcked)
         #expect(opens == 1)
@@ -362,13 +364,19 @@ struct FIDOSecurityKeyTests {
                 shared.lock.unlock()
                 return {}
             },
-            openDevice: { _, _ in
+            openDevice: { expectedRegistryID, _, _ in
                 shared.lock.lock()
                 shared.openAttempts += 1
                 let attempt = shared.openAttempts
                 shared.lock.unlock()
-                if attempt == 1 { throw FIDODeviceOpenError.busy }
-                if attempt == 2 { shared.secondOpen.signal() }
+                if attempt == 1 {
+                    #expect(expectedRegistryID == yubiKey.registryID)
+                    throw FIDODeviceOpenError.busy
+                }
+                if attempt == 2 {
+                    #expect(expectedRegistryID == yubiKey.registryID)
+                    shared.secondOpen.signal()
+                }
                 return FIDOSimulatedDevice()
             }
         )
@@ -425,6 +433,188 @@ struct FIDOSecurityKeyTests {
         shared.alive = false
         shared.lock.unlock()
         #expect(connectsAfter == connectsBefore)
+
+        supervisor.stop()
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
+    }
+
+    @Test("disposable security key store never reads, writes, or resets the persistent store")
+    func disposableSecurityKeyStoreIsolation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omarchy-fido-disposable-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let defaultsName = "omarchy-fido-disposable-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let file = LauncherSettingsFile.vmSettings(legacy: defaults, legacyIsWritable: true, root: { root })
+        let persistent = SecurityKeyPreferenceStore(storage: file)
+        let saved = try #require(SavedSecurityKey(device: yubiKey, among: [yubiKey]))
+        try persistent.save(SecurityKeyPreference(key: saved, isEnabled: true))
+
+        let disposable = SecurityKeySessionStore(persistent: persistent, isDisposable: true)
+        #expect(disposable.load() == .disabled)
+
+        let otherSaved = try #require(SavedSecurityKey(device: portOnlyKey, among: [portOnlyKey]))
+        try disposable.save(SecurityKeyPreference(key: otherSaved, isEnabled: true))
+        #expect(disposable.load() == SecurityKeyPreference(key: otherSaved, isEnabled: true))
+        #expect(persistent.load() == SecurityKeyPreference(key: saved, isEnabled: true))
+
+        try disposable.reset()
+        #expect(disposable.load() == .disabled)
+        #expect(persistent.load() == SecurityKeyPreference(key: saved, isEnabled: true))
+    }
+
+    @Test("handshake arriving during host sleep disconnects cleanly without opening the key or stalling")
+    func handshakeDuringSleepDisconnectsWithoutOpening() throws {
+        var pair: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { Darwin.close(pair[0]) }
+
+        let opened = NSLock()
+        var openCount = 0
+        let bridge = try NativeFIDOBridge(
+            descriptor: pair[1],
+            processAlive: { true },
+            openDevice: { _, _ in
+                opened.lock(); openCount += 1; opened.unlock()
+                return FIDOSimulatedDevice()
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
+        var runError: Error?
+        DispatchQueue.global().async {
+            do { try bridge.run() } catch {
+                resultLock.lock(); runError = error; resultLock.unlock()
+            }
+            done.signal()
+        }
+
+        let acknowledged = DispatchSemaphore(value: 0)
+        bridge.requestSleepRelease { acknowledged.signal() }
+        #expect(acknowledged.wait(timeout: .now() + .seconds(2)) == .success)
+
+        let hello = FIDOFrame.hello(Array(0..<16)).bytes
+        try #require(hello.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) } == hello.count)
+
+        #expect(done.wait(timeout: .now() + .seconds(2)) == .success)
+        resultLock.lock()
+        let caught = runError
+        resultLock.unlock()
+        #expect(caught as? FIDODeviceOpenError == .hostSleeping)
+
+        opened.lock()
+        let attempts = openCount
+        opened.unlock()
+        #expect(attempts == 0)
+
+        var byte: UInt8 = 0
+        #expect(Darwin.read(pair[0], &byte, 1) == 0)
+    }
+
+    @Test("replug during an existing connection cannot open the replacement attachment without reconnecting")
+    func replugWithoutWatcherCannotRedirectExistingConnection() throws {
+        final class Shared: @unchecked Sendable {
+            let lock = NSLock()
+            var status: FIDODeviceMatchStatus
+            var alive = true
+            var peerSockets: [Int32] = []
+            var openedIDs: [UInt64] = []
+            var signaledFirstBridge = false
+            let firstBridgeRunning = DispatchSemaphore(value: 0)
+            let secondOpened = DispatchSemaphore(value: 0)
+            init(status: FIDODeviceMatchStatus) { self.status = status }
+        }
+        let shared = Shared(status: .connected(yubiKey))
+        defer {
+            shared.lock.lock()
+            let fds = shared.peerSockets
+            shared.lock.unlock()
+            for fd in fds { Darwin.close(fd) }
+        }
+
+        let selector = try #require(yubiKey.stableSelector(among: [yubiKey]))
+        let replugged = FIDODeviceIdentity(
+            registryID: 0x777,
+            name: yubiKey.name,
+            isSupported: true,
+            vendorId: yubiKey.vendorId,
+            productId: yubiKey.productId,
+            serialNumber: yubiKey.serialNumber,
+            locationId: 0x0220_0000
+        )
+        let supervisor = try NativeFIDOSupervisor(
+            selector: selector,
+            processAlive: {
+                shared.lock.lock()
+                let alive = shared.alive
+                let shouldSignal = !shared.signaledFirstBridge && shared.peerSockets.count == 1
+                if shouldSignal { shared.signaledFirstBridge = true }
+                shared.lock.unlock()
+                if shouldSignal { shared.firstBridgeRunning.signal() }
+                return alive
+            },
+            matchDevice: {
+                shared.lock.lock(); defer { shared.lock.unlock() }
+                return shared.status
+            },
+            connect: {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+                    throw HelperError.io("socketpair failed")
+                }
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                shared.lock.lock()
+                shared.peerSockets.append(pair[0])
+                let count = shared.peerSockets.count
+                shared.lock.unlock()
+                if count > 1 {
+                    let hello = FIDOFrame.hello(Array(repeating: 2, count: 16)).bytes
+                    _ = hello.withUnsafeBytes { Darwin.write(pair[0], $0.baseAddress, $0.count) }
+                }
+                return pair[1]
+            },
+            busyBackoffMilliseconds: 10,
+            absentPollMilliseconds: 50,
+            openDevice: { expectedRegistryID, _, _ in
+                shared.lock.lock()
+                shared.openedIDs.append(expectedRegistryID)
+                shared.lock.unlock()
+                if expectedRegistryID == replugged.registryID {
+                    shared.secondOpened.signal()
+                }
+                return FIDOSimulatedDevice()
+            }
+        )
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try supervisor.run() } catch { Issue.record("Supervisor should not exit: \(error)") }
+            done.signal()
+        }
+
+        #expect(shared.firstBridgeRunning.wait(timeout: .now() + .seconds(2)) == .success)
+
+        // Swap attachment without firing a watcher callback, then send HELLO on connection 1.
+        shared.lock.lock()
+        shared.status = .connected(replugged)
+        let firstPeer = shared.peerSockets[0]
+        shared.lock.unlock()
+
+        let hello = FIDOFrame.hello(Array(repeating: 1, count: 16)).bytes
+        try #require(hello.withUnsafeBytes { Darwin.write(firstPeer, $0.baseAddress, $0.count) } == hello.count)
+
+        #expect(shared.secondOpened.wait(timeout: .now() + .seconds(2)) == .success)
+
+        shared.lock.lock()
+        let ids = shared.openedIDs
+        shared.alive = false
+        shared.lock.unlock()
+        #expect(ids == [replugged.registryID])
 
         supervisor.stop()
         #expect(done.wait(timeout: .now() + .seconds(2)) == .success)

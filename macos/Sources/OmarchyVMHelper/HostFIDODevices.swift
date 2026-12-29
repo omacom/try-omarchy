@@ -146,8 +146,10 @@ enum FIDODeviceSelector: Equatable, Hashable, Codable {
             bytes.append(byte)
             index = next
         }
-        guard let decoded = String(bytes: bytes, encoding: .utf8) else { return nil }
-        return validSerial(decoded)
+        guard let decoded = String(bytes: bytes, encoding: .utf8),
+              let trimmed = validSerial(decoded),
+              trimmed == decoded else { return nil }
+        return trimmed
     }
 
     static func validUSBID(_ value: Int) -> Bool {
@@ -213,6 +215,21 @@ enum FIDODevicePolicy {
 
     static func selected(selector: FIDODeviceSelector, from devices: [FIDODeviceIdentity]) -> FIDODeviceIdentity? {
         match(selector: selector, from: devices).connectedDevice
+    }
+
+    static func validateLaunch(selectorRaw: String, usbHostProperties: String = "") -> String? {
+        guard let selector = FIDODeviceSelector.parse(selectorRaw) else {
+            return "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID or selector from --list-fido-devices"
+        }
+        if !usbHostProperties.isEmpty {
+            if case .registryID = selector {
+                return "choose FIDO forwarding or whole-device USB passthrough when using a raw FIDO registry ID"
+            }
+            if conflictsWithUSB(selector: selector, usbDevice: nil, usbEnvironmentOverride: usbHostProperties) {
+                return "choose FIDO forwarding or whole-device USB passthrough for the same device"
+            }
+        }
+        return nil
     }
 
     /// Evaluates conflict using QEMU's effective matching semantics (including
@@ -642,10 +659,38 @@ struct SecurityKeyMenuState: Equatable {
     }
 }
 
+final class SecurityKeySessionStore {
+    private let persistent: SecurityKeyPreferenceStore
+    private let isDisposable: Bool
+    private var ephemeralPreference: SecurityKeyPreference = .disabled
+
+    init(persistent: SecurityKeyPreferenceStore, isDisposable: Bool) {
+        self.persistent = persistent
+        self.isDisposable = isDisposable
+    }
+
+    func load() -> SecurityKeyPreference {
+        isDisposable ? ephemeralPreference : persistent.load()
+    }
+
+    func save(_ preference: SecurityKeyPreference) throws {
+        if isDisposable {
+            ephemeralPreference = preference
+        } else {
+            try persistent.save(preference)
+        }
+    }
+
+    func reset() throws {
+        try save(.disabled)
+    }
+}
+
 enum FIDODeviceOpenError: Error, LocalizedError, Equatable {
     case absent
     case ambiguous
     case busy
+    case hostSleeping
     case unsupported
     case io(String)
 
@@ -657,6 +702,8 @@ enum FIDODeviceOpenError: Error, LocalizedError, Equatable {
             "more than one connected USB FIDO interface matches the saved selection"
         case .busy:
             "the selected USB FIDO interface is currently in use on the Mac"
+        case .hostSleeping:
+            "the Mac is going to sleep"
         case .unsupported:
             "the selected USB FIDO interface has an unsupported report layout"
         case .io(let message):
@@ -690,12 +737,16 @@ enum HostFIDODevices {
         try open(selector: .registryID(registryID), received: received, failed: failed)
     }
 
-    static func open(selector: FIDODeviceSelector, received: @escaping ([UInt8]) -> Void,
+    static func open(selector: FIDODeviceSelector, expectedRegistryID: UInt64? = nil,
+                     received: @escaping ([UInt8]) -> Void,
                      failed: @escaping () -> Void) throws -> FIDOReportDevice {
         let available = devices().compactMap { device in identity(device).map { (device, $0) } }
         let matches = available.filter { selector.matches($0.1) }
         if matches.isEmpty { throw FIDODeviceOpenError.absent }
         if matches.count > 1 { throw FIDODeviceOpenError.ambiguous }
+        if let expectedRegistryID, matches[0].1.registryID != expectedRegistryID {
+            throw FIDODeviceOpenError.absent
+        }
         guard matches[0].1.isSupported else { throw FIDODeviceOpenError.unsupported }
         return try MacFIDODevice(device: matches[0].0, received: received, failed: failed)
     }

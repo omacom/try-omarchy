@@ -51,7 +51,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let preferenceStore: AudioRoutingPreferenceStore
     private let vmSettings: LauncherSettingsFile
     private let sharedFolderStore: SharedFolderPreferenceStore
-    private let securityKeyStore: SecurityKeyPreferenceStore
+    private let securityKeyStore: SecurityKeySessionStore
     private let usbDeviceStore: USBDevicePreferenceStore
     private let portForwardingStore: PortForwardingPreferenceStore
     private let networkStore: VMNetworkPreferenceStore
@@ -125,7 +125,10 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         }
         self.vmSettings = vmSettings
         self.sharedFolderStore = SharedFolderPreferenceStore(storage: vmSettings)
-        self.securityKeyStore = SecurityKeyPreferenceStore(storage: vmSettings)
+        self.securityKeyStore = SecurityKeySessionStore(
+            persistent: SecurityKeyPreferenceStore(storage: vmSettings),
+            isDisposable: initialArguments.first == QEMUGPUStorageOption.ephemeral.rawValue
+        )
         self.usbDeviceStore = USBDevicePreferenceStore(storage: vmSettings)
         self.portForwardingStore = PortForwardingPreferenceStore(storage: vmSettings)
         self.networkStore = VMNetworkPreferenceStore(storage: vmSettings)
@@ -534,7 +537,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
         do {
-            try securityKeyStore.save(.disabled)
+            try securityKeyStore.reset()
         } catch {
             failure = error.localizedDescription
         }
@@ -660,8 +663,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         )
         let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
-            // Disposable sessions never inherit the persistent VM's security-key authorization.
-            preference: isDisposable ? .disabled : securityKeyStore.load(),
+            preference: securityKeyStore.load(),
             usbDevice: usb.device
         )
         let forwarding = PortForwardLaunchConfiguration.make(
@@ -813,7 +815,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             connected: HostUSBDevices.connected()
         ).device
         return SecurityKeyMenuState.make(
-            preference: isDisposable ? .disabled : securityKeyStore.load(),
+            preference: securityKeyStore.load(),
             connected: HostFIDODevices.connected(),
             usbDevice: resolvedUSB,
             environment: baseEnvironment
