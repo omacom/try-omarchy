@@ -1,23 +1,21 @@
 #!/usr/bin/python3 -I
-"""Process-scoped polkit agent for 1Password, with signed host Touch ID unlock."""
+"""Process-scoped polkit agent with signed host Touch ID unlock."""
 
 import argparse
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import pwd
 import signal
 import stat
 import subprocess
-import sys
 import threading
 import time
 
-UNLOCK = "com.1password.1Password.unlock"
 AUTHORITY = "org.freedesktop.PolicyKit1"
 AUTHORITY_PATH = "/org/freedesktop/PolicyKit1/Authority"
 AGENT_INTERFACE = "org.freedesktop.PolicyKit1.AuthenticationAgent"
-EXECUTABLE = Path("/opt/1Password/1password")
 HELPERS = Path("/usr/lib/try-omarchy")
 AGENT_XML = '''<node><interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
 <method name="BeginAuthentication"><arg type="s" direction="in"/>
@@ -26,6 +24,33 @@ AGENT_XML = '''<node><interface name="org.freedesktop.PolicyKit1.AuthenticationA
 <arg type="a(sa{sv})" direction="in"/></method>
 <method name="CancelAuthentication"><arg type="s" direction="in"/></method>
 </interface></node>'''
+
+
+@dataclass(frozen=True)
+class AppProfile:
+    name: str
+    executable: Path
+    unlock_action: str
+    broker_operation: str
+    object_path_prefix: str
+
+
+PROFILES = {
+    "1password": AppProfile(
+        name="1Password",
+        executable=Path("/opt/1Password/1password"),
+        unlock_action="com.1password.1Password.unlock",
+        broker_operation="onepassword-unlock",
+        object_path_prefix="/dev/tryomarchy/OnePassword",
+    ),
+    "bitwarden": AppProfile(
+        name="Bitwarden",
+        executable=Path("/opt/Bitwarden/bitwarden-app"),
+        unlock_action="com.bitwarden.Bitwarden.unlock",
+        broker_operation="bitwarden-unlock",
+        object_path_prefix="/dev/tryomarchy/Bitwarden",
+    ),
+}
 
 
 def trusted_executable(path):
@@ -45,41 +70,44 @@ class Process:
     pid: int
     uid: int
     start: int
+    executable: Path
 
     @classmethod
-    def inspect(cls, pid, uid):
+    def inspect(cls, pid, uid, executable):
         directory = Path(f"/proc/{pid}")
         if directory.stat().st_uid != uid:
             raise ValueError("process owner changed")
-        if Path(os.readlink(directory / "exe")) != EXECUTABLE:
-            raise ValueError("not the installed 1Password executable")
-        if not trusted_executable(EXECUTABLE):
-            raise ValueError("unsafe 1Password installation")
+        if Path(os.readlink(directory / "exe")) != executable:
+            raise ValueError("not the installed application executable")
+        if not trusted_executable(executable):
+            raise ValueError("unsafe application installation")
         arguments = (directory / "cmdline").read_bytes().split(b"\0")
         if any(arg.startswith(b"--type=") for arg in arguments):
-            raise ValueError("not the main 1Password process")
+            raise ValueError("not the main application process")
         uids = next(line.split()[1:] for line in (directory / "status").read_text().splitlines()
                     if line.startswith("Uid:"))
         if any(int(value) != uid for value in uids):
             raise ValueError("unexpected process identity")
-        return cls(pid, uid, process_start_time((directory / "stat").read_text()))
+        return cls(pid, uid, process_start_time((directory / "stat").read_text()), executable)
 
     def alive(self):
         try:
-            return self == self.inspect(self.pid, self.uid)
+            return self == self.inspect(self.pid, self.uid, self.executable)
         except (OSError, ValueError, StopIteration):
             return False
 
 
-def unlock_identity(action, identities, uid):
-    return action == UNLOCK and identities == [("unix-user", {"uid": uid})]
+def unlock_identity(action, identities, uid, expected_action):
+    return action == expected_action and identities == [("unix-user", {"uid": uid})]
 
 
 class Agent:
-    def __init__(self, username):
+    def __init__(self, app, username):
         import gi
         from gi.repository import Gio, GLib
         self.Gio, self.GLib = Gio, GLib
+        self.app = app
+        self.profile = PROFILES[app]
         self.user = pwd.getpwnam(username)
         if self.user.pw_uid == 0:
             raise ValueError("a non-root guest account is required")
@@ -147,10 +175,10 @@ class Agent:
                     if pid in self.registered:
                         continue
                     try:
-                        process = Process.inspect(pid, self.user.pw_uid)
+                        process = Process.inspect(pid, self.user.pw_uid, self.profile.executable)
                     except (OSError, ValueError, StopIteration):
                         continue
-                    path = f"/dev/tryomarchy/OnePassword/{pid}"
+                    path = f"{self.profile.object_path_prefix}/{pid}"
                     registration = self.bus.register_object(path, self.nodes.interfaces[0],
                         self.handle, None, None)
                     try:
@@ -160,7 +188,7 @@ class Agent:
                         self.bus.unregister_object(registration)
                         continue
                     self.registered[pid] = (process, path, registration)
-                    print("1Password authentication agent attached.", flush=True)
+                    print(f"{self.profile.name} authentication agent attached.", flush=True)
         except (OSError, ValueError, subprocess.SubprocessError, self.GLib.Error):
             print("Waiting for the local guest session and polkit.", flush=True)
         return True
@@ -247,9 +275,9 @@ class Agent:
     def authenticate(self, cookie, action, message, identities, request):
         success = False
         try:
-            if unlock_identity(action, identities, self.user.pw_uid):
+            if unlock_identity(action, identities, self.user.pw_uid, self.profile.unlock_action):
                 success = self.run_child([str(HELPERS / "native-authentication-broker"),
-                    "onepassword-unlock", self.user.pw_name], request)
+                    self.profile.broker_operation, self.user.pw_name], request)
                 if success:
                     if (request["cancel"].is_set() or not request["process"].alive()
                         or not self.active() or not self.authority_sender(request["sender"])):
@@ -261,13 +289,12 @@ class Agent:
             if not success and not request["cancel"].is_set() and request["process"].alive():
                 # Standard PAM authentication handles password fallback and non-unlock actions.
                 # The dialog runs as the guest user; its exit status alone never authorizes anything.
-                import json
                 payload = json.dumps({"cookie": cookie, "message": message[:1024],
                     "identities": identities}).encode() + b"\n"
-                success = self.run_child([str(HELPERS / "onepassword-password-dialog")],
-                                        request, payload, user=True)
+                success = self.run_child([str(HELPERS / "polkit-password-dialog"),
+                    "--app", self.app], request, payload, user=True)
         except Exception:
-            print("1Password authentication could not complete.", flush=True)
+            print(f"{self.profile.name} authentication could not complete.", flush=True)
         finally:
             self.GLib.idle_add(self.finish, cookie, request, success)
 
@@ -300,8 +327,9 @@ class Agent:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--app", choices=sorted(PROFILES), required=True)
     parser.add_argument("--user", required=True)
     args = parser.parse_args()
     if os.getuid() != 0:
         parser.error("the authentication agent must run as root")
-    Agent(args.user).run()
+    Agent(args.app, args.user).run()

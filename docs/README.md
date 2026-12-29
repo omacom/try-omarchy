@@ -5,7 +5,7 @@ How Try Omarchy works, for contributors. User guides are in the [manual](../manu
 ## How it works
 
 - [Architecture](architecture.md)
-- Guest specifics: [Ghostty](ghostty.md), [Japanese input](japanese-input.md), [Touch ID for 1Password](onepassword-touch-id.md)
+- Guest specifics: [Ghostty](ghostty.md), [Japanese input](japanese-input.md), [Touch ID for 1Password](onepassword-touch-id.md), [Touch ID for Bitwarden](bitwarden-touch-id.md)
 - [App updates](app-updates.md) and [integration updates](integration-updates.md)
 - Integrations:
   - [audio continuity](audio-continuity.md)

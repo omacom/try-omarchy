@@ -85,6 +85,11 @@ ROWS = (
         "when": "[[ -x /opt/1Password/1password && -x /usr/bin/try-omarchy-onepassword-touch-id ]]",
         "checked": "/usr/bin/try-omarchy-onepassword-touch-id status --quiet",
         "action": "omarchy-launch-floating-terminal-with-presentation /usr/bin/try-omarchy-onepassword-touch-id"})),
+    ("setup.security.bitwarden-touch-id", 9, own({
+        "icon": "\U000f07f5", "label": "Touch ID for Bitwarden",
+        "when": "[[ -x /opt/Bitwarden/bitwarden-app && -x /usr/bin/try-omarchy-bitwarden-touch-id ]]",
+        "checked": "/usr/bin/try-omarchy-bitwarden-touch-id status --quiet",
+        "action": "omarchy-launch-floating-terminal-with-presentation /usr/bin/try-omarchy-bitwarden-touch-id"})),
     # Shown while the app attaches a VM from an earlier direct-boot version.
     ("setup.import-previous-vm", 7, own({
         "icon": "\U000f01da", "label": "Import Previous VM",
@@ -113,7 +118,7 @@ ROWS = (
     ("install.gaming.battlenet", 5, changed("install.gaming.battlenet", hide_unless("omarchy-hw-x86"))),
     ("install.gaming.lutris", 5, changed("install.gaming.lutris", hide_unless("omarchy-hw-x86"))),
 )
-RELEASE = 8
+RELEASE = 9
 BUILDERS = {key: build for key, _, build in ROWS}
 
 # Rows Omarchy has moved (old key to new) or dropped (None), kept for VMs whose
