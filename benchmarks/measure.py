@@ -50,6 +50,16 @@ class Host:
         self.gpu.restype = ctypes.c_int64
         self.identities = {}
 
+    def check_session(self, qemu=None):
+        result = subprocess.run(["pgrep", "-x", "Try Omarchy"], text=True, stdout=subprocess.PIPE)
+        if result.returncode not in (0, 1):
+            raise RuntimeError("Could not check for other Try VMs")
+        running = {int(pid) for pid in result.stdout.split()}
+        if running - {qemu}:
+            raise RuntimeError("Another Try VM is running. Repeat the benchmark when it has stopped.")
+        if qemu is not None and qemu not in running:
+            raise RuntimeError("Could not find the benchmark VM")
+
     def check_display(self):
         state = {key: bool(value) if value >= 0 else None
                  for key, value in (("mac_locked", self.locked()), ("display_asleep", self.asleep()))}
@@ -124,6 +134,7 @@ class Host:
 
 
 def idle(host, seconds, pids, monitor=None, vm=None):
+    host.check_session(pids.get("qemu"))
     if vm:
         first = vm.desktop()
         host.check_window(pids["qemu"], vm.fullscreen, first["display"])
@@ -144,6 +155,8 @@ def idle(host, seconds, pids, monitor=None, vm=None):
             raise RuntimeError("Interrupted idle sample")
         intervals.append(interval)
         previous = current
+        if i % 30 == 0 or i == seconds:
+            host.check_session(pids.get("qemu"))
     result = {"intervals": intervals, **display}
     if vm:
         last = vm.desktop()
@@ -255,10 +268,12 @@ def run_suite(host, label, repeats, directory, pids=None, vm=None, monitor=None)
         for case in CASES:
             if case in SHARED and not vm:
                 continue
+            host.check_session(pids["qemu"] if vm else None)
             if vm:
                 host.check_window(pids["qemu"], vm.fullscreen)
             print(f"  {case}", end="", flush=True)
             results[case] = workload(host, case, repeats, directory, port, pids, vm, monitor)
+    host.check_session(pids["qemu"] if vm else None)
     if vm:
         host.check_window(pids["qemu"], vm.fullscreen)
     print(flush=True)

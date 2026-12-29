@@ -36,6 +36,8 @@ The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loo
 
 The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run.
 
+The benchmark checks for another Try VM before setup, every 30 seconds during idle and between workloads. If it finds one, it stops the benchmark and leaves the other VM alone.
+
 The benchmark keeps the Mac awake with `caffeinate` and checks the Try window on the Mac at every idle sample and between workloads. With `--fullscreen`, the Mac must be unlocked, the window must fill its display and the guest resolution must match the display’s backing pixels. A windowed run with the Mac locked measures a background session. Changes in Mac lock state, display sleep, window size or guest display settings invalidate the run.
 
 **Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. The report shows the median (p50) and the 95th percentile (p95). When the native median shifts by over 10%, it also shows the ratio against each native run. Repeat those measurements on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.

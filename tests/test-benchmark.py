@@ -137,14 +137,33 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
         with self.assertRaisesRegex(RuntimeError, "display sleep"):
             host.check_display()
 
-    def test_locked_mac_cannot_start_a_full_screen_run(self):
+    def test_full_screen_requires_a_verified_unlocked_and_awake_display(self):
         args = SimpleNamespace(app=None, native_only=False, fullscreen=True)
         with patch.object(driver, "environment"), patch.object(driver, "compile_native"), \
                 patch.object(driver, "Host") as host, patch.object(driver, "VM") as session:
-            host.return_value.check_display.return_value = {"mac_locked": True}
-            with self.assertRaisesRegex(RuntimeError, "Unlock"):
-                driver.collect(args, None)
+            for locked, asleep in ((True, False), (False, True), (None, False), (False, None)):
+                host.return_value.check_display.return_value = {"mac_locked": locked, "display_asleep": asleep}
+                with self.assertRaisesRegex(RuntimeError, "Unlock"):
+                    driver.collect(args, None)
             session.assert_not_called()
+
+    def test_another_vm_invalidates_both_the_baseline_and_the_guest_run(self):
+        host = measure.Host.__new__(measure.Host)
+        with patch("measure.subprocess.run") as pgrep:
+            pgrep.return_value = SimpleNamespace(returncode=1, stdout="")
+            host.check_session()
+            with self.assertRaisesRegex(RuntimeError, "benchmark VM"):
+                host.check_session(17)
+            pgrep.return_value = SimpleNamespace(returncode=0, stdout="17\n")
+            host.check_session(17)
+            with self.assertRaisesRegex(RuntimeError, "Another Try VM"):
+                host.check_session()
+            pgrep.return_value.stdout += "18\n"
+            with self.assertRaisesRegex(RuntimeError, "Another Try VM"):
+                host.check_session(17)
+            pgrep.return_value = SimpleNamespace(returncode=2, stdout="")
+            with self.assertRaisesRegex(RuntimeError, "Could not check"):
+                host.check_session()
 
     def test_checks_real_window_bounds_and_guest_pixels_in_full_screen(self):
         host = measure.Host.__new__(measure.Host)
@@ -272,6 +291,8 @@ def run_fixture():
     for window in ("mac_idle", "mac_after", "try_idle", "try_after"):
         run[window] = {"intervals": [interval] * run["idle_seconds"], "mac_locked": False, "display_asleep": False}
         if window.startswith("try"):
+            run[window]["mac_window"] = {"frame_points": [1920, 1112], "display_points": [2560, 1440],
+                                         "display_pixels": [2560, 1440]}
             run[window].update(guest_start=DESKTOP, guest_end=dict(DESKTOP, ticks=[11, 0, 2, 97, 0, 0, 0, 0]))
     return run
 
@@ -338,6 +359,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Native MiB | Try MiB", report.markdown(baseline))
         current = deepcopy(baseline)
         current["fullscreen"] = True
+        for key in ("try_idle", "try_after"):
+            current[key]["mac_window"] = dict.fromkeys(("frame_points", "display_points", "display_pixels"), [1920, 1080])
         current["try"]["sqlite"]["detail"] = "3.55.0"
         for sample in current["try"]["cpu"]["trials"]:
             sample["wall_ns"] //= 2
@@ -405,6 +428,11 @@ class ReportTests(unittest.TestCase):
             report.combine([first, second])
 
     def test_conditions_must_stay_stable_within_a_run(self):
+        run = run_fixture()
+        for key in ("try_idle", "try_after"):
+            del run[key]["mac_window"]
+        with self.assertRaisesRegex(ValueError, "Mac window"):
+            report.summarize(run)
         run = run_fixture()
         run["try_idle"]["guest_start"] = dict(DESKTOP, stay_awake=False)
         with self.assertRaisesRegex(ValueError, "Stay Awake"):

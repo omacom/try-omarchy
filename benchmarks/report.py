@@ -113,13 +113,14 @@ def summarize(run):
                for edge in ("guest_start", "guest_end") for k in GUEST_SETTINGS):
             raise ValueError("Guest configuration changed between phases")
         window = run["try_idle"].get("mac_window")
-        if window != run["try_after"].get("mac_window"):
-            raise ValueError("Mac window changed between phases")
-        if window and run["fullscreen"] and (window["frame_points"] != window["display_points"] or
-                                             window["display_pixels"] != first["display"][:2]):
+        if not window or window != run["try_after"].get("mac_window"):
+            raise ValueError("Missing or inconsistent Mac window measurements")
+        if run["fullscreen"] and (window["frame_points"] != window["display_points"] or
+                                  window["display_pixels"] != first["display"][:2]):
             raise ValueError("Full-screen measurements do not match the display")
-        if run["fullscreen"] and run["try_idle"]["mac_locked"]:
-            raise ValueError("Full-screen run on a locked Mac")
+        if run["fullscreen"] and (run["try_idle"]["mac_locked"] is not False or
+                                  run["try_idle"]["display_asleep"] is not False):
+            raise ValueError("Full screen requires an unlocked Mac and an awake display")
     for key in windows:
         samples = run[key]["intervals"]
         if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
