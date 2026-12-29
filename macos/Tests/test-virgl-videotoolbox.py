@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PATCHES = ROOT / "macos/patches"
 QEMU_VIDEO_PATCH = PATCHES / "qemu-virgl-video.patch"
 VIRGL_VT_PATCH = PATCHES / "virgl-videotoolbox.patch"
+VIRGL_VT_ASYNC_PATCH = PATCHES / "virgl-videotoolbox-async-decode.patch"
 VIRGL_TEX_SWIZZLE_PATCH = PATCHES / "virgl-tex-swizzle-writemask.patch"
 VIRGL_2D_VIEW_PATCH = PATCHES / "virgl-2d-view-array-sampler.patch"
 BUILDER = ROOT / "macos/build-qemu-gpu-runtime.sh"
@@ -312,11 +313,13 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
     def test_builder_pins_applies_and_links_videotoolbox_patches(self) -> None:
         self.assertTrue(QEMU_VIDEO_PATCH.is_file())
         self.assertTrue(VIRGL_VT_PATCH.is_file())
+        self.assertTrue(VIRGL_VT_ASYNC_PATCH.is_file())
         builder = BUILDER.read_text(encoding="utf-8")
 
         for variable, patch_file, target_dir in (
             ("virgl_video_patch", QEMU_VIDEO_PATCH, "$source_dir"),
             ("virgl_videotoolbox_patch", VIRGL_VT_PATCH, "$virgl_source"),
+            ("virgl_videotoolbox_async_decode_patch", VIRGL_VT_ASYNC_PATCH, "$virgl_source"),
         ):
             self.assertIn(f'{variable}="$native_dir/patches/{patch_file.name}"', builder)
             pinned = re.search(rf"^{variable}_sha256=([a-f0-9]{{64}})$", builder, re.M)
@@ -333,6 +336,14 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertLess(
             virgl_applied.index("virgl_core_profile_bit_patch"),
             virgl_applied.index("virgl_videotoolbox_patch"),
+        )
+        self.assertLess(
+            virgl_applied.index("virgl_videotoolbox_patch"),
+            virgl_applied.index("virgl_videotoolbox_async_decode_patch"),
+        )
+        self.assertLess(
+            virgl_applied.index("virgl_videotoolbox_async_decode_patch"),
+            virgl_applied.index("virgl_tex_swizzle_writemask_patch"),
         )
 
         self.assertIn("-Dvideo=true", builder)
@@ -352,6 +363,38 @@ class VirGLVideoToolboxContractTests(unittest.TestCase):
         self.assertTrue(VT_C_TEST.is_file())
         regressions = REGRESSIONS.read_text(encoding="utf-8")
         self.assertIn('run_test("test-videotoolbox-video", "vrend_renderer.c")', regressions)
+
+    def test_async_decode_patch_offloads_vt_and_guards_fences_and_draws(self) -> None:
+        async_added = "\n".join(
+            line[1:]
+            for line in VIRGL_VT_ASYNC_PATCH.read_text(encoding="utf-8").splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("struct vt_dec_runner", async_added)
+        self.assertIn("vt_teardown_runner_fn", async_added)
+        self.assertIn("VT_DEC_MAX_TOTAL_QUEUED", async_added)
+        self.assertIn("vt_retiring_seq", async_added)
+        self.assertIn("kVTDecompressionPropertyKey_RealTime", async_added)
+        self.assertIn("dispatch_async_f(runner->queue, job, vt_decode_worker_fn);", async_added)
+        self.assertIn("pthread_cond_timedwait_relative_np", async_added)
+        self.assertIn("struct virgl_video_dma_buf local_dmabuf;", async_added)
+        self.assertIn("glColorMaski(0,", async_added)
+        self.assertIn("vrend_video_finish_buffer_and_planes(", async_added)
+        self.assertIn("vrend_video_decode_plane_res(", async_added)
+        self.assertIn("vrend_video_decode_poll();", async_added)
+        self.assertIn("vrend_video_decode_done(fence->video_dec_seq)", async_added)
+        self.assertIn("vrend_video_uploads_done(fence->video_dec_seq)", async_added)
+        self.assertIn("vrend_video_record_upload_sync(", async_added)
+        self.assertIn("vrend_video_sync_signaled(", async_added)
+        self.assertIn("glWaitSync(entry->sync, 0, GL_TIMEOUT_IGNORED);", async_added)
+        self.assertIn("video_upload_seq", async_added)
+        self.assertIn("vrend_video_finish_pending(", async_added)
+        self.assertIn("TRYOMARCHY_VIDEO_DECODE_SYNC", async_added)
+        # Ensure original guest fences are preserved, render condition is balanced, and no async-flag guessing exists.
+        self.assertEqual(async_added.count("vrend_video_pause_render_condition(true);"), 2)
+        self.assertEqual(async_added.count("vrend_video_pause_render_condition(false);"), 2)
+        self.assertNotIn("glDeleteSync(fence->glsyncobj)", async_added)
+        self.assertNotIn("kVTDecodeInfo_Asynchronous", async_added)
 
     def test_builder_pins_applies_and_tests_2d_view_array_sampler_patch(self) -> None:
         self.assertTrue(VIRGL_2D_VIEW_PATCH.is_file())

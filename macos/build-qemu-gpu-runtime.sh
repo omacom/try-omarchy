@@ -97,14 +97,17 @@ host_shortcuts_patch="$native_dir/patches/qemu-cocoa-host-shortcuts.patch"
 release_key_patch="$native_dir/patches/qemu-cocoa-release-key.patch"
 virgl_video_patch="$native_dir/patches/qemu-virgl-video.patch"
 side_buttons_patch="$native_dir/patches/qemu-cocoa-side-buttons.patch"
+fullscreen_launch_patch="$native_dir/patches/qemu-cocoa-fullscreen-launch.patch"
 virgl_native_patch="$native_dir/patches/virgl-native-opengl.patch"
 virgl_upload_flush_patch="$native_dir/patches/virgl-ctx0-upload-flush.patch"
 virgl_core_profile_bit_patch="$native_dir/patches/virgl-core-profile-bit.patch"
 virgl_videotoolbox_patch="$native_dir/patches/virgl-videotoolbox.patch"
+virgl_videotoolbox_async_decode_patch="$native_dir/patches/virgl-videotoolbox-async-decode.patch"
 virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writemask.patch"
 virgl_2d_view_array_sampler_patch="$native_dir/patches/virgl-2d-view-array-sampler.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
 pinned_bottles="$native_dir/pinned-runtime-bottles.sh"
+verify_tar_tree="$native_dir/verify-tar-tree.py"
 
 qemu_commit=c3d48b7d1e89604920e5b81b91140c2ad39a1943
 qemu_root="qemu-$qemu_commit"
@@ -142,6 +145,7 @@ virgl_native_patch_sha256=692ed73cf88780b4c0e04c56e3cfb21cec761768dea909d755624e
 virgl_upload_flush_patch_sha256=e5de1617bfeeb2e0ea0fa5cc5c4192f34c896c86efc51e0f68cfa14057afcac0
 virgl_core_profile_bit_patch_sha256=4a701285eaa7c1139167369bd9574d8cbb9ed477c165ec420d5f431f03dc672d
 virgl_videotoolbox_patch_sha256=1bd8c112f066c090c6a99f36ed3db55024969afb1e63028954fc8cf583ab3933
+virgl_videotoolbox_async_decode_patch_sha256=c1ac34b861302901261e192604b15894a363bfba09fbad845ee7956e39e4de54
 virgl_tex_swizzle_writemask_patch_sha256=61cf6727b69e9ccd59ecbea41542980052e9ac82bb8acfdc4c096d839f232852
 virgl_2d_view_array_sampler_patch_sha256=2422b4e93420163df8e8e11047b950bbfae58bdd81a73946aff80fb592ae3984
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
@@ -149,7 +153,7 @@ usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa4737
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
 no_app_nap_patch_sha256=af5f7c5c04da1293dcfcd752c60bfd258357bd72427492ea81c834ededa39967
 notch_patch_sha256=6b66cd1110dd497db93163ac888d8fbf0cf34d517ea0f1022c99d0629bc3c52f
-hda_no_catch_up_patch_sha256=01c72ca75e8ce8f3eb21541468e87ee29b96488bd4579c14a93836f6cf056a43
+hda_no_catch_up_patch_sha256=fe6b5e270081feffbc42e7faa9fad206ce170f14f2df69dce7ea8494dee69dba
 audio_capture_thread_patch_sha256=1e8c71480829985091a583cba2da7eb4cb5137e21632a5f20811d40c0080d3ce
 audio_playback_thread_patch_sha256=66792195f69c517854970688172b7cc87bc6cfb0f4ad13334ec274db12eac473
 multi_display_patch_sha256=9cf821bbc00ee9ae94c67e68bd5b6bd50b8448c83e67ca3d1840987e09bb06e5
@@ -157,6 +161,7 @@ guest_layout_patch_sha256=db7a452e8c473ddd9885c892acd995dac790bea7af5f826cfa613d
 host_shortcuts_patch_sha256=68d9d68869c2ae5e3e9bef8a171edc11ebe6e108eca87abf67b8045563217e1f
 release_key_patch_sha256=d82f09081a86a4cc653db64bc50be5554576b92c77ff22bccae5b95e1498b16d
 side_buttons_patch_sha256=fe80fd783c7a283895944a822828bb6cd570d3c2015d724eee032f4e728f025e
+fullscreen_launch_patch_sha256=90ceab8a70ef2a3bac77d224f15b0c1f5c6f12fcfba01c1fe8215d98dce37099
 main_loop_qos_patch_sha256=a8e7dbdf602b9451123fe55a6a714c816dbcc5c94811d85dbbaedda473647e49
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
 slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289a0e
@@ -211,12 +216,13 @@ pip_sha256=71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e
 
 # Build the same renderer and patches as the 1.0.42 bottle, targeting 15.0.
 # The published bottle targets Tahoe; lowering only QEMU's target is insufficient.
-# Pin the commit behind 1.3.0, keeping the renderer source independent of its tag.
+# Pin the commit behind 1.3.0 and verify the canonical source tree SHA-256 so
+# GitLab archive re-packing (prefix or compression changes) cannot break builds.
 virgl_commit=ca50e008863837e094747a69974dde3ae148aeaa
 virgl_source_root="virglrenderer-$virgl_commit"
 virgl_archive_name="$virgl_source_root.tar.gz"
 virgl_url="https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/$virgl_commit/$virgl_archive_name"
-virgl_sha256=e7c512469a207444103ead88a8992a7077173e21771623845d4567f8128b5dc1
+virgl_tree_sha256=0e362edfbd98dde028966cd637979b12f59a69d7b722cc8edd9e2c72e07436fc
 # The tap's v1.0.42 tag moves when its CI changes, so pin the commit.
 virgl_tap_commit=e7daef144d249a38d6206153e6146539f893eae2
 virgl_tap_root="homebrew-virglrenderer-$virgl_tap_commit"
@@ -334,14 +340,20 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing VirGL video acceleration patch: $virgl_video_patch"
 [[ -f $virgl_videotoolbox_patch && ! -L $virgl_videotoolbox_patch ]] || \
   die "missing VideoToolbox video acceleration patch: $virgl_videotoolbox_patch"
+[[ -f $virgl_videotoolbox_async_decode_patch && ! -L $virgl_videotoolbox_async_decode_patch ]] || \
+  die "missing VideoToolbox async decode patch: $virgl_videotoolbox_async_decode_patch"
 [[ -f $virgl_tex_swizzle_writemask_patch && ! -L $virgl_tex_swizzle_writemask_patch ]] || \
   die "missing TEX swizzle writemask patch: $virgl_tex_swizzle_writemask_patch"
 [[ -f $virgl_2d_view_array_sampler_patch && ! -L $virgl_2d_view_array_sampler_patch ]] || \
   die "missing 2D view array sampler patch: $virgl_2d_view_array_sampler_patch"
 [[ -f $side_buttons_patch && ! -L $side_buttons_patch ]] || \
   die "missing Cocoa side-buttons patch: $side_buttons_patch"
+[[ -f $fullscreen_launch_patch && ! -L $fullscreen_launch_patch ]] || \
+  die "missing Cocoa full-screen launch patch: $fullscreen_launch_patch"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
+[[ -f $verify_tar_tree && ! -L $verify_tar_tree ]] || \
+  die "missing archive tree verifier: $verify_tar_tree"
 if [[ -n $archive_cache ]]; then
   [[ $archive_cache == /* ]] || die "--archive-dir must be an absolute path"
   [[ -d $archive_cache && ! -L $archive_cache ]] || \
@@ -421,6 +433,43 @@ obtain_and_verify() {
   install -m 0644 "$cached" "$output"
 }
 
+obtain_and_verify_tree() {
+  local label=$1
+  local url=$2
+  local expected_tree_sha=$3
+  local output=$4
+  local cached
+
+  if [[ -n $archive_cache ]]; then
+    cached="$archive_cache/${output##*/}"
+    [[ -f $cached && ! -L $cached ]] || \
+      die "archive cache is missing a regular ${output##*/}"
+    python3 "$verify_tar_tree" "$cached" "$expected_tree_sha" || \
+      die "$label cache tree verification failed"
+    log "Using cached $label"
+    install -m 0644 "$cached" "$output"
+    return
+  fi
+
+  if [[ -n ${OMARCHY_DOWNLOAD_CACHE:-} ]]; then
+    cached="$OMARCHY_DOWNLOAD_CACHE/${output##*/}"
+    if [[ -f $cached && ! -L $cached ]] && \
+      python3 "$verify_tar_tree" "$cached" "$expected_tree_sha" >/dev/null 2>&1; then
+      log "Using the downloaded $label"
+      install -m 0644 "$cached" "$output"
+      return
+    fi
+  fi
+
+  log "Downloading $label"
+  curl --fail --location --silent --show-error \
+    --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --connect-timeout 20 \
+    --output "$output" "$url"
+  python3 "$verify_tar_tree" "$output" "$expected_tree_sha" || \
+    die "$label tree verification failed"
+  pinned_download_to_cache "$output"
+}
+
 verify_file_sha() {
   local label=$1
   local path=$2
@@ -476,7 +525,7 @@ obtain_and_verify "QEMU $qemu_commit" "$qemu_url" "$qemu_sha256" "$qemu_archive"
 obtain_and_verify "keycodemapdb $keycodemap_commit" "$keycodemap_url" "$keycodemap_sha256" "$keycodemap_archive"
 obtain_and_verify "dtc $dtc_commit" "$dtc_url" "$dtc_sha256" "$dtc_archive"
 obtain_and_verify "Ninja $ninja_version" "$ninja_url" "$ninja_sha256" "$ninja_archive"
-obtain_and_verify "virglrenderer source" "$virgl_url" "$virgl_sha256" "$virgl_archive"
+obtain_and_verify_tree "virglrenderer source" "$virgl_url" "$virgl_tree_sha256" "$virgl_archive"
 obtain_and_verify "virglrenderer patches and regression tests" "$virgl_tap_url" "$virgl_tap_sha256" "$virgl_tap_archive"
 obtain_and_verify "PyYAML source" "$pyyaml_url" "$pyyaml_sha256" "$pyyaml_archive"
 obtain_and_verify "ANGLE $angle_version" "$angle_url" "$angle_sha256" "$angle_archive"
@@ -497,7 +546,6 @@ obtain_and_verify "pip" "$pip_url" "$pip_sha256" "$pip_archive"
 validate_tar_root "QEMU $qemu_commit" "$qemu_archive" "$qemu_root" "$listing_dir/qemu.txt"
 validate_tar_root "keycodemapdb" "$keycodemap_archive" "$keycodemap_root" "$listing_dir/keycodemapdb.txt"
 validate_tar_root "dtc" "$dtc_archive" "$dtc_root" "$listing_dir/dtc.txt"
-validate_tar_root "virglrenderer" "$virgl_archive" "$virgl_source_root" "$listing_dir/virglrenderer.txt"
 validate_tar_root "virglrenderer patches" "$virgl_tap_archive" "$virgl_tap_root" "$listing_dir/virgl-tap.txt"
 validate_tar_root "PyYAML" "$pyyaml_archive" "$pyyaml_root" "$listing_dir/pyyaml.txt"
 validate_tar_root "ANGLE" "$angle_archive" "angle/$angle_version" "$listing_dir/angle.txt"
@@ -514,7 +562,8 @@ patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$udp_patch"
 verify_file_sha "Darwin asynchronous TCP close patch" "$close_patch" "$close_patch_sha256"
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$close_patch"
 tar -xzf "$qemu_archive" -C "$source_parent"
-tar -xzf "$virgl_archive" -C "$source_parent"
+mkdir -p "$source_parent/$virgl_source_root"
+tar -xf "$virgl_archive" -C "$source_parent/$virgl_source_root" --strip-components=1
 tar -xzf "$virgl_tap_archive" -C "$source_parent"
 tar -xzf "$pyyaml_archive" -C "$tool_root"
 # Use the pinned pure-Python YAML implementation for generated Gallium tables.
@@ -604,6 +653,8 @@ verify_file_sha "Try Omarchy Cocoa release-key patch" \
   "$release_key_patch" "$release_key_patch_sha256"
 verify_file_sha "Try Omarchy Cocoa side-buttons patch" \
   "$side_buttons_patch" "$side_buttons_patch_sha256"
+verify_file_sha "Try Omarchy Cocoa full-screen launch patch" \
+  "$fullscreen_launch_patch" "$fullscreen_launch_patch_sha256"
 verify_file_sha "Try Omarchy HDA no-catch-up pacing patch" \
   "$hda_no_catch_up_patch" "$hda_no_catch_up_patch_sha256"
 verify_file_sha "Try Omarchy SDL audio capture-thread patch" \
@@ -613,7 +664,7 @@ verify_file_sha "Try Omarchy SDL audio playback-thread patch" \
 verify_file_sha "Try Omarchy Darwin main-loop QoS patch" \
   "$main_loop_qos_patch" "$main_loop_qos_patch_sha256"
 
-log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, and side-buttons patches"
+log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons, and full-screen launch patches"
 patch -d "$source_dir" -p1 -f -i "$texture_patch"
 patch -d "$source_dir" -p1 -f -i "$gpu_fix_patch"
 patch -d "$source_dir" -p1 -f -i "$identity_patch"
@@ -656,6 +707,7 @@ patch -d "$source_dir" -p1 -f -i "$guest_layout_patch"
 patch -d "$source_dir" -p1 -f -i "$host_shortcuts_patch"
 patch -d "$source_dir" -p1 -f -i "$release_key_patch"
 patch -d "$source_dir" -p1 -f -i "$side_buttons_patch"
+patch -d "$source_dir" -p1 -f -i "$fullscreen_launch_patch"
 
 virgl_root="$dependency_root/virglrenderer/$virgl_version"
 angle_root="$dependency_root/angle/$angle_version"
@@ -779,6 +831,8 @@ verify_file_sha "Core profile capability bit patch" "$virgl_core_profile_bit_pat
 patch -d "$virgl_source" -p1 -f -i "$virgl_core_profile_bit_patch"
 verify_file_sha "VideoToolbox video acceleration patch" "$virgl_videotoolbox_patch" "$virgl_videotoolbox_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_videotoolbox_patch"
+verify_file_sha "VideoToolbox async decode patch" "$virgl_videotoolbox_async_decode_patch" "$virgl_videotoolbox_async_decode_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$virgl_videotoolbox_async_decode_patch"
 verify_file_sha "TEX swizzle writemask patch" "$virgl_tex_swizzle_writemask_patch" "$virgl_tex_swizzle_writemask_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_tex_swizzle_writemask_patch"
 verify_file_sha "2D view array sampler patch" "$virgl_2d_view_array_sampler_patch" "$virgl_2d_view_array_sampler_patch_sha256"

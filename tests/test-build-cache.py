@@ -99,21 +99,27 @@ class BuildCacheTests(unittest.TestCase):
                     self.assertNotEqual(previous, current, path.name)
                     previous = current
 
-    def test_runtime_fingerprint_tracks_compiled_graphics_regressions(self) -> None:
+    def test_runtime_fingerprint_tracks_graphics_tests_and_source_verifier(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            regression = root / "macos/Tests/virgl/test-multisample-formats.c"
-            regression.parent.mkdir(parents=True)
-            regression.write_text("initial graphics regression\n")
+            inputs = [
+                root / "macos/Tests/virgl/test-multisample-formats.c",
+                root / "macos/verify-tar-tree.py",
+            ]
+            for path in inputs:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("initial\n")
             for path in build_cache.component_files(root, "runtime"):
                 if not path.exists():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text("fixture\n")
             with patch.object(build_cache, "context", return_value={}):
                 previous = build_cache.fingerprint(root, "runtime", ["build-runtime"])
-                regression.write_text("updated graphics regression\n")
-                current = build_cache.fingerprint(root, "runtime", ["build-runtime"])
-            self.assertNotEqual(previous, current)
+                for path in inputs:
+                    path.write_text("updated\n")
+                    current = build_cache.fingerprint(root, "runtime", ["build-runtime"])
+                    self.assertNotEqual(previous, current, path.name)
+                    previous = current
 
     @staticmethod
     def prepare_fake_guest(root: Path) -> None:

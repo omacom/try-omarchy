@@ -90,7 +90,7 @@ class CocoaSideButtonTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(), expected.group(1))
         self.assertIn('verify_file_sha "Try Omarchy Cocoa side-buttons patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.M)
-        self.assertEqual(applied[-2:], ["release_key_patch", "side_buttons_patch"])
+        self.assertEqual(applied[-3:], ["release_key_patch", "side_buttons_patch", "fullscreen_launch_patch"])
 
 
 if __name__ == "__main__":

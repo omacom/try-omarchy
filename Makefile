@@ -24,7 +24,7 @@ SHELL_TEST_TARGETS := $(addprefix test-shell-,$(SHELL_TESTS))
 .DEFAULT_GOAL := help
 .PHONY: help doctor test guest guest-package refresh runtime firmware app kit build run run-ephemeral reset version-preflight package package-preflight release release-preflight publish clean clean-all clean-guest
 .PHONY: test-all test-contracts test-guest test-swift test-fido-simulated test-shell $(SHELL_TEST_TARGETS)
-.PHONY: test-upstream test-guest-install test-kit test-app-updates e2e
+.PHONY: test-upstream test-guest-install test-kit test-app-updates e2e e2e-upgrade
 
 help:
 	@printf '%s\n' \
@@ -39,6 +39,7 @@ help:
 	  '  make test-kit       Check the kit make kit built (KIT_DIR=DIR checks another)' \
 	  '  make test-app-updates  Check the updater in the built app (UPDATES_APP=APP checks another)' \
 	  '  make e2e            Boot a disposable VM in the app and check it end to end' \
+	  '  make e2e-upgrade    Provision a previous release VM and upgrade it under this app (FROM=vX.Y.Z)' \
 	  '  make build          Build only changed guest, runtime, and app inputs' \
 	  '  make build FORCE=1  Rebuild every component (the guest takes the newest Omarchy edge)' \
 	  '  make refresh        Rebuild the factory from the latest Omarchy edge, then build' \
@@ -101,6 +102,7 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-minimum-guest-size.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-no-app-nap.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-notch.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-fullscreen-launch.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-product-identity.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-cocoa-pointer-mapping.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-audio-runtime-patches.py"
@@ -115,6 +117,7 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-hvf-mapped-sections.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-runtime-capabilities.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-virgl-videotoolbox.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-virgl-source-verification.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-virtio-pinch.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-build-cache.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-factory-freshness.py"
@@ -127,6 +130,7 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-publish.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-package-dmg.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-split-factory-image.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-fetch-release-factory.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-pack-app-icon.py"
 	@"$(ROOT)/macos/Tests/macos-compatibility.test.sh"
 	@"$(ROOT)/macos/Tests/runtime-relocation.test.sh"
@@ -161,9 +165,16 @@ test-app-updates:
 	@"$(ROOT)/tests/app-updates/check.sh" "$(UPDATES_APP)"
 
 # A disposable VM in the built app, first boot to second boot (tests/e2e/run.sh).
+E2E_APP ?= $(APP)
 E2E_ARGS ?=
 e2e:
-	@"$(ROOT)/tests/e2e/run.sh" --app "$(APP)" $(E2E_ARGS)
+	@"$(ROOT)/tests/e2e/run.sh" --app "$(E2E_APP)" $(E2E_ARGS)
+
+# Provision a disposable VM from a previous published release, then boot that
+# exact VM under this app (tests/e2e/upgrade.sh).
+FROM ?=
+e2e-upgrade:
+	@"$(ROOT)/tests/e2e/upgrade.sh" --app "$(E2E_APP)" $(if $(FROM),--from "$(FROM)") $(E2E_ARGS)
 
 # The package installed, upgraded from BASE (default: the main branch) and
 # removed against Omarchy's live repositories, in the guest builder image.

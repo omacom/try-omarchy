@@ -149,6 +149,7 @@ def component_files(root: Path, component: str) -> list[Path]:
             root / "macos/qemu-hvf.entitlements",
             root / "macos/runtime-files.txt",
             root / "macos/verify-macos-compatibility.sh",
+            root / "macos/verify-tar-tree.py",
         ]
         paths.extend(regular_files(root / "macos/patches"))
         paths.extend(regular_files(root / "macos/Tests/virgl"))
