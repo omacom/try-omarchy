@@ -181,11 +181,6 @@ def run_fixture():
                     interval, remainder = divmod(t["wall_ns"], 120)
                     t["frames_ns"] = [interval] * 119 + [interval + remainder]
             run[key][case] = {"detail": "GPU", "trials": trials}
-    return run
-
-
-def complete_run():
-    run = run_fixture()
     interval = {
         "seconds": 1, "system_cpu_percent": 7, "system_gpu_percent": None,
         "cpu_ms": 100, "gpu_ms": None, "footprint_mib_by_process": {"qemu": 800},
@@ -226,7 +221,7 @@ class ReportTests(unittest.TestCase):
     def test_native_report_can_stand_alone(self):
         run = run_fixture()
         del run["try"], run["after"]
-        run["mac_idle"] = {"intervals": [{"seconds": 1, "system_cpu_percent": 7, "system_gpu_percent": None}] * 5}
+        del run["try_idle"], run["try_after"], run["mac_after"]
         run["summary"] = report.summarize(run)
         text = report.markdown(run)
         self.assertIn("Short run", text)
@@ -235,11 +230,13 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("shared", run["summary"]["work"])
 
     def test_compare_reports_separates_native_and_try_changes(self):
-        baseline = complete_run()
+        baseline = run_fixture()
         baseline["summary"] = report.summarize(baseline)
         self.assertIn("Native medians shifted", report.markdown(baseline))
+        self.assertIn("Native MiB | Try MiB", report.markdown(baseline))
         current = deepcopy(baseline)
         current["fullscreen"] = True
+        current["try"]["sqlite"]["detail"] = "3.55.0"
         for sample in current["try"]["cpu"]["trials"]:
             sample["wall_ns"] //= 2
         with tempfile.TemporaryDirectory() as scratch:
@@ -248,13 +245,14 @@ class ReportTests(unittest.TestCase):
                 path.write_text(json.dumps(run))
             text = subprocess.check_output([sys.executable, vm.HERE / "run.py", "--compare", *paths], text=True)
             self.assertIn("Conditions changed", text)
+            self.assertIn("guest sqlite backend", text)
             self.assertIn("| +0.0% | -50.0% | 2.00× | 1.00× |", text)
         current["workload_sha256"] = "d" * 64
         with self.assertRaisesRegex(ValueError, "sources differ"):
             report.compare(baseline, current)
 
     def test_compare_refuses_corrupt_samples(self):
-        baseline = complete_run()
+        baseline = run_fixture()
         current = deepcopy(baseline)
         current["try_idle"]["intervals"].pop()
         with self.assertRaisesRegex(ValueError, "Incomplete"):
@@ -270,6 +268,16 @@ class ReportTests(unittest.TestCase):
                 sample["check"] += 1
         with self.assertRaisesRegex(ValueError, "different results"):
             report.compare(baseline, current)
+
+    def test_conditions_must_stay_stable_within_a_run(self):
+        run = run_fixture()
+        run["mac_after"]["mac_locked"] = True
+        with self.assertRaisesRegex(ValueError, "lock state"):
+            report.summarize(run)
+        run = run_fixture()
+        run["try_after"]["guest_end"]["display"] = [1280, 720, 1, 60]
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            report.summarize(run)
 
     def test_idle_uses_deltas_and_keeps_guest_and_host_separate(self):
         process = {"identity": 7, "cpu_seconds": 1, "reaped_cpu_seconds": 2, "physical_footprint_mib": 500,

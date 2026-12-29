@@ -4,6 +4,7 @@ import math
 from statistics import mean, median
 
 from measure import CASES, GRAPHICS, validate_trial
+from vm import GUEST_SETTINGS
 
 LABELS = {
     "cpu": "200M integer iterations",
@@ -92,12 +93,18 @@ def distribution(trials):
 
 def summarize(run):
     result = {"idle": {}, "work": {}}
-    for key in ("mac_idle", "try_idle", "try_after", "mac_after"):
-        if key in run:
-            samples = run[key]["intervals"]
-            if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
-                raise ValueError(f"Incomplete {key} sample")
-            result["idle"][key] = idle_summary(run[key])
+    windows = ("mac_idle", "try_idle", "try_after", "mac_after") if "try" in run else ("mac_idle",)
+    if len({run[k]["mac_locked"] for k in windows}) != 1:
+        raise ValueError("Mac lock state changed between phases")
+    if "try" in run:
+        first, last = run["try_idle"]["guest_start"], run["try_after"]["guest_end"]
+        if any(first[k] != last[k] for k in GUEST_SETTINGS):
+            raise ValueError("Guest configuration changed between phases")
+    for key in windows:
+        samples = run[key]["intervals"]
+        if len(samples) != run["idle_seconds"] or not all(0.5 < i["seconds"] < 1.5 for i in samples):
+            raise ValueError(f"Incomplete {key} sample")
+        result["idle"][key] = idle_summary(run[key])
     for case in CASES:
         if case == "shared" and "try" not in run:
             continue
@@ -211,13 +218,15 @@ def markdown(run):
     if warning := drift_warning(work):
         lines += ["", warning]
     lines += ["",
-              "## Mac CPU cost for equal work", "",
-              "Median CPU time across cores for the native worker or the whole Try session. The last column isolates the worker inside Linux.", "",
-              "| Work | Native CPU ms | Try CPU ms | Guest worker CPU ms |",
-              "| --- | ---: | ---: | ---: |"]
+              "## Resources for equal work", "",
+              "Mac columns show median CPU time across cores and median footprint at the end of each trial. "
+              "Try includes the desktop and memory retained from earlier work. The Linux column measures just the guest worker.", "",
+              "| Work | Native CPU ms | Try CPU ms | Linux CPU ms | Native MiB | Try MiB |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for key, entry in work.items():
         n, t = entry["native"], entry["try"]
-        lines.append(f'| {LABELS[key]} | {n["host_cpu_ms"]:.1f} | {t["host_cpu_ms"]:.1f} | {t["process_cpu_ms"]:.1f} |')
+        lines.append(f'| {LABELS[key]} | {n["host_cpu_ms"]:.1f} | {t["host_cpu_ms"]:.1f} '
+                     f'| {t["process_cpu_ms"]:.1f} | {n["host_footprint_mib"]:.1f} | {t["host_footprint_mib"]:.1f} |')
     lines += [
         "", "## Offscreen graphics", "",
         f'{run["before"]["draw"]["detail"]} and {run["try"]["draw"]["detail"]}. '
@@ -249,11 +258,15 @@ def compare(before, after):
             lines += [f"{name} run. {warning}", ""]
     differences = []
     for group, fields in (("host", ("chip", "cpus", "memory_mib", "macos", "compiler")),
-                          ("guest", ("cpus", "total_mib", "display", "kernel", "omarchy", "compiler", "mesa", "package"))):
+                          ("guest", GUEST_SETTINGS)):
         a, b = [run["host"] if group == "host" else run["try_idle"]["guest_start"] for run in (before, after)]
         differences += [f"{group} {field}" for field in fields if a[field] != b[field]]
-    differences += [key for key in ("fullscreen", "idle_seconds", "settle_seconds", "trials", "factory_sha256")
+    differences += [key for key in ("app", "fullscreen", "idle_seconds", "settle_seconds", "trials", "factory_sha256")
                     if before[key] != after[key]]
+    for phase, label in (("before", "native"), ("try", "guest")):
+        for case in ("archive", "sqlite", "draw"):
+            if before[phase][case]["detail"] != after[phase][case]["detail"]:
+                differences.append(f"{label} {case} backend")
     if before["try_idle"]["mac_locked"] != after["try_idle"]["mac_locked"]:
         differences.append("Mac lock state")
     if differences:

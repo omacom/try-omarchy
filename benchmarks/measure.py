@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from vm import CFLAGS, HERE, HOME, ROOT, reply
+from vm import CFLAGS, GUEST_SETTINGS, HERE, HOME, ROOT, reply
 
 sys.path.insert(0, str(ROOT / "scripts"))
 profile = importlib.import_module("profile-process")
@@ -113,7 +113,7 @@ def idle(host, seconds, pids, monitor=None, vm=None):
     result = {"intervals": intervals, "mac_locked": bool(locked) if locked >= 0 else None}
     if vm:
         last = vm.desktop()
-        if any(first[k] != last[k] for k in ("display", "cpus", "total_mib", "kernel", "omarchy", "package")):
+        if any(first[k] != last[k] for k in GUEST_SETTINGS):
             raise RuntimeError("The guest configuration changed during sampling")
         result["guest_start"] = first
         result["guest_end"] = last

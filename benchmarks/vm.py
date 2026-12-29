@@ -18,6 +18,7 @@ CFLAGS = ["cc", "-std=gnu11", "-O3", "-march=armv8-a", "-Wall", "-Wextra", "-Wer
 USER = "omarchy-ci"
 HOME = "/home/" + USER
 BRIDGES = ["clipboard", "authentication", "camera", "battery", "timezone", "stay-awake"]
+GUEST_SETTINGS = ("cpus", "total_mib", "display", "kernel", "omarchy", "package", "mesa", "compiler")
 
 
 def reply(stream, limit=4096, timeout=30):
@@ -36,8 +37,7 @@ def reply(stream, limit=4096, timeout=30):
 
 
 def check_desktop(record):
-    keys = {"cpus", "ticks", "total_mib", "used_mib", "swap_mib", "display",
-            "kernel", "omarchy", "package", "mesa", "compiler"}
+    keys = {*GUEST_SETTINGS, "ticks", "used_mib", "swap_mib"}
     if not isinstance(record, dict) or set(record) != keys:
         raise ValueError("Unexpected desktop report")
     for key in ("kernel", "omarchy", "package", "mesa", "compiler"):

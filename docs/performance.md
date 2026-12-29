@@ -31,7 +31,7 @@ The [test VM](../agents/skills/test-vms.md) gets its own disk, Mac share and loo
 
 ### Reading the numbers
 
-The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run.
+The worker times fixed amounts of work on its own monotonic clock. Compilation, SSH startup and two warmups per case are outside the 12 timed trials in each phase. A different result, failed graphics check, missing bridge, VM stop, reset or I/O error invalidates the run. The Mac lock state and guest display settings must stay consistent across the samples.
 
 **Time ratio** is the median Try duration divided by the median of both native runs pooled together. A 1.25× ratio means 25% more time and 80% of native throughput. Negative extra time means Try finished sooner. The report shows the median (p50) and the 95th percentile (p95) and flags native medians that drift by over 10%. Repeat small differences on a quiet Mac. These comparisons include OS, library, compiler and scheduler differences. Only the integer loop fixes the actual Arm instructions.
 
@@ -46,7 +46,7 @@ The worker times fixed amounts of work on its own monotonic clock. Compilation, 
 
 **Idle CPU** counts QEMU, the run-mode helper, launcher, its short-lived children and bridge processes. 100% is one logical core. The whole-Mac percentage includes all cores and other apps. Mac CPU time during a trial covers the native worker or Try's processes, including the cost of the guest's start and result messages. The echo server is outside both groups.
 
-**Memory** sums macOS physical footprint charges, including compressed memory. It excludes other processes such as WindowServer. Linux's estimate uses `MemTotal - MemAvailable`. Guest usage is already inside the VM's footprint. Do not add the two or interpret their difference as wasted RAM.
+**Memory** sums macOS physical footprint charges, including compressed memory. It excludes other processes such as WindowServer. Workload figures are sampled at the end of each trial and include memory retained from earlier work. Linux's estimate uses `MemTotal - MemAvailable`. Guest usage is already inside the VM's footprint. Do not add the two or interpret their difference as wasted RAM.
 
 **GPU time** is the change in the Mac driver's [per-client counters](https://github.com/adammikulis/metal-smi#how-it-works) for QEMU or the native graphics worker. Queues can overlap. Whole-device utilization includes every app. Missing or decreasing GPU counters are unavailable. Disk bytes, page-ins and wakeups in the JSON are host process counters.
 
