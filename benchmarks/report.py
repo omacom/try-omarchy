@@ -180,10 +180,11 @@ def summarize(run):
     return result
 
 
-def number(value):
-    if value is not None and 0 < value < 0.01:
-        return "<0.01"
-    return "—" if value is None else f"{value:.2f}"
+def number(value, digits=2):
+    if value is None:
+        return "—"
+    minimum = 10 ** -digits
+    return f"<{minimum}" if 0 < value < minimum else f"{value:.{digits}f}"
 
 
 def drift_warning(work):
@@ -219,6 +220,14 @@ def guest_description(run):
             f'scale {scale}. Stay Awake on.')
 
 
+def idle_processes(stats):
+    lines = ["", "| Idle process | CPU % of one core | Charged MiB |", "| --- | ---: | ---: |"]
+    for name, cpu in sorted(stats["cpu_percent_by_process"].items(), key=lambda pair: -pair[1]):
+        label = "QEMU" if name == "qemu" else name.replace("_", " ")
+        lines.append(f'| {label} | {number(cpu)} | {number(stats["footprint_mib_by_process"].get(name))} |')
+    return lines
+
+
 def idle_by_minute(run):
     if run["idle_seconds"] < 120:
         return []
@@ -237,7 +246,7 @@ def idle_by_minute(run):
             written = [i["disk_written_bytes"] / 2**20 for i in batch]
             span = str(offset + 1) if len(batch) == 1 else f"{offset + 1}–{offset + len(batch)}"
             lines.append(f'| {label} | {span} | {stats["cpu_one_core_percent"]:.2f} '
-                         f'| {stats["footprint_mib"]:.2f} | {number(stats["gpu_ms_per_s"])} '
+                         f'| {stats["footprint_mib"]:.2f} | {number(stats["gpu_ms_per_s"], 3)} '
                          f'| {number(sum(written))} | {number(max(written))} |')
     return lines
 
@@ -274,9 +283,10 @@ def markdown(run):
                        ("try_after", "Try after work"), ("mac_after", "After shutdown")):
         if key not in idle:
             continue
-        values = [idle[key].get(k) for k in ("system_cpu_percent", "system_gpu_percent", "cpu_one_core_percent",
-                                             "footprint_mib", "gpu_ms_per_s")]
-        lines.append(f'| {label} | ' + " | ".join(map(number, values)) + " |")
+        values = [number(idle[key].get(k)) for k in ("system_cpu_percent", "system_gpu_percent",
+                                                      "cpu_one_core_percent", "footprint_mib")]
+        values.append(number(idle[key].get("gpu_ms_per_s"), 3))
+        lines.append(f'| {label} | ' + " | ".join(values) + " |")
     start = idle["try_idle"]
     lines += [
         "",
@@ -286,12 +296,9 @@ def markdown(run):
         f'{start["disk_read_bytes_per_s"] / 1024:.1f} KiB read and {start["disk_written_bytes_per_s"] / 1024:.1f} KiB written.',
         f'Linux used {start["guest_used_mib"]:.0f} MiB with {start["guest_swap_mib"]:.0f} MiB swap. '
         f'Guest CPU was {start["guest_cpu_percent"]:.2f}% of vCPU capacity.',
-        "Mac totals include other apps. Try footprint sums process charges. Missing counters appear as —.", "",
-        "| Idle process | CPU % of one core | Charged MiB |", "| --- | ---: | ---: |",
+        "Mac totals include other apps. Try footprint sums process charges. Missing counters appear as —.",
     ]
-    for name, cpu in sorted(start["cpu_percent_by_process"].items(), key=lambda pair: -pair[1]):
-        label = "QEMU" if name == "qemu" else name.replace("_", " ")
-        lines.append(f'| {label} | {number(cpu)} | {number(start["footprint_mib_by_process"].get(name))} |')
+    lines += idle_processes(start)
     lines += idle_by_minute(run)
     if not work:
         return "\n".join(lines) + "\n"
@@ -388,8 +395,9 @@ def compare(before, after):
         if phase not in old["idle"]:
             continue
         a, b = old["idle"][phase][key], new["idle"][phase][key]
-        delta = "—" if None in (a, b) else f"{b - a:+.2f}"
-        lines.append(f"| {label} | {number(a)} | {number(b)} | {delta} |")
+        digits = 3 if key == "gpu_ms_per_s" else 2
+        delta = "—" if None in (a, b) else f"{b - a:+.{digits}f}"
+        lines.append(f"| {label} | {number(a, digits)} | {number(b, digits)} | {delta} |")
     if not old["work"]:
         return "\n".join(lines)
     lines += [
@@ -446,7 +454,8 @@ def combined_markdown(runs):
     for phase, label in try_windows(runs[0]).items():
         idle = result["idle"][phase]
         lines.append(f'| {label} | {idle["cpu_one_core_percent"]:.2f} | {idle["footprint_mib"]:.2f} '
-                     f'| {number(idle["gpu_ms_per_s"])} |')
+                     f'| {number(idle["gpu_ms_per_s"], 3)} |')
+    lines += idle_processes(result["idle"]["try_idle"])
     if not trials:
         return "\n".join(lines)
     lines += [

@@ -316,6 +316,21 @@ def run_fixture():
 
 
 class ReportTests(unittest.TestCase):
+    def test_idle_gpu_precision_and_pooled_process_costs(self):
+        first = run_fixture()
+        second = run_fixture()
+        second["started_utc"] = "2026-01-02T10:00:00+00:00"
+        for run, gpu in ((first, 0.016), (second, 0.022)):
+            for sample in run["try_idle"]["intervals"]:
+                sample["gpu_ms"] = gpu
+            run["summary"] = report.summarize(run)
+        self.assertIn("| 0.016 |", report.markdown(first))
+        self.assertIn("| QEMU GPU, ms/s | 0.016 | 0.022 | +0.006 |", report.compare(first, second))
+        combined = report.combined_markdown([first, second])
+        self.assertIn("| Idle | 10.00 | 800.00 | 0.019 |", combined)
+        self.assertIn("| QEMU | 10.00 | 800.00 |", combined)
+        self.assertEqual(report.number(.0001, 3), "<0.001")
+
     def test_idle_only_reports_compare_and_pool_without_inventing_baselines(self):
         first = run_fixture()
         for key in ("before", "after", "try", "mac_idle", "mac_after", "try_after"):
