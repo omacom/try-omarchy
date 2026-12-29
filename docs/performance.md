@@ -54,7 +54,9 @@ The benchmark keeps the Mac awake with `caffeinate` and checks the actual Try wi
 
 **Memory** sums macOS physical footprint charges, including compressed memory. It excludes other processes such as WindowServer. Workload figures are sampled at the end of each trial and include memory retained from earlier work. Linux's estimate uses `MemTotal - MemAvailable`. Guest usage is already inside the VM's footprint. Do not add the two or interpret their difference as wasted RAM.
 
-**GPU time** is the change in the Mac driver's [per-client counters](https://github.com/adammikulis/metal-smi#how-it-works) for QEMU or the native graphics worker. Queues can overlap. Whole-device utilization includes every app. Missing or decreasing GPU counters are unavailable. Disk bytes, page-ins and wakeups in the JSON are host process counters.
+**GPU time** is the change in the Mac driver's [per-client counters](https://github.com/adammikulis/metal-smi#how-it-works) for QEMU or the native graphics worker. Queues can overlap. Whole-device utilization includes every app. Missing or decreasing GPU counters are unavailable.
+
+**Disk bytes, page-ins and wakeups** come from macOS process counters. Page-ins and wakeups include completed launcher and worker children. Disk counters cover only the live processes.
 
 ## App Nap
 

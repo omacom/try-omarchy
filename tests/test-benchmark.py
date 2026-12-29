@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import resource
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,7 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                 self.assertIn(host.asleep(), (-1, 0, 1))
                 with self.assertRaisesRegex(RuntimeError, "not on screen"):
                     host.check_window(-1, False)
+                children = resource.getrusage(resource.RUSAGE_CHILDREN)
                 before = host.snapshot({"launcher": os.getpid()})
             else:
                 subprocess.run([*vm.CFLAGS, "-lEGL", "-lGL", "-o", worker], cwd=vm.HERE, check=True)
@@ -93,7 +95,10 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                     self.assertEqual(measure.parse_trial(case, line)["check"], check)
             if sys.platform == "darwin":
                 interval = host.interval(before, host.snapshot({"launcher": os.getpid()}))
-                self.assertGreater(interval["cpu_seconds_by_process"]["launcher_children"], 0)
+                end = resource.getrusage(resource.RUSAGE_CHILDREN)
+                cpu = end.ru_utime + end.ru_stime - children.ru_utime - children.ru_stime
+                self.assertGreater(cpu, 0)
+                self.assertAlmostEqual(interval["cpu_seconds_by_process"]["launcher_children"], cpu, delta=0.01)
                 self.assertGreater(interval["footprint_mib_by_process"]["launcher"], 0)
 
     def test_git_finds_the_same_edits_without_using_the_callers_repository(self):
@@ -381,12 +386,13 @@ class ReportTests(unittest.TestCase):
     def test_idle_uses_deltas_and_keeps_guest_and_host_separate(self):
         process = {"identity": 7, "cpu_seconds": 1, "reaped_cpu_seconds": 2, "physical_footprint_mib": 500,
                    "disk_read_bytes": 4, "disk_written_bytes": 0, "interrupt_wakeups": 0,
-                   "package_idle_wakeups": 0, "pageins": 1}
+                   "package_idle_wakeups": 0, "pageins": 1, "reaped_interrupt_wakeups": 10,
+                   "reaped_package_idle_wakeups": 0, "reaped_pageins": 0}
         first = {"time": 0, "processes": {"launcher": process, "qemu": process.copy()},
                  "system": ([0, 0, 0, 0], 0), "gpu_ns": 10, "device_percent": 30}
         last = deepcopy(first)
         last.update(time=2, system=([0, 1, 3, 0], 3), gpu_ns=4000010)
-        last["processes"]["launcher"].update(cpu_seconds=1.125, reaped_cpu_seconds=2.25)
+        last["processes"]["launcher"].update(cpu_seconds=1.125, reaped_cpu_seconds=2.25, reaped_interrupt_wakeups=14)
         last["processes"]["qemu"].update(cpu_seconds=1.125, disk_read_bytes=14, reaped_cpu_seconds=10)
         host = measure.Host.__new__(measure.Host)
         host.modulus = 2**32
@@ -399,6 +405,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(summary["gpu_ms_per_s"], 2)
         self.assertEqual(summary["footprint_mib"], 1000)
         self.assertEqual(summary["disk_read_bytes_per_s"], 5)
+        self.assertEqual(summary["interrupt_wakeups_per_s"], 2)
         self.assertAlmostEqual(summary["guest_cpu_percent"], 10)
         self.assertEqual(summary["guest_used_mib"], 1234)
         last["gpu_ns"] = 9

@@ -168,6 +168,10 @@ static uint64_t database(void) {
     CHECK(sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"
                       "CREATE TABLE items(id INTEGER PRIMARY KEY, category INT, value INT);"
                       "CREATE INDEX categories ON items(category)", NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db, "SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous",
+                            -1, &query, NULL) == SQLITE_OK);
+    CHECK(sqlite3_step(query) == SQLITE_ROW && !strcmp((const char *)sqlite3_column_text(query, 0), "wal") &&
+          sqlite3_column_int(query, 1) == 2 && sqlite3_finalize(query) == SQLITE_OK);
     CHECK(sqlite3_prepare_v2(db, "INSERT INTO items VALUES (?1, ?1 % 257, ?1 * 13)",
                             -1, &insert, NULL) == SQLITE_OK);
     for (int batch = 0; batch < 100; batch++) {

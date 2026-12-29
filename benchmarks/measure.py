@@ -103,6 +103,8 @@ class Host:
             cpu[name] = end["cpu_seconds"] - start["cpu_seconds"]
             if name in ("launcher", "native"):
                 cpu[name + "_children"] = end["reaped_cpu_seconds"] - start["reaped_cpu_seconds"]
+                for key in ("interrupt_wakeups", "package_idle_wakeups", "pageins"):
+                    totals[key] += end["reaped_" + key] - start["reaped_" + key]
             footprint[name] = end["physical_footprint_mib"]
             for key in counters:
                 totals[key] += end[key] - start[key]
