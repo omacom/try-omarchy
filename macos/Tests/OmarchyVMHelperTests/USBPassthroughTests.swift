@@ -305,6 +305,7 @@ struct USBPassthroughTests {
             guard conn >= 0 else { return }
             defer { Darwin.close(conn) }
             let handle = FileHandle(fileDescriptor: conn, closeOnDealloc: false)
+            var recoveryAttempt = 0
             var buf = Data()
             var byte: UInt8 = 0
             while Darwin.read(conn, &byte, 1) == 1 {
@@ -324,7 +325,15 @@ struct USBPassthroughTests {
                     } else if op == "eject", let vid = obj["vid"] as? Int, vid == 2 {
                         reply = "{\"id\":\(id),\"status\":\"partial\",\"detail\":\"Removed some disks on USB\\u0007before timeout\"}\n"
                     } else if op == "eject", let vid = obj["vid"] as? Int, vid == 4 {
-                        reply = "{\"id\":\(id),\"status\":\"error\",\"detail\":\"Could not restore read-write access on /dev/sda\"}\n"
+                        recoveryAttempt += 1
+                        switch recoveryAttempt {
+                        case 1:
+                            reply = "{\"id\":\(id),\"status\":\"error\",\"detail\":\"Could not restore read-write access on /dev/sda\"}\n"
+                        case 2:
+                            reply = "{\"id\":\(id),\"status\":\"busy\",\"mount\":\"/dev/sda\"}\n"
+                        default:
+                            reply = "{\"id\":\(id),\"status\":\"ok\"}\n"
+                        }
                     } else {
                         reply = "{\"id\":\(id),\"status\":\"ok\"}\n"
                     }
@@ -338,8 +347,18 @@ struct USBPassthroughTests {
         let client = GuestUSBEjectClient(socketPath: sockPath, expectedPeerPID: getpid())
         #expect(client.ping(timeoutSeconds: 2.0))
         #expect(client.eject(vid: 1, pid: 2, serial: nil, timeoutSeconds: 2.0) == .busy(mount: "/mnt/USB Drive"))
-        #expect(client.eject(vid: 2, pid: 2, serial: nil, timeoutSeconds: 2.0) == .partial("Removed some disks on USB before timeout"))
-        #expect(client.eject(vid: 4, pid: 2, serial: nil, timeoutSeconds: 2.0) == .unavailable("Could not restore read-write access on /dev/sda"))
+        #expect(client.eject(vid: 2, pid: 2, serial: nil, timeoutSeconds: 2.0) == .incomplete("Removed some disks on USB before timeout"))
+        var state = GuestUSBEjectState()
+        let warning = GuestUSBEjectResult.incomplete("Could not restore read-write access on /dev/sda")
+        #expect(state.record(client.eject(vid: 4, pid: 2, serial: nil, timeoutSeconds: 2.0)) == warning)
+        #expect(state.record(client.eject(vid: 4, pid: 2, serial: nil, timeoutSeconds: 2.0)) == warning)
+        #expect(state.pending)
+        #expect(state.record(.pending) == warning)
+        #expect(state.record(.unavailable("timeout")) == warning)
+        #expect(state.record(client.eject(vid: 4, pid: 2, serial: nil, timeoutSeconds: 2.0)) == .ejected)
+        #expect(!state.pending)
+        #expect(state.record(.busy(mount: nil)) == .busy(mount: nil))
+        #expect(!state.pending)
         #expect(client.eject(vid: 3, pid: 4, serial: "SER12345", timeoutSeconds: 2.0) == .ejected)
         client.disconnect()
         _ = serverDone.wait(timeout: .now() + .seconds(2))
