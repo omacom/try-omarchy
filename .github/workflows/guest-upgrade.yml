@@ -1,0 +1,120 @@
+# Upgrade from a published release's factory disk: boots an already-provisioned
+# VM built from the latest published release (cached per release tag) and
+# offers this change's try-omarchy package through the same credential and
+# share the Mac app uses. Runs only on PRs that touch the guest package,
+# release notes/What's New, or upgrade test code, plus nightly and on demand.
+name: Guest upgrade
+
+on:
+  pull_request:
+    paths:
+      - 'guest/package/**'
+      - 'guest/tests/desktop/**'
+      - 'scripts/fetch-release-factory.py'
+      - 'macos/Sources/OmarchyVMHelper/WhatsNew.swift'
+      - '.github/workflows/guest-upgrade.yml'
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Published release tag to upgrade from (blank for latest)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guest-upgrade-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  upgrade:
+    name: Guest upgrade from published release (Linux)
+    runs-on: ${{ github.repository_owner == 'omacom' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32;container.privileged=true' || 'namespace-profile-untrusted-arm64-apple-12x32;container.privileged=true') || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --resolve-only)
+          [[ -z $REQUESTED_TAG ]] || args+=(--tag "$REQUESTED_TAG")
+          tag=$(python3 scripts/fetch-release-factory.py "${args[@]}")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Upgrading from published release: $tag"
+
+      - name: Install systemd-nspawn and zstd
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends systemd-container zstd jq
+
+      - name: Restore provisioned baseline disk
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: guest-upgrade-baseline-${{ steps.release.outputs.tag }}-${{ hashFiles('guest/tests/desktop/provision-seeded.sh', 'guest/tests/desktop/upgrade.sh') }}
+
+      - name: Download release factory and provision baseline VM
+        if: steps.baseline.outputs.cache-matched-key == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=$(python3 scripts/fetch-release-factory.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.release.outputs.tag }}" \
+            --output "$RUNNER_TEMP/release-cache")
+          sudo guest/tests/desktop/upgrade.sh --prepare "$image" "$RUNNER_TEMP/baseline"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/baseline"
+          rm -rf "$RUNNER_TEMP/release-cache"
+
+      - name: Cache provisioned baseline disk
+        if: steps.baseline.outputs.cache-matched-key == '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: guest-upgrade-baseline-${{ steps.release.outputs.tag }}-${{ hashFiles('guest/tests/desktop/provision-seeded.sh', 'guest/tests/desktop/upgrade.sh') }}
+
+      - name: Restore the builder image
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/builder-image.tar.zst
+          key: guest-builder-${{ runner.environment }}-${{ hashFiles('guest/factory/Containerfile', 'guest/keys/**', 'guest/vendor/**') }}
+
+      - name: Load or build the builder image
+        run: guest/tests/builder-image.sh "$RUNNER_TEMP/builder-image.tar.zst"
+
+      - name: Build this change's package
+        env:
+          GUEST_BUILDER_IMAGE: try-omarchy-guest-builder
+        run: guest/package/build.sh --output "$RUNNER_TEMP/package"
+
+      - name: Boot provisioned VM with new package
+        run: |
+          pkg=""
+          for candidate in "$RUNNER_TEMP"/package/try-omarchy-*.pkg.tar.zst; do
+            [ -f "$candidate" ] && pkg=$candidate
+          done
+          [ -n "$pkg" ] || { echo "no built try-omarchy package found" >&2; exit 1; }
+          sudo env CI_INSTALLS="" guest/tests/desktop/upgrade.sh --verify \
+            "$RUNNER_TEMP/baseline" "$pkg" "$RUNNER_TEMP/upgrade"
+
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP/upgrade/results.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Keep screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-upgrade-${{ steps.release.outputs.tag }}
+          path: ${{ runner.temp }}/upgrade
+          retention-days: 14

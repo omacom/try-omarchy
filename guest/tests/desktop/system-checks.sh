@@ -49,8 +49,17 @@ if [[ -n $mac_zone ]]; then
     bad "setup did not follow the Mac's zone $mac_zone: policy '$policy', /etc/localtime $(readlink /etc/localtime)"
   fi
 fi
-[[ -f /etc/sddm.conf.d/autologin.conf ]] && ok "the owner's autologin is kept (try-omarchy's drop-in)" ||
+if [[ -f /etc/greetd/config.toml ]]; then
+  if awk '/^\[initial_session\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && $0 ~ /^user[[:space:]]*=/' /etc/greetd/config.toml | grep -q "\"$CI_USER\""; then
+    ok "the owner's autologin is kept (greetd initial_session)"
+  else
+    bad "the owner's autologin was removed from /etc/greetd/config.toml"
+  fi
+elif [[ -f /etc/sddm.conf.d/autologin.conf ]]; then
+  ok "the owner's autologin is kept (try-omarchy's drop-in)"
+else
   bad "the owner's autologin was removed"
+fi
 
 # --- boot entries --------------------------------------------------------------------
 # The factory image is built under its own machine ID; once setup gives this
