@@ -215,7 +215,7 @@ boot_container() {
     mkdir -p /run/systemd/nspawn
     mountpoint -q /run/systemd/nspawn || mount -t tmpfs tmpfs /run/systemd/nspawn
     install -d -m 0755 "$root/etc/NetworkManager/system-connections"
-    install -m 0600 /dev/stdin "$root/etc/NetworkManager/system-connections/ci-host0.nmconnection" <<'NETEOF'
+    cat >"$root/etc/NetworkManager/system-connections/ci-host0.nmconnection" <<'NETEOF'
 [connection]
 id=ci-host0
 type=ethernet
@@ -231,6 +231,7 @@ dns=1.1.1.1;8.8.8.8;
 [ipv6]
 method=disabled
 NETEOF
+    chmod 0600 "$root/etc/NetworkManager/system-connections/ci-host0.nmconnection"
   fi
   local card_bind=()
   [[ -z ${card:-} ]] || card_bind=(--bind="$card")
