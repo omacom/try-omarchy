@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,9 +19,14 @@ with tempfile.TemporaryDirectory(dir=".") as scratch:
     tree = Path(scratch).resolve()
     env = {"PATH": os.environ["PATH"], "HOME": str(tree), "LC_ALL": "C",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0"}
+    executable = shutil.which("git")
+    if not executable:
+        raise SystemExit("Install Git before running this benchmark")
+    if sys.platform == "darwin" and executable == "/usr/bin/git":
+        executable = subprocess.check_output(["xcrun", "--find", "git"], text=True, env=env, timeout=10).strip()
 
     def git(*args):
-        return subprocess.check_output(["git", *args], env=env, cwd=tree, timeout=25)
+        return subprocess.check_output([executable, *args], env=env, cwd=tree, timeout=25)
 
     git("init", "--quiet", "--template=")
     edits = []

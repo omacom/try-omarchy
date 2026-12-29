@@ -45,7 +45,7 @@ The benchmark keeps the Mac awake with `caffeinate` and checks the actual Try wi
 | Compute and memory | One and four threads, a zlib round trip, 32 copies of 128 MiB and dependent loads over a shuffled 128 MiB array |
 | SQLite | 50,000 indexed inserts in 100 WAL transactions with full synchronization and a checked aggregate |
 | Files | Create, write 4 KiB, rename, read, verify and unlink. Compare the guest disk and the Mac share separately with native files on the same Mac volume |
-| Git | `git diff --name-only` on a fresh index of 2,048 files of 4 KiB each. Every run must find the same 16 edits. Timings include launching Git. Indexing and fixture creation happen before timing. The guest disk and Mac share use the same native reference |
+| Git | `git diff --name-only` on a fresh index of 2,048 files of 4 KiB each. Every run must find the same 16 edits. Timings include launching Git. Fixture creation, indexing and resolving Apple’s `/usr/bin/git` launcher happen before timing. The guest disk and Mac share use the same native reference |
 | Streaming I/O | Buffered writes with one `fsync` and repeated cached reads. Filesystem caches and durability semantics differ. Neither measures raw SSD speed |
 | TCP | The same Mac loopback echo server, directly or through Try's NAT. Small requests measure latency. Larger requests move 32 MiB each way |
 | Graphics | Accelerated native OpenGL and guest VirGL. Each offscreen 1920×1080 frame draws 576 tiles or uploads and draws a new RGBA texture. Timings include the wait for GPU completion and exclude presentation and input latency |

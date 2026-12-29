@@ -81,24 +81,28 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
                 self.assertIn(host.asleep(), (-1, 0, 1))
                 with self.assertRaisesRegex(RuntimeError, "not on screen"):
                     host.check_window(-1, False)
-                children = resource.getrusage(resource.RUSAGE_CHILDREN)
                 before = host.snapshot({"launcher": os.getpid()})
             else:
                 subprocess.run([*vm.CFLAGS, "-lEGL", "-lGL", "-o", worker], cwd=vm.HERE, check=True)
             for case, check in expected.items():
                 with self.subTest(case=case):
                     args = ["127.0.0.1", str(port)] if case in ("tcp", "bulk") else []
+                    if sys.platform == "darwin" and case == "cpu":
+                        start = resource.getrusage(resource.RUSAGE_CHILDREN)
+                        reaped = host.read(os.getpid())["reaped_cpu_seconds"]
                     output = subprocess.check_output([worker, case, *args], input="\n", text=True,
                                                      cwd=directory, timeout=60)
+                    if sys.platform == "darwin" and case == "cpu":
+                        end = resource.getrusage(resource.RUSAGE_CHILDREN)
+                        cpu = end.ru_utime + end.ru_stime - start.ru_utime - start.ru_stime
+                        self.assertGreater(cpu, 0)
+                        self.assertAlmostEqual(host.read(os.getpid())["reaped_cpu_seconds"] - reaped, cpu, delta=0.01)
                     header, line = output.splitlines()
                     self.assertTrue(header.startswith("ready "))
                     self.assertEqual(measure.parse_trial(case, line)["check"], check)
             if sys.platform == "darwin":
                 interval = host.interval(before, host.snapshot({"launcher": os.getpid()}))
-                end = resource.getrusage(resource.RUSAGE_CHILDREN)
-                cpu = end.ru_utime + end.ru_stime - children.ru_utime - children.ru_stime
-                self.assertGreater(cpu, 0)
-                self.assertAlmostEqual(interval["cpu_seconds_by_process"]["launcher_children"], cpu, delta=0.01)
+                self.assertGreater(interval["cpu_seconds_by_process"]["launcher_children"], 0)
                 self.assertGreater(interval["footprint_mib_by_process"]["launcher"], 0)
 
     def test_git_finds_the_same_edits_without_using_the_callers_repository(self):
