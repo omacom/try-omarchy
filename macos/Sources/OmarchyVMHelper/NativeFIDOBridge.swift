@@ -471,7 +471,7 @@ final class NativeFIDOBridge: @unchecked Sendable {
         let instant = now()
         if session != nil {
             if let lastNegotiation, instant < lastNegotiation.advanced(by: .seconds(1)) {
-                throw HelperError.io("FIDO guest is reconnecting too quickly")
+                throw FIDODeviceOpenError.busy
             }
             release("the guest reconnected", notifyGuest: false)
         } else {
@@ -828,6 +828,9 @@ final class NativeFIDOSupervisor: @unchecked Sendable {
                 }
             } catch FIDODeviceOpenError.busy {
                 fputs("[fido-bridge] Selected FIDO key is in use on the Mac; waiting before retrying.\n", stderr)
+                waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
+            } catch FIDODeviceOpenError.io(let message) {
+                fputs("[fido-bridge] FIDO I/O failed: \(message). Waiting before retrying.\n", stderr)
                 waitInterruptibly(milliseconds: busyBackoffMilliseconds, wakeOnPresent: false)
             } catch FIDODeviceOpenError.hostSleeping {
                 fputs("[fido-bridge] Deferred FIDO acquisition while the Mac is going to sleep.\n", stderr)

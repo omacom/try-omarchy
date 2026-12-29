@@ -309,8 +309,9 @@ struct FIDOSecurityKeyTests {
         }
     }
 
-    @Test("supervisor stays alive across absence, busy contention, unplug, replug, and locks out ambiguous serials")
-    func supervisorResilienceAndAmbiguityLockout() throws {
+    @Test("supervisor stays alive across absence, busy contention, unplug, replug, and locks out ambiguous serials",
+          arguments: [FIDODeviceOpenError.busy, .io("timeout")])
+    func supervisorResilienceAndAmbiguityLockout(firstError: FIDODeviceOpenError) throws {
         final class Shared: @unchecked Sendable {
             let lock = NSLock()
             var status: FIDODeviceMatchStatus = .absent
@@ -371,7 +372,7 @@ struct FIDOSecurityKeyTests {
                 shared.lock.unlock()
                 if attempt == 1 {
                     #expect(expectedRegistryID == yubiKey.registryID)
-                    throw FIDODeviceOpenError.busy
+                    throw firstError
                 }
                 if attempt == 2 {
                     #expect(expectedRegistryID == yubiKey.registryID)
@@ -387,7 +388,7 @@ struct FIDOSecurityKeyTests {
             done.signal()
         }
 
-        // Attach key -> first open hits busy, second succeeds.
+        // Attach key -> first open fails, second succeeds.
         shared.lock.lock()
         shared.status = .connected(yubiKey)
         let notify = shared.notify
