@@ -3411,6 +3411,7 @@ esac
             ("mismatched subvol", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@custom 0 0\n"),
             ("mismatched root device", "UUID=other / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\n"),
             ("home overrides compression via UUID", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=abc /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n"),
+            ("unterminated home override", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=abc /home btrfs rw,noatime,compress=zstd:3,subvol=/@home 0 0"),
             ("home overrides compression via device path", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\n/dev/vda2 /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n"),
             ("home overrides compression via unresolvable LABEL", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nLABEL=unknown /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n"),
         )

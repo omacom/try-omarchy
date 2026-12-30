@@ -151,7 +151,7 @@ remount_fast_zstd() {
   [[ ,$root_opts, == *,compress=zstd:3,* ]] || return 0
   [[ -n $root_source && -r $fstab ]] || return 0
 
-  while read -r dev mp fstype opts _rest; do
+  while read -r dev mp fstype opts _rest || [[ -n $dev ]]; do
     [[ -n $dev && $dev != \#* ]] || continue
     if [[ $mp == / ]]; then
       root_count=$((root_count + 1))
