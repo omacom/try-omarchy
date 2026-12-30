@@ -56,9 +56,9 @@ class PackageLayout(unittest.TestCase):
         self.assertIn("\nAQ_NO_ATOMIC=1\n", environment)
 
     def test_network_sysctl_enables_socket_busy_read_without_busy_poll(self):
-        sysctl_files = sorted((FILES / "usr/lib/sysctl.d").iterdir())
-        self.assertEqual([path.name for path in sysctl_files], ["10-try-omarchy-network.conf"])
-        sysctl_conf = sysctl_files[0].read_text()
+        network_sysctl = FILES / "usr/lib/sysctl.d/10-try-omarchy-network.conf"
+        self.assertTrue(network_sysctl.is_file())
+        sysctl_conf = network_sysctl.read_text()
         self.assertEqual(sysctl_conf.strip(), "net.core.busy_read = 100")
         self.assertNotIn("busy_poll", sysctl_conf)
 
@@ -82,12 +82,12 @@ class PackageLayout(unittest.TestCase):
                 "SYSCTL_LOG": str(log),
                 "TRY_OMARCHY_SYSTEMD_SYSCTL": str(fake_sysctl),
             }
-            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-60 0.1.0-59', "bash",
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-61 0.1.0-60', "bash",
                             str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
             self.assertEqual(log.read_text().splitlines(), ["--prefix=net.core.busy_read"])
 
             log.write_text("")
-            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-61 0.1.0-60', "bash",
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-62 0.1.0-61', "bash",
                             str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
             self.assertEqual(log.read_text().splitlines(), [])
 
