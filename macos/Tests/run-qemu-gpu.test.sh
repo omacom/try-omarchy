@@ -742,7 +742,7 @@ assert_contains "$output" "ALLOW_ISOLATED_NET=0"
 assert_contains "$output" "Try Omarchy Lockdown"
 assert_contains "$output" "-nic none"
 assert_contains "$output" "[qemu-gpu] lockdown: offline"
-for forbidden in virtio-9p-pci mount_tag=mac tryomarchy-packages tryomarchy.package \
+for forbidden in virtio-9p-pci virtio-fs-pci mount_tag=mac tryomarchy-packages tryomarchy.package \
   omarchy.shared_folder_name virtio-net-pci hostfwd= tryomarchy.ssh_access \
   tryomarchy.mac_language tryomarchy.locale tryomarchy.timezone ja_JP.UTF-8 America/Sao_Paulo \
   intel-hda hda-micro -audiodev dev.tryomarchy.audio dev.tryomarchy.clipboard \
@@ -776,6 +776,7 @@ assert_contains "$output" "-device virtio-net-pci,id=omarchy-nic,netdev=omarchy-
 assert_contains "$output" "[qemu-gpu] lockdown: isolated"
 assert_not_contains "$output" " -nic none"
 assert_not_contains "$output" "virtio-9p-pci"
+assert_not_contains "$output" "virtio-fs-pci"
 assert_not_contains "$output" "hostfwd="
 assert_not_contains "$output" "dev.tryomarchy.clipboard"
 assert_not_contains "$output" "hda-micro"
