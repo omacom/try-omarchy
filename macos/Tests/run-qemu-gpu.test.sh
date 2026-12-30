@@ -806,7 +806,7 @@ cat >"$live_res/runtime/bin/Try Omarchy" <<SH
 # TryOmarchy.icns OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY guest_owner_uid exact bus 0 matching host-keys must be keycodes media-keys=on|off optional +ctrl, +opt, +shift or +cmd
 if [[ "\$*" == "-device help" ]]; then
   for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \\
-    virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
+    virtio-fs-pci virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
     virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host; do
     printf 'name "%s", bus PCI\\n' "\$device"
   done
