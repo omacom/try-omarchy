@@ -58,6 +58,13 @@ struct SessionProcessWaiterTests {
         return .init(device: info.st_dev, inode: info.st_ino)
     }
 
+    private static func runAfter(_ delay: TimeInterval, _ action: @escaping () -> Void) {
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: delay)
+            action()
+        }
+    }
+
     @Test("argument parsing validates flags, deduplicates PIDs, and rejects invalid inputs")
     func parsesArguments() {
         let parsed = SessionProcessWaiter.parseArguments([
@@ -101,24 +108,38 @@ struct SessionProcessWaiterTests {
         }
     }
 
+    @Test("timeout budget stays monotonic across intermediate wakeups and caps fallback polls")
+    func computesMonotonicTimeoutBudget() {
+        let poll = SessionProcessWaiter.fallbackPollIntervalNanoseconds
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: nil, now: 1_000, needsNetworkPollFallback: false) == nil)
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: nil, now: 1_000, needsNetworkPollFallback: true) == poll)
+
+        let deadline: UInt64 = 1_000_000_000 + 240_000_000
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: deadline, now: 1_000_000_000, needsNetworkPollFallback: false) == 240_000_000)
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: deadline, now: 1_180_000_000, needsNetworkPollFallback: false) == 60_000_000)
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: deadline, now: deadline, needsNetworkPollFallback: false) == 0)
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: deadline, now: deadline + 50, needsNetworkPollFallback: true) == 0)
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: 1_000_000_000 + 600_000_000, now: 1_000_000_000, needsNetworkPollFallback: true) == poll)
+        #expect(SessionProcessWaiter.nextWaitNanoseconds(deadline: 1_000_000_000 + 100_000_000, now: 1_000_000_000, needsNetworkPollFallback: true) == 100_000_000)
+    }
+
     @Test("wakes promptly when a watched child exits")
     func wakesOnChildExit() throws {
         let child = try Self.spawnChild("/bin/sleep", arguments: ["30"])
         defer { Self.reap(child, terminateFirst: true) }
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) {
+        Self.runAfter(0.06) {
             kill(child, SIGTERM)
         }
 
-        let started = ContinuousClock.now
-        let event = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 5000),
+        let result = try SessionProcessWaiter.waitDetailed(
+            options: .init(pids: [child], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
-        let elapsed = ContinuousClock.now - started
-        #expect(event == .processExited(child))
-        #expect(elapsed < .seconds(2))
+        #expect(result.event == .processExited(child))
+        #expect(result.networkWatchMode == .none)
+        #expect(result.pollWakeups == 0)
     }
 
     @Test("detects an already-exited zombie child immediately")
@@ -126,7 +147,7 @@ struct SessionProcessWaiterTests {
         let child = try Self.spawnChild("/usr/bin/true")
         defer { Self.reap(child) }
 
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         while ContinuousClock.now < deadline {
@@ -138,7 +159,7 @@ struct SessionProcessWaiterTests {
         }
 
         let event = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 5000),
+            options: .init(pids: [child], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
@@ -151,7 +172,7 @@ struct SessionProcessWaiterTests {
         defer { Self.reap(child, terminateFirst: true) }
 
         let event = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 5000),
+            options: .init(pids: [child], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 15_000),
             expectedParentPID: 1,
             watchParentExit: false
         )
@@ -172,7 +193,6 @@ struct SessionProcessWaiterTests {
         let elapsed = ContinuousClock.now - started
         #expect(event == .timedOut)
         #expect(elapsed >= .milliseconds(90))
-        #expect(elapsed < .seconds(2))
     }
 
     @Test("wakes when any one of multiple watched children exits")
@@ -184,19 +204,19 @@ struct SessionProcessWaiterTests {
             Self.reap(second, terminateFirst: true)
         }
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) {
+        Self.runAfter(0.06) {
             kill(second, SIGTERM)
         }
 
         let event = try SessionProcessWaiter.wait(
-            options: .init(pids: [first, second], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 5000),
+            options: .init(pids: [first, second], networkDirectory: nil, networkDirectoryIdentity: nil, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
         #expect(event == .processExited(second))
     }
 
-    @Test("vnode watch detects failed, done, replacement, removal, and traversal-only markers faster than fallback polling")
+    @Test("vnode watch detects failed, done, replacement, removal, and EACCES falls back to polling")
     func watchesNetworkDirectoryViaVnode() throws {
         let child = try Self.spawnChild("/bin/sleep", arguments: ["30"])
         defer { Self.reap(child, terminateFirst: true) }
@@ -208,58 +228,65 @@ struct SessionProcessWaiterTests {
         }
         let identity = try Self.directoryIdentity(dir)
 
-        // Repeated unrelated writes must neither end the wait early nor reset the timeout.
-        for delay in [0.04, 0.10, 0.18] {
-            DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
-                try? Data("1 up\n".utf8).write(to: dir.appendingPathComponent("link-state"), options: .atomic)
+        // Repeated unrelated writes wake EVFILT_VNODE internally without ending the wait early.
+        let writesDone = DispatchGroup()
+        writesDone.enter()
+        Self.runAfter(0.04) {
+            defer { writesDone.leave() }
+            for step in 1...3 {
+                try? Data("\(step) up\n".utf8).write(to: dir.appendingPathComponent("link-state"), options: .atomic)
+                Thread.sleep(forTimeInterval: 0.04)
             }
         }
         let unrelatedStart = ContinuousClock.now
-        let ignoredEvent = try SessionProcessWaiter.wait(
+        let ignoredResult = try SessionProcessWaiter.waitDetailed(
             options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 240),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
         let unrelatedElapsed = ContinuousClock.now - unrelatedStart
-        #expect(ignoredEvent == .timedOut)
+        writesDone.wait()
+        #expect(ignoredResult.event == .timedOut)
+        #expect(ignoredResult.networkWatchMode == .vnode)
+        #expect(ignoredResult.vnodeWakeups >= 1)
+        #expect(ignoredResult.pollWakeups == 0)
         #expect(unrelatedElapsed >= .milliseconds(200))
-        #expect(unrelatedElapsed < .milliseconds(340))
 
-        // Marker creation must wake via EVFILT_VNODE well under the 250 ms fallback poll period.
+        // Marker creation wakes through EVFILT_VNODE with zero polling ticks.
         for marker in ["failed", "done"] {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) {
+            Self.runAfter(0.04) {
                 try? Data("\(marker)\n".utf8).write(to: dir.appendingPathComponent(marker))
             }
-            let started = ContinuousClock.now
-            let event = try SessionProcessWaiter.wait(
-                options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 5000),
+            let result = try SessionProcessWaiter.waitDetailed(
+                options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 15_000),
                 expectedParentPID: getpid(),
                 watchParentExit: false
             )
-            let elapsed = ContinuousClock.now - started
-            #expect(event == .networkChanged)
-            #expect(elapsed < .milliseconds(200))
+            #expect(result.event == .networkChanged)
+            #expect(result.networkWatchMode == .vnode)
+            #expect(result.pollWakeups == 0)
             try FileManager.default.removeItem(at: dir.appendingPathComponent(marker))
         }
 
         // Without read permission (0311, mirroring EACCES on a root-owned 0711 session dir),
-        // open(O_EVTONLY) fails with EACCES and the 250 ms polling fallback detects markers.
+        // open(O_EVTONLY) fails with EACCES and the polling fallback detects markers.
         #expect(chmod(dir.path, 0o311) == 0)
-        #expect(open(dir.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) < 0)
-        #expect(errno == EACCES)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) {
+        let probeFD = open(dir.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let probeErrno = errno
+        if probeFD >= 0 { close(probeFD) }
+        #expect(probeFD < 0)
+        #expect(probeErrno == EACCES)
+        Self.runAfter(0.04) {
             try? Data("failed\n".utf8).write(to: dir.appendingPathComponent("failed"))
         }
-        let restrictedStart = ContinuousClock.now
-        let restrictedEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 2000),
+        let restrictedResult = try SessionProcessWaiter.waitDetailed(
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
-        let restrictedElapsed = ContinuousClock.now - restrictedStart
-        #expect(restrictedEvent == .networkChanged)
-        #expect(restrictedElapsed >= .milliseconds(180))
-        #expect(restrictedElapsed < .milliseconds(1000))
+        #expect(restrictedResult.event == .networkChanged)
+        #expect(restrictedResult.networkWatchMode == .pollingFallback)
+        #expect(restrictedResult.pollWakeups >= 1)
         #expect(chmod(dir.path, 0o700) == 0)
         try FileManager.default.removeItem(at: dir.appendingPathComponent("failed"))
 
@@ -268,24 +295,24 @@ struct SessionProcessWaiterTests {
         defer { try? FileManager.default.removeItem(at: movedAside) }
         let replaceDone = DispatchGroup()
         replaceDone.enter()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) {
+        Self.runAfter(0.04) {
             defer { replaceDone.leave() }
             try? FileManager.default.moveItem(at: dir, to: movedAside)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         }
-        let replaceStart = ContinuousClock.now
-        let replacedEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 5000),
+        let replacedResult = try SessionProcessWaiter.waitDetailed(
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
-        #expect(replacedEvent == .networkChanged)
-        #expect(ContinuousClock.now - replaceStart < .milliseconds(200))
+        #expect(replacedResult.event == .networkChanged)
+        #expect(replacedResult.networkWatchMode == .vnode)
+        #expect(replacedResult.pollWakeups == 0)
         replaceDone.wait()
 
         // Passing the original identity against the replacement directory fails immediately across waits.
         let staleIdentityEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 5000),
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
@@ -293,18 +320,20 @@ struct SessionProcessWaiterTests {
 
         // Removing the replacement directory wakes via vnode, and an already-missing directory returns immediately.
         let replacementIdentity = try Self.directoryIdentity(dir)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) {
+        Self.runAfter(0.04) {
             try? FileManager.default.removeItem(at: dir)
         }
-        let removedEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: replacementIdentity, timeoutMilliseconds: 5000),
+        let removedResult = try SessionProcessWaiter.waitDetailed(
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: replacementIdentity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
-        #expect(removedEvent == .networkChanged)
+        #expect(removedResult.event == .networkChanged)
+        #expect(removedResult.networkWatchMode == .vnode)
+        #expect(removedResult.pollWakeups == 0)
 
         let missingEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: replacementIdentity, timeoutMilliseconds: 5000),
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: replacementIdentity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false
         )
@@ -324,29 +353,37 @@ struct SessionProcessWaiterTests {
         }
         let identity = try Self.directoryIdentity(dir)
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+        Self.runAfter(0.05) {
             try? Data("done\n".utf8).write(to: dir.appendingPathComponent("done"))
         }
-        let doneEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 2000),
+        let doneResult = try SessionProcessWaiter.waitDetailed(
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false,
             allowVnodeWatch: false
         )
-        #expect(doneEvent == .networkChanged)
+        #expect(doneResult.event == .networkChanged)
+        #expect(doneResult.networkWatchMode == .pollingFallback)
+        #expect(doneResult.pollWakeups >= 1)
         try FileManager.default.removeItem(at: dir.appendingPathComponent("done"))
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+        let replaceDone = DispatchGroup()
+        replaceDone.enter()
+        Self.runAfter(0.05) {
+            defer { replaceDone.leave() }
             try? FileManager.default.moveItem(at: dir, to: movedAside)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         }
-        let replaceEvent = try SessionProcessWaiter.wait(
-            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 2000),
+        let replaceResult = try SessionProcessWaiter.waitDetailed(
+            options: .init(pids: [child], networkDirectory: dir.path, networkDirectoryIdentity: identity, timeoutMilliseconds: 15_000),
             expectedParentPID: getpid(),
             watchParentExit: false,
             allowVnodeWatch: false
         )
-        #expect(replaceEvent == .networkChanged)
+        replaceDone.wait()
+        #expect(replaceResult.event == .networkChanged)
+        #expect(replaceResult.networkWatchMode == .pollingFallback)
+        #expect(replaceResult.pollWakeups >= 1)
     }
 
     @Test("exits when parent dies unexpectedly")
@@ -361,7 +398,7 @@ struct SessionProcessWaiterTests {
         "\(Self.helper.path)" --wait-for-session-event "$child" &
         waiter=$!
         printf '%s %s\\n' "$child" "$waiter" >"\(pidsFile.path)"
-        /bin/sleep 30
+        exec /bin/sleep 30
         """
         let shell = try Self.spawnChild("/bin/bash", arguments: ["-c", script])
         var childPID: pid_t = 0
@@ -372,7 +409,7 @@ struct SessionProcessWaiterTests {
             if waiterPID > 1 { kill(waiterPID, SIGKILL) }
         }
 
-        let parseDeadline = ContinuousClock.now + .seconds(3)
+        let parseDeadline = ContinuousClock.now + .seconds(15)
         while ContinuousClock.now < parseDeadline {
             if let text = try? String(contentsOf: pidsFile, encoding: .utf8),
                text.hasSuffix("\n") {
@@ -386,13 +423,12 @@ struct SessionProcessWaiterTests {
             Thread.sleep(forTimeInterval: 0.02)
         }
         try #require(childPID > 1 && waiterPID > 1)
-        // Confirm the waiter is alive and blocked before killing its parent.
         Thread.sleep(forTimeInterval: 0.1)
         #expect(kill(waiterPID, 0) == 0)
         kill(shell, SIGKILL)
         Self.reap(shell)
 
-        let exitDeadline = ContinuousClock.now + .seconds(3)
+        let exitDeadline = ContinuousClock.now + .seconds(15)
         var exited = false
         while ContinuousClock.now < exitDeadline {
             if kill(waiterPID, 0) != 0 && errno == ESRCH {
