@@ -40,7 +40,7 @@ enum WhatsNew {
             symbol: "touchid",
             color: .indigo,
             title: "Touch ID for Bitwarden",
-            detail: "Unlock Bitwarden with your Mac’s Touch ID. Turn it on in Omarchy under Setup → Security → Touch ID for Bitwarden."
+            detail: "Unlock Bitwarden with your Mac’s Touch ID. Turn it on in Omarchy under Setup → Security → Touch ID for Bitwarden, then enable File → Settings → Security → Unlock with system authentication in Bitwarden."
         ),
         Item(
             id: "fixes",
