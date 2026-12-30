@@ -12,6 +12,12 @@ _reload_logind() {
   systemctl kill -s HUP systemd-logind.service >/dev/null 2>&1 || true
 }
 
+_apply_network_sysctl() {
+  local runner=${TRY_OMARCHY_SYSTEMD_SYSCTL:-/usr/lib/systemd/systemd-sysctl}
+  [ -x "$runner" ] || return 0
+  "$runner" --prefix=net.core.busy_read >/dev/null 2>&1 || true
+}
+
 # The guest's clock follows NTP between Mac sleeps (guest-clock-recover
 # restarts it after one); stock Omarchy doesn't enable it.
 _enable_ntp() {
@@ -38,6 +44,7 @@ post_install() {
   systemctl preset $_units >/dev/null 2>&1 || true
   _enable_ntp
   systemctl --global preset $_user_units >/dev/null 2>&1 || true
+  _apply_network_sysctl
   _reload_logind
 }
 
@@ -108,6 +115,9 @@ post_upgrade() {
     if [ "$(systemctl is-enabled try-omarchy-disk-tuning.service 2>/dev/null)" = enabled ]; then
       systemctl start --no-block try-omarchy-disk-tuning.service >/dev/null 2>&1 || true
     fi
+  fi
+  if [ "$(vercmp "$1" 0.1.0-61)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-61)" -lt 0 ]; then
+    _apply_network_sysctl
   fi
   _reload_logind
 }

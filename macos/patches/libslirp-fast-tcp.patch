@@ -1,0 +1,3047 @@
+diff --git a/meson.build b/meson.build
+index 47e3a36..a14f995 100644
+--- a/meson.build
++++ b/meson.build
+@@ -327,3 +327,14 @@ if host_machine.system() == 'darwin'
+   )
+   test('tcp-close', tcpclosetest, timeout: 30)
+ endif
++
++if host_system != 'windows'
++  tcpfasttest = executable('tcpfasttest', 'test/tcp-fast-test.c',
++    objects: lib.extract_all_objects(recursive: false),
++    c_args: cargs,
++    link_args: vflag,
++    include_directories: ['src'],
++    dependencies: libslirp_deps,
++  )
++  test('tcp-fast', tcpfasttest, timeout: 30)
++endif
+diff --git a/src/if.c b/src/if.c
+index 94cb123..262cd9d 100644
+--- a/src/if.c
++++ b/src/if.c
+@@ -126,6 +126,10 @@ diddit:
+      * This prevents us from malloc()ing too many mbufs
+      */
+     if_start(ifm->slirp);
++    if (so && so->so_queued > 4 && so->slirp && so->slirp->cb &&
++        so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+ }
+ 
+ void if_start(Slirp *slirp)
+@@ -192,9 +196,14 @@ void if_start(Slirp *slirp)
+         }
+ 
+         /* Update so_queued */
+-        if (ifm->m_so && --ifm->m_so->so_queued == 0) {
+-            /* If there's no more queued, reset nqueued */
+-            ifm->m_so->so_nqueued = 0;
++        if (ifm->m_so) {
++            if (ifm->m_so->so_queued == 5 && slirp->cb && slirp->cb->notify) {
++                slirp->cb->notify(slirp->opaque);
++            }
++            if (--ifm->m_so->so_queued == 0) {
++                /* If there's no more queued, reset nqueued */
++                ifm->m_so->so_nqueued = 0;
++            }
+         }
+ 
+         m_free(ifm);
+diff --git a/src/ip6_input.c b/src/ip6_input.c
+index 13292e2..8a17405 100644
+--- a/src/ip6_input.c
++++ b/src/ip6_input.c
+@@ -50,7 +50,9 @@ void ip6_input(struct mbuf *m)
+ 
+     ip6_len = ntohs(ip6->ip_pl) + sizeof(struct ip6);
+ 
+-    if (ip6_len > slirp->if_mtu) {
++    if (ip6_len > slirp->if_mtu &&
++        !((m->m_offload_flags & SLIRP_PKT_GSO_TCPV6) &&
++          ip6->ip_nh == IPPROTO_TCP)) {
+         icmp6_send_error(m, ICMP6_TOOBIG, 0);
+         goto bad;
+     }
+@@ -104,9 +106,11 @@ void ip6_input(struct mbuf *m)
+         tcp_input(m, sizeof(struct ip6), (struct socket *)NULL, AF_INET6);
+         break;
+     case IPPROTO_UDP:
++        m->m_offload_flags = 0;
+         udp6_input(m);
+         break;
+     case IPPROTO_ICMPV6:
++        m->m_offload_flags = 0;
+         icmp6_input(m);
+         break;
+     default:
+diff --git a/src/ip_input.c b/src/ip_input.c
+index c7a00da..8d48a61 100644
+--- a/src/ip_input.c
++++ b/src/ip_input.c
+@@ -151,6 +151,7 @@ void ip_input(struct mbuf *m)
+      * XXX This should fail, don't fragment yet
+      */
+     if (ip->ip_off & ~IP_DF) {
++        m->m_offload_flags = 0;
+         register struct ipq *q;
+         struct qlink *l;
+         /*
+@@ -207,9 +208,11 @@ void ip_input(struct mbuf *m)
+         tcp_input(m, hlen, (struct socket *)NULL, AF_INET);
+         break;
+     case IPPROTO_UDP:
++        m->m_offload_flags = 0;
+         udp_input(m, hlen);
+         break;
+     case IPPROTO_ICMP:
++        m->m_offload_flags = 0;
+         icmp_input(m, hlen);
+         break;
+     default:
+diff --git a/src/ip_output.c b/src/ip_output.c
+index 4f62605..b12c593 100644
+--- a/src/ip_output.c
++++ b/src/ip_output.c
+@@ -72,9 +72,10 @@ int ip_output(struct socket *so, struct mbuf *m0)
+     ip->ip_hl = hlen >> 2;
+ 
+     /*
+-     * If small enough for interface, can just send directly.
++     * If small enough for interface (or GSO super-segment), can just send directly.
+      */
+-    if ((uint16_t)ip->ip_len <= slirp->if_mtu) {
++    if ((uint16_t)ip->ip_len <= slirp->if_mtu ||
++        (m->m_offload_flags & SLIRP_PKT_GSO_TCPV4)) {
+         ip->ip_len = htons((uint16_t)ip->ip_len);
+         ip->ip_off = htons((uint16_t)ip->ip_off);
+         ip->ip_sum = 0;
+diff --git a/src/libslirp.h b/src/libslirp.h
+index 240dfe8..3cd6c1f 100644
+--- a/src/libslirp.h
++++ b/src/libslirp.h
+@@ -294,11 +294,71 @@ SLIRP_EXPORT
+ void slirp_pollfds_poll(Slirp *slirp, int select_error,
+                         SlirpGetREventsCb get_revents, void *opaque);
+ 
++/* Packet offload flags for slirp_input_offload / SlirpSendOffloadCb */
++enum {
++    SLIRP_PKT_CSUM_VALID   = 1 << 0,
++    SLIRP_PKT_CSUM_PARTIAL = 1 << 1,
++    SLIRP_PKT_GSO_TCPV4    = 1 << 2,
++    SLIRP_PKT_GSO_TCPV6    = 1 << 3,
++};
++
++typedef struct SlirpPacketMeta {
++    uint32_t flags;
++    uint16_t gso_size;
++    uint16_t hdr_len;
++    uint16_t csum_start;
++    uint16_t csum_offset;
++} SlirpPacketMeta;
++
++typedef struct SlirpIovec {
++    const void *iov_base;
++    size_t iov_len;
++} SlirpIovec;
++
++typedef slirp_ssize_t (*SlirpSendOffloadCb)(const void *buf, size_t len,
++                                            const SlirpPacketMeta *meta,
++                                            void *opaque);
++
++typedef slirp_ssize_t (*SlirpSendOffloadIovCb)(const SlirpIovec *iov,
++                                               int iovcnt,
++                                               const SlirpPacketMeta *meta,
++                                               void *opaque);
++
+ /* This is called by the application when the guest emits a packet on the
+  * guest network, to be interpreted by slirp. */
+ SLIRP_EXPORT
+ void slirp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len);
+ 
++/* Configure guest RX offload capabilities and optional offload send callback. */
++SLIRP_EXPORT
++void slirp_set_offload(Slirp *slirp, uint32_t guest_offloads,
++                       SlirpSendOffloadCb send_offload_cb);
++
++/* Configure optional scatter-gather offload send callback for zero-copy RX. */
++SLIRP_EXPORT
++void slirp_set_offload_iov(Slirp *slirp,
++                           SlirpSendOffloadIovCb send_offload_iov_cb);
++
++/* Deliver a guest packet with optional TX offload metadata (meta may be NULL). */
++SLIRP_EXPORT
++void slirp_input_offload(Slirp *slirp, const uint8_t *pkt, int pkt_len,
++                         const SlirpPacketMeta *meta);
++
++/* Deliver a scatter-gather guest packet starting at byte offset with optional
++ * TX offload metadata (meta may be NULL). */
++SLIRP_EXPORT
++void slirp_input_offload_iov(Slirp *slirp, const SlirpIovec *iov, int iovcnt,
++                             size_t offset, size_t pkt_len,
++                             const SlirpPacketMeta *meta);
++
++/* Flush pending delayed ACKs immediately. */
++SLIRP_EXPORT
++void slirp_fasttimo(Slirp *slirp);
++
++/* Report whether a delayed ACK timer should be scheduled. */
++SLIRP_EXPORT
++bool slirp_needs_fasttimo(Slirp *slirp);
++
+ /* This is called by the application when a timer expires, if it provides
+  * the timer_new_opaque callback.  It is not needed if the application only
+  * uses timer_new. */
+diff --git a/src/libslirp.map b/src/libslirp.map
+index 315bdf0..1c296ae 100644
+--- a/src/libslirp.map
++++ b/src/libslirp.map
+@@ -44,3 +44,12 @@ SLIRP_4.9 {
+     slirp_set_debug;
+     slirp_reset_debug;
+ } SLIRP_4.7;
++
++SLIRP_4.9_FAST_TCP {
++    slirp_set_offload;
++    slirp_set_offload_iov;
++    slirp_input_offload;
++    slirp_input_offload_iov;
++    slirp_fasttimo;
++    slirp_needs_fasttimo;
++} SLIRP_4.9;
+diff --git a/src/mbuf.c b/src/mbuf.c
+index 5ccbda3..e7184f6 100644
+--- a/src/mbuf.c
++++ b/src/mbuf.c
+@@ -112,6 +112,11 @@ struct mbuf *m_get(Slirp *slirp)
+     m->m_prevpkt = NULL;
+     m->resolution_requested = false;
+     m->expiration_date = (uint64_t)-1;
++    m->m_offload_flags = 0;
++    m->m_gso_size = 0;
++    m->m_hdr_len = 0;
++    m->m_csum_start = 0;
++    m->m_csum_offset = 0;
+     DEBUG_ARG("m = %p", m);
+     return m;
+ }
+@@ -270,6 +275,11 @@ struct mbuf *m_dup(Slirp *slirp, struct mbuf *m,
+         mcopy_result = m_copy(n, m, 0, m->m_len);
+     }
+     g_assert(mcopy_result == 0);
++    n->m_offload_flags = m->m_offload_flags;
++    n->m_gso_size = m->m_gso_size;
++    n->m_hdr_len = m->m_hdr_len;
++    n->m_csum_start = m->m_csum_start;
++    n->m_csum_offset = m->m_csum_offset;
+ 
+     return n;
+ }
+diff --git a/src/mbuf.h b/src/mbuf.h
+index ff1ddc9..1f10764 100644
+--- a/src/mbuf.h
++++ b/src/mbuf.h
+@@ -98,6 +98,11 @@ struct mbuf {
+     Slirp *slirp;
+     bool resolution_requested;
+     uint64_t expiration_date;
++    uint32_t m_offload_flags;
++    uint16_t m_gso_size;
++    uint16_t m_hdr_len;
++    uint16_t m_csum_start;
++    uint16_t m_csum_offset;
+     char *m_ext;
+     /* start of dynamic buffer area, must be last element */
+     char m_dat[];
+diff --git a/src/sbuf.c b/src/sbuf.c
+index e3b4264..5b2057b 100644
+--- a/src/sbuf.c
++++ b/src/sbuf.c
+@@ -29,9 +29,13 @@ bool sbdrop(struct sbuf *sb, size_t num)
+         g_error("sbdrop: sizeof(num) > sizeof(int), num = %" SLIRP_PRIsize_t "\n", num);
+ 
+     sb->sb_cc -= (uint32_t) num;
+-    sb->sb_rptr += num;
+-    if (sb->sb_rptr >= sb->sb_data + sb->sb_datalen)
+-        sb->sb_rptr -= sb->sb_datalen;
++    if (sb->sb_cc == 0) {
++        sb->sb_rptr = sb->sb_wptr = sb->sb_data;
++    } else {
++        sb->sb_rptr += num;
++        if (sb->sb_rptr >= sb->sb_data + sb->sb_datalen)
++            sb->sb_rptr -= sb->sb_datalen;
++    }
+ 
+     if (sb->sb_cc < limit && sb->sb_cc + num >= limit)
+         return true;
+@@ -109,6 +113,108 @@ void sbappend(struct socket *so, struct mbuf *m)
+     } /* else */
+     /* Whatever happened, we free the mbuf */
+     m_free(m);
++    if (so->so_rcv.sb_cc && so->slirp->cb && so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
++}
++
++static void sbappend_raw(struct sbuf *sb, const uint8_t *data, size_t len)
++{
++    while (len > 0) {
++        size_t n;
++        if (sb->sb_wptr < sb->sb_rptr) {
++            n = (size_t)(sb->sb_rptr - sb->sb_wptr);
++        } else {
++            n = (size_t)(sb->sb_data + sb->sb_datalen - sb->sb_wptr);
++        }
++        if (n > len) {
++            n = len;
++        }
++        memcpy(sb->sb_wptr, data, n);
++        sb->sb_cc += (uint32_t)n;
++        sb->sb_wptr += n;
++        if (sb->sb_wptr >= sb->sb_data + sb->sb_datalen) {
++            sb->sb_wptr -= sb->sb_datalen;
++        }
++        data += n;
++        len -= n;
++    }
++}
++
++void sbappend_iov(struct socket *so, const SlirpIovec *iov, int iovcnt,
++                  size_t offset, size_t len)
++{
++    if (len == 0) {
++        return;
++    }
++
++    size_t sent = 0;
++#ifndef _WIN32
++    if (!so->so_rcv.sb_cc && !so->so_urgc && !so->guestfwd &&
++        !not_valid_socket(so->s)) {
++        struct iovec wiov[64];
++        int wcnt = 0;
++        size_t skip = offset;
++        size_t rem = len;
++
++        for (int i = 0; i < iovcnt && rem > 0; i++) {
++            if (iov[i].iov_len <= skip) {
++                skip -= iov[i].iov_len;
++                continue;
++            }
++            const uint8_t *base = (const uint8_t *)iov[i].iov_base + skip;
++            size_t avail = iov[i].iov_len - skip;
++            skip = 0;
++            if (avail > rem) {
++                avail = rem;
++            }
++            if (wcnt < 64) {
++                wiov[wcnt].iov_base = (void *)base;
++                wiov[wcnt].iov_len = avail;
++                wcnt++;
++                rem -= avail;
++            } else {
++                break;
++            }
++        }
++        if (wcnt > 0) {
++            struct msghdr msg;
++            memset(&msg, 0, sizeof(msg));
++            msg.msg_iov = wiov;
++            msg.msg_iovlen = (size_t)wcnt;
++            slirp_ssize_t n_sent = sendmsg(so->s, &msg, 0);
++            if (n_sent > 0) {
++                sent = (size_t)n_sent;
++                if (sent > len) {
++                    sent = len;
++                }
++            }
++        }
++    }
++#endif
++
++    if (sent < len) {
++        size_t skip = offset + sent;
++        size_t rem = len - sent;
++        for (int i = 0; i < iovcnt && rem > 0; i++) {
++            if (iov[i].iov_len <= skip) {
++                skip -= iov[i].iov_len;
++                continue;
++            }
++            const uint8_t *base = (const uint8_t *)iov[i].iov_base + skip;
++            size_t avail = iov[i].iov_len - skip;
++            skip = 0;
++            if (avail > rem) {
++                avail = rem;
++            }
++            sbappend_raw(&so->so_rcv, base, avail);
++            rem -= avail;
++        }
++    }
++
++    if (so->so_rcv.sb_cc && so->slirp->cb && so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+ }
+ 
+ /*
+diff --git a/src/sbuf.h b/src/sbuf.h
+index a3eaf49..a20c93b 100644
+--- a/src/sbuf.h
++++ b/src/sbuf.h
+@@ -35,6 +35,8 @@ void sbreserve(struct sbuf *sb, size_t size);
+  * (the socket is non-blocking, so we won't hang)
+  */
+ void sbappend(struct socket *sb, struct mbuf *mb);
++void sbappend_iov(struct socket *so, const SlirpIovec *iov, int iovcnt,
++                  size_t offset, size_t len);
+ 
+ /*
+  * Copy data from sbuf to a normal, straight buffer
+diff --git a/src/slirp.c b/src/slirp.c
+index 9b7526a..1669ea3 100644
+--- a/src/slirp.c
++++ b/src/slirp.c
+@@ -80,8 +80,9 @@ struct in_addr loopback_addr;
+ unsigned long loopback_mask;
+ 
+ /* emulated hosts use the MAC addr 52:55:IP:IP:IP:IP */
+-static const uint8_t special_ethaddr[ETH_ALEN] = { 0x52, 0x55, 0x00,
+-                                                   0x00, 0x00, 0x00 };
++const uint8_t slirp_special_ethaddr[ETH_ALEN] = { 0x52, 0x55, 0x00,
++                                                  0x00, 0x00, 0x00 };
++#define special_ethaddr slirp_special_ethaddr
+ 
+ unsigned curtime;
+ 
+@@ -1037,6 +1038,7 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
+      */
+     if (slirp->time_fasttimo &&
+         ((curtime - slirp->time_fasttimo) >= TIMEOUT_FAST)) {
++        slirp->delack_pending = false;
+         tcp_fasttimo(slirp);
+         slirp->time_fasttimo = 0;
+     }
+@@ -1275,18 +1277,145 @@ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+     }
+ }
+ 
+-void slirp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
++void slirp_set_offload(Slirp *slirp, uint32_t guest_offloads,
++                       SlirpSendOffloadCb send_offload_cb)
++{
++    uint32_t allowed = SLIRP_PKT_CSUM_VALID | SLIRP_PKT_CSUM_PARTIAL |
++                       SLIRP_PKT_GSO_TCPV4 | SLIRP_PKT_GSO_TCPV6;
++
++    slirp->send_offload_cb = send_offload_cb;
++    slirp->guest_offloads = (send_offload_cb || slirp->send_offload_iov_cb)
++                            ? (guest_offloads & allowed) : 0;
++}
++
++void slirp_set_offload_iov(Slirp *slirp,
++                           SlirpSendOffloadIovCb send_offload_iov_cb)
++{
++    slirp->send_offload_iov_cb = send_offload_iov_cb;
++}
++
++void slirp_input_offload_iov(Slirp *slirp, const SlirpIovec *iov, int iovcnt,
++                             size_t offset, size_t pkt_len,
++                             const SlirpPacketMeta *meta)
++{
++    const size_t max_pkt_len = IP_MAXPACKET + sizeof(struct ip6) + ETH_HLEN;
++
++    if (!iov || iovcnt <= 0 || pkt_len < ETH_HLEN || pkt_len > max_pkt_len ||
++        offset > SIZE_MAX - pkt_len) {
++        return;
++    }
++
++    size_t need = offset + pkt_len;
++    size_t total = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        if (iov[i].iov_len > 0 && !iov[i].iov_base) {
++            return;
++        }
++        if (iov[i].iov_len >= need - total) {
++            total = need;
++            break;
++        }
++        total += iov[i].iov_len;
++    }
++    if (total < need) {
++        return;
++    }
++
++    if (slirp->cb && slirp->cb->clock_get_ns) {
++        curtime = (unsigned int)(slirp->cb->clock_get_ns(slirp->opaque) / SCALE_MS);
++    }
++
++    uint8_t hdr[128];
++    size_t hdr_copy = pkt_len < sizeof(hdr) ? pkt_len : sizeof(hdr);
++    size_t copied = 0;
++    size_t skip = offset;
++    for (int i = 0; i < iovcnt && copied < hdr_copy; i++) {
++        if (iov[i].iov_len <= skip) {
++            skip -= iov[i].iov_len;
++            continue;
++        }
++        size_t avail = iov[i].iov_len - skip;
++        size_t take = hdr_copy - copied;
++        if (take > avail) {
++            take = avail;
++        }
++        memcpy(hdr + copied, (const uint8_t *)iov[i].iov_base + skip, take);
++        copied += take;
++        skip = 0;
++    }
++    if (copied < ETH_HLEN) {
++        return;
++    }
++
++    uint16_t proto = (((uint16_t)hdr[12]) << 8) | hdr[13];
++    if (meta && (meta->flags & SLIRP_PKT_CSUM_VALID) &&
++        (proto == ETH_P_IP || proto == ETH_P_IPV6)) {
++        if (tcp_input_fast_iov(slirp, proto, hdr, copied, iov, iovcnt,
++                               offset, pkt_len, meta->flags)) {
++            return;
++        }
++    }
++
++    uint8_t stack_buf[2048];
++    uint8_t *linear = pkt_len <= sizeof(stack_buf) ? stack_buf : g_malloc(pkt_len);
++    size_t pos = 0;
++    skip = offset;
++    for (int i = 0; i < iovcnt && pos < pkt_len; i++) {
++        if (iov[i].iov_len <= skip) {
++            skip -= iov[i].iov_len;
++            continue;
++        }
++        size_t avail = iov[i].iov_len - skip;
++        size_t take = pkt_len - pos;
++        if (take > avail) {
++            take = avail;
++        }
++        memcpy(linear + pos, (const uint8_t *)iov[i].iov_base + skip, take);
++        pos += take;
++        skip = 0;
++    }
++    if (pos == pkt_len) {
++        slirp_input_offload(slirp, linear, (int)pkt_len, meta);
++    }
++    if (linear != stack_buf) {
++        g_free(linear);
++    }
++}
++
++void slirp_fasttimo(Slirp *slirp)
++{
++    slirp->delack_pending = false;
++    slirp->time_fasttimo = 0;
++    tcp_fasttimo(slirp);
++}
++
++bool slirp_needs_fasttimo(Slirp *slirp)
++{
++    return slirp->delack_pending;
++}
++
++void slirp_input_offload(Slirp *slirp, const uint8_t *pkt, int pkt_len,
++                         const SlirpPacketMeta *meta)
+ {
+     struct mbuf *m;
+     int proto;
++    const int max_pkt_len = IP_MAXPACKET + (int)sizeof(struct ip6) + ETH_HLEN;
+ 
+-    if (pkt_len < ETH_HLEN)
++    if (pkt_len < ETH_HLEN || pkt_len > max_pkt_len)
+         return;
+ 
++    if (slirp->cb && slirp->cb->clock_get_ns) {
++        curtime = (unsigned int)(slirp->cb->clock_get_ns(slirp->opaque) / SCALE_MS);
++    }
++
+     proto = (((uint16_t)pkt[12]) << 8) + pkt[13];
+     switch (proto) {
+     case ETH_P_ARP:
+         arp_input(slirp, pkt, pkt_len);
++        if (slirp->if_fastq.qh_link != &slirp->if_fastq ||
++            slirp->if_batchq.qh_link != &slirp->if_batchq) {
++            if_start(slirp);
++        }
+         break;
+     case ETH_P_IP:
+     case ETH_P_IPV6:
+@@ -1304,10 +1433,28 @@ void slirp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+         m->m_data += TCPIPHDR_DELTA + 2 + ETH_HLEN;
+         m->m_len -= TCPIPHDR_DELTA + 2 + ETH_HLEN;
+ 
++        if (meta) {
++            if (meta->flags & SLIRP_PKT_CSUM_VALID) {
++                m->m_offload_flags |= SLIRP_PKT_CSUM_VALID;
++            }
++            if (proto == ETH_P_IP && (meta->flags & SLIRP_PKT_GSO_TCPV4)) {
++                m->m_offload_flags |= SLIRP_PKT_GSO_TCPV4;
++                m->m_gso_size = meta->gso_size;
++            } else if (proto == ETH_P_IPV6 &&
++                       (meta->flags & SLIRP_PKT_GSO_TCPV6)) {
++                m->m_offload_flags |= SLIRP_PKT_GSO_TCPV6;
++                m->m_gso_size = meta->gso_size;
++            }
++        }
++
+         if (proto == ETH_P_IP) {
+             ip_input(m);
+         } else if (proto == ETH_P_IPV6) {
+             ip6_input(m);
++            if (slirp->if_fastq.qh_link != &slirp->if_fastq ||
++                slirp->if_batchq.qh_link != &slirp->if_batchq) {
++                if_start(slirp);
++            }
+         }
+         break;
+ 
+@@ -1320,6 +1467,11 @@ void slirp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+     }
+ }
+ 
++void slirp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
++{
++    slirp_input_offload(slirp, pkt, pkt_len, NULL);
++}
++
+ /* Prepare the IPv4 packet to be sent to the ethernet device. Returns 1 if no
+  * packet should be sent, 0 if the packet must be re-queued, 2 if the packet
+  * is ready to go.
+@@ -1408,27 +1560,29 @@ static int if_encap6(Slirp *slirp, struct mbuf *ifm, struct ethhdr *eh,
+  */
+ int if_encap(Slirp *slirp, struct mbuf *ifm)
+ {
+-    uint8_t buf[IF_MTU_MAX + 100];
+-    struct ethhdr *eh = (struct ethhdr *)(buf + 2);
++    struct ethhdr eh_hdr;
+     uint8_t ethaddr[ETH_ALEN];
+     const struct ip *iph = (const struct ip *)ifm->m_data;
++    SlirpPacketMeta meta;
++    const SlirpPacketMeta *meta_ptr = NULL;
+     int ret;
+     char ethaddr_str[ETH_ADDRSTRLEN];
+ 
+-    if (ifm->m_len + ETH_HLEN > sizeof(buf) - 2) {
++    if (ifm->m_len < 0 ||
++        ifm->m_len > IP_MAXPACKET + (int)sizeof(struct ip6)) {
+         return 1;
+     }
+ 
+     switch (iph->ip_v) {
+     case IPVERSION:
+-        ret = if_encap4(slirp, ifm, eh, ethaddr);
++        ret = if_encap4(slirp, ifm, &eh_hdr, ethaddr);
+         if (ret < 2) {
+             return ret;
+         }
+         break;
+ 
+     case IP6VERSION:
+-        ret = if_encap6(slirp, ifm, eh, ethaddr);
++        ret = if_encap6(slirp, ifm, &eh_hdr, ethaddr);
+         if (ret < 2) {
+             return ret;
+         }
+@@ -1438,13 +1592,34 @@ int if_encap(Slirp *slirp, struct mbuf *ifm)
+         g_assert_not_reached();
+     }
+ 
+-    memcpy(eh->h_dest, ethaddr, ETH_ALEN);
+-    DEBUG_ARG("src = %s", slirp_ether_ntoa(eh->h_source, ethaddr_str,
++    memcpy(eh_hdr.h_dest, ethaddr, ETH_ALEN);
++    DEBUG_ARG("src = %s", slirp_ether_ntoa(eh_hdr.h_source, ethaddr_str,
+                                            sizeof(ethaddr_str)));
+-    DEBUG_ARG("dst = %s", slirp_ether_ntoa(eh->h_dest, ethaddr_str,
++    DEBUG_ARG("dst = %s", slirp_ether_ntoa(eh_hdr.h_dest, ethaddr_str,
+                                            sizeof(ethaddr_str)));
+-    memcpy(buf + 2 + sizeof(struct ethhdr), ifm->m_data, ifm->m_len);
+-    slirp_send_packet_all(slirp, buf + 2, ifm->m_len + ETH_HLEN);
++
++    if (ifm->m_offload_flags) {
++        meta.flags = ifm->m_offload_flags;
++        meta.gso_size = ifm->m_gso_size;
++        meta.hdr_len = ifm->m_hdr_len;
++        meta.csum_start = ifm->m_csum_start;
++        meta.csum_offset = ifm->m_csum_offset;
++        meta_ptr = &meta;
++    }
++
++    if (M_ROOMBEFORE(ifm) >= ETH_HLEN) {
++        uint8_t *frame = (uint8_t *)ifm->m_data - ETH_HLEN;
++        memcpy(frame, &eh_hdr, ETH_HLEN);
++        slirp_send_packet_offload(slirp, frame, ifm->m_len + ETH_HLEN,
++                                  meta_ptr);
++    } else {
++        uint8_t *frame = g_malloc(ifm->m_len + ETH_HLEN);
++        memcpy(frame, &eh_hdr, ETH_HLEN);
++        memcpy(frame + ETH_HLEN, ifm->m_data, ifm->m_len);
++        slirp_send_packet_offload(slirp, frame, ifm->m_len + ETH_HLEN,
++                                  meta_ptr);
++        g_free(frame);
++    }
+     return 1;
+ }
+ 
+@@ -1721,24 +1896,36 @@ void slirp_socket_recv(Slirp *slirp, struct in_addr guest_addr, int guest_port,
+         tcp_output(sototcpcb(so));
+ }
+ 
+-void slirp_send_packet_all(Slirp *slirp, const void *buf, size_t len)
++void slirp_send_packet_offload(Slirp *slirp, const void *buf, size_t len,
++                               const SlirpPacketMeta *meta)
+ {
+     slirp_ssize_t ret;
++    const void *send_buf = buf;
++    size_t send_len = len;
++    char tmp[ETH_MINLEN];
+ 
+     if (len < ETH_MINLEN) {
+-        char tmp[ETH_MINLEN];
+         memcpy(tmp, buf, len);
+         memset(tmp + len, 0, ETH_MINLEN - len);
++        send_buf = tmp;
++        send_len = ETH_MINLEN;
++    }
+ 
+-        ret = slirp->cb->send_packet(tmp, ETH_MINLEN, slirp->opaque);
++    if (slirp->send_offload_cb) {
++        ret = slirp->send_offload_cb(send_buf, send_len, meta, slirp->opaque);
+     } else {
+-        ret = slirp->cb->send_packet(buf, len, slirp->opaque);
++        ret = slirp->cb->send_packet(send_buf, send_len, slirp->opaque);
+     }
+ 
+     if (ret < 0) {
+         g_critical("Failed to send packet, ret: %ld", (long)ret);
+-    } else if (ret < len) {
++    } else if ((size_t)ret < len) {
+         DEBUG_ERROR("send_packet() didn't send all data: %ld < %lu", (long)ret,
+                     (unsigned long)len);
+     }
+ }
++
++void slirp_send_packet_all(Slirp *slirp, const void *buf, size_t len)
++{
++    slirp_send_packet_offload(slirp, buf, len, NULL);
++}
+diff --git a/src/slirp.h b/src/slirp.h
+index 746f6e5..9b0f09a 100644
+--- a/src/slirp.h
++++ b/src/slirp.h
+@@ -221,6 +221,11 @@ struct Slirp {
+     struct sockaddr_in *outbound_addr;
+     struct sockaddr_in6 *outbound_addr6;
+     bool disable_dns; /* slirp will not redirect/serve any DNS packet */
++
++    uint32_t guest_offloads;
++    SlirpSendOffloadCb send_offload_cb;
++    SlirpSendOffloadIovCb send_offload_iov_cb;
++    bool delack_pending;
+ };
+ 
+ /*
+@@ -386,6 +391,12 @@ struct socket *slirp_find_ctl_socket(Slirp *slirp, struct in_addr guest_addr,
+ 
+ /* Send a frame to the virtual Ethernet board, i.e. call the application send_packet callback */
+ void slirp_send_packet_all(Slirp *slirp, const void *buf, size_t len);
++void slirp_send_packet_offload(Slirp *slirp, const void *buf, size_t len,
++                               const SlirpPacketMeta *meta);
++extern const uint8_t slirp_special_ethaddr[ETH_ALEN];
++bool tcp_input_fast_iov(Slirp *slirp, uint16_t ethertype, const uint8_t *hdr,
++                        size_t hdr_len, const SlirpIovec *iov, int iovcnt,
++                        size_t offset, size_t pkt_len, uint32_t offload_flags);
+ 
+ /* Create a new timer, i.e. call the application timer_new callback */
+ void *slirp_timer_new(Slirp *slirp, SlirpTimerId id, void *cb_opaque);
+diff --git a/src/socket.c b/src/socket.c
+index fa48cda..d37911e 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -252,6 +252,10 @@ int soread(struct socket *so)
+     sb->sb_wptr += nn;
+     if (sb->sb_wptr >= (sb->sb_data + sb->sb_datalen))
+         sb->sb_wptr -= sb->sb_datalen;
++    if (sb->sb_cc >= (sb->sb_datalen / 2) &&
++        so->slirp && so->slirp->cb && so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+     return nn;
+ }
+ 
+@@ -482,9 +486,13 @@ int sowrite(struct socket *so)
+ 
+     /* Update sbuf */
+     sb->sb_cc -= nn;
+-    sb->sb_rptr += nn;
+-    if (sb->sb_rptr >= (sb->sb_data + sb->sb_datalen))
+-        sb->sb_rptr -= sb->sb_datalen;
++    if (sb->sb_cc == 0) {
++        sb->sb_rptr = sb->sb_wptr = sb->sb_data;
++    } else {
++        sb->sb_rptr += nn;
++        if (sb->sb_rptr >= (sb->sb_data + sb->sb_datalen))
++            sb->sb_rptr -= sb->sb_datalen;
++    }
+ 
+     /*
+      * If in DRAIN mode, and there's no more data, set
+@@ -935,6 +943,9 @@ void soisfconnected(struct socket *so)
+ {
+     so->so_state &= ~(SS_ISFCONNECTING | SS_FWDRAIN | SS_NOFDREF);
+     so->so_state |= SS_ISFCONNECTED; /* Clobber other states */
++    if (so->slirp && so->slirp->cb && so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+ }
+ 
+ static void sofcantrcvmore(struct socket *so)
+@@ -949,6 +960,9 @@ static void sofcantrcvmore(struct socket *so)
+     } else {
+         so->so_state |= SS_FCANTRCVMORE;
+     }
++    if (so->slirp && so->slirp->cb && so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+ }
+ 
+ static void sofcantsendmore(struct socket *so)
+@@ -963,6 +977,9 @@ static void sofcantsendmore(struct socket *so)
+     } else {
+         so->so_state |= SS_FCANTSENDMORE;
+     }
++    if (so->slirp && so->slirp->cb && so->slirp->cb->notify) {
++        so->slirp->cb->notify(so->slirp->opaque);
++    }
+ }
+ 
+ void sofwdrain(struct socket *so)
+diff --git a/src/tcp.h b/src/tcp.h
+index f678eae..571f433 100644
+--- a/src/tcp.h
++++ b/src/tcp.h
+@@ -41,8 +41,8 @@ typedef uint32_t tcp_seq;
+ #define PR_SLOWHZ 2 /* 2 slow timeouts per second (approx) */
+ #define PR_FASTHZ 5 /* 5 fast timeouts per second (not important) */
+ 
+-#define TCP_SNDSPACE 1024 * 128
+-#define TCP_RCVSPACE 1024 * 128
++#define TCP_SNDSPACE (1024 * 512)
++#define TCP_RCVSPACE (1024 * 512)
+ #define TCP_MAXSEG_MAX 32768
+ 
+ /*
+diff --git a/src/tcp_input.c b/src/tcp_input.c
+index 6617d38..ccb8ec6 100644
+--- a/src/tcp_input.c
++++ b/src/tcp_input.c
+@@ -301,9 +301,11 @@ void tcp_input(struct mbuf *m, int iphlen, struct socket *inso,
+         g_assert_not_reached();
+     }
+ 
+-    len = ((sizeof(struct tcpiphdr) - sizeof(struct tcphdr)) + tlen);
+-    if (cksum(m, len)) {
+-        goto drop;
++    if (!(m->m_offload_flags & SLIRP_PKT_CSUM_VALID)) {
++        len = ((sizeof(struct tcpiphdr) - sizeof(struct tcphdr)) + tlen);
++        if (cksum(m, len)) {
++            goto drop;
++        }
+     }
+ 
+     /*
+@@ -443,6 +445,9 @@ findso:
+         goto drop;
+ 
+     tiwin = ti->ti_win;
++    if (!(tiflags & TH_SYN)) {
++        tiwin <<= tp->snd_scale;
++    }
+ 
+     /*
+      * Segment received on connection.
+@@ -528,26 +533,37 @@ findso:
+              * with nothing on the reassembly queue and
+              * we have enough buffer space to take it.
+              */
+-            tp->rcv_nxt += ti->ti_len;
+             /*
+-             * Add data to socket buffer.
++             * For large in-order TSO segments that fit in so_rcv, emit the
++             * ACK before blocking on the host socket send() so the guest
++             * sees accurate virtual-link RTT (avoiding BBR pacing stalls
++             * on split 64 KiB writes).
+              */
++            int seg_len = ti->ti_len;
++            tp->rcv_nxt += seg_len;
++            if (!so->so_emu && so->so_rcv.sb_cc == 0 && seg_len >= 16384) {
++                so->so_rcv.sb_cc += (uint32_t)seg_len;
++                tp->t_flags |= TF_ACKNOW;
++                tcp_output(tp);
++                so->so_rcv.sb_cc -= (uint32_t)seg_len;
++                sbappend(so, m);
++                return;
++            }
+             if (so->so_emu) {
+                 if (tcp_emu(so, m))
+                     sbappend(so, m);
+             } else
+                 sbappend(so, m);
+ 
+-            /*
+-             * If this is a short packet, then ACK now - with Nagel
+-             *	congestion avoidance sender won't send more until
+-             *	he gets an ACK.
+-             *
+-             * It is better to not delay acks at all to maximize
+-             * TCP throughput.  See RFC 2581.
+-             */
+-            tp->t_flags |= TF_ACKNOW;
++            if ((tp->t_flags & TF_DELACK) || seg_len >= 512) {
++                tp->t_flags |= TF_ACKNOW;
++            } else {
++                tp->t_flags |= TF_DELACK;
++            }
+             tcp_output(tp);
++            if (tp->t_flags & TF_DELACK) {
++                slirp->delack_pending = true;
++            }
+             return;
+         }
+     } /* header prediction */
+@@ -587,6 +603,11 @@ findso:
+         if ((tiflags & TH_SYN) == 0)
+             goto drop;
+ 
++        if (optp) {
++            tcp_dooptions(tp, (uint8_t *)optp, optlen, ti);
++            optp = NULL;
++        }
++
+         /*
+          * This has way too many gotos...
+          * But a bit of spaghetti code never hurt anybody :)
+@@ -708,8 +729,15 @@ findso:
+     cont_input:
+         tcp_template(tp);
+ 
+-        if (optp)
++        if (optp) {
+             tcp_dooptions(tp, (uint8_t *)optp, optlen, ti);
++            optp = NULL;
++        }
++        if ((tp->t_flags & (TF_RCVD_SCALE | TF_REQ_SCALE)) ==
++            (TF_RCVD_SCALE | TF_REQ_SCALE)) {
++            tp->snd_scale = tp->requested_s_scale;
++            tp->rcv_scale = tp->request_r_scale;
++        }
+ 
+         if (iss)
+             tp->iss = iss;
+@@ -758,6 +786,11 @@ findso:
+ 
+         if ((tiflags & TH_SYN) == 0)
+             goto drop;
++        if ((tp->t_flags & (TF_RCVD_SCALE | TF_REQ_SCALE)) ==
++            (TF_RCVD_SCALE | TF_REQ_SCALE)) {
++            tp->snd_scale = tp->requested_s_scale;
++            tp->rcv_scale = tp->request_r_scale;
++        }
+         if (tiflags & TH_ACK) {
+             tp->snd_una = ti->ti_ack;
+             if (SEQ_LT(tp->snd_nxt, tp->snd_una))
+@@ -1274,14 +1307,28 @@ dodata:
+          */
+         if (ti->ti_seq == tp->rcv_nxt && tcpfrag_list_empty(tp) &&
+             tp->t_state == TCPS_ESTABLISHED) {
+-            tp->t_flags |= TF_DELACK;
+-            tp->rcv_nxt += ti->ti_len;
++            int seg_len = ti->ti_len;
++            tp->rcv_nxt += seg_len;
+             tiflags = ti->ti_flags & TH_FIN;
+-            if (so->so_emu) {
+-                if (tcp_emu(so, m))
+-                    sbappend(so, m);
+-            } else
++            if (!so->so_emu && so->so_rcv.sb_cc == 0 && seg_len >= 16384 &&
++                !tiflags) {
++                so->so_rcv.sb_cc += (uint32_t)seg_len;
++                tp->t_flags |= TF_ACKNOW;
++                tcp_output(tp);
++                so->so_rcv.sb_cc -= (uint32_t)seg_len;
+                 sbappend(so, m);
++            } else {
++                if ((tp->t_flags & TF_DELACK) || seg_len >= 512) {
++                    tp->t_flags |= TF_ACKNOW;
++                } else {
++                    tp->t_flags |= TF_DELACK;
++                }
++                if (so->so_emu) {
++                    if (tcp_emu(so, m))
++                        sbappend(so, m);
++                } else
++                    sbappend(so, m);
++            }
+         } else {
+             tiflags = tcp_reass(tp, ti, m);
+             tp->t_flags |= TF_ACKNOW;
+@@ -1358,6 +1405,9 @@ dodata:
+     if (needoutput || (tp->t_flags & TF_ACKNOW)) {
+         tcp_output(tp);
+     }
++    if (tp->t_flags & TF_DELACK) {
++        slirp->delack_pending = true;
++    }
+     return;
+ 
+ dropafterack:
+@@ -1408,8 +1458,10 @@ static void tcp_dooptions(struct tcpcb *tp, uint8_t *cp, int cnt,
+         if (opt == TCPOPT_NOP)
+             optlen = 1;
+         else {
++            if (cnt < 2)
++                break;
+             optlen = cp[1];
+-            if (optlen <= 0)
++            if (optlen < 2 || optlen > cnt)
+                 break;
+         }
+         switch (opt) {
+@@ -1419,12 +1471,21 @@ static void tcp_dooptions(struct tcpcb *tp, uint8_t *cp, int cnt,
+         case TCPOPT_MAXSEG:
+             if (optlen != TCPOLEN_MAXSEG)
+                 continue;
+-            if (!(ti->ti_flags & TH_SYN))
++            if (!(ti->ti_flags & TH_SYN) || tp->t_state >= TCPS_ESTABLISHED)
+                 continue;
+             memcpy((char *)&mss, (char *)cp + 2, sizeof(mss));
+             NTOHS(mss);
+             tcp_mss(tp, mss); /* sets t_maxseg */
+             break;
++
++        case TCPOPT_WINDOW:
++            if (optlen != TCPOLEN_WINDOW)
++                continue;
++            if (!(ti->ti_flags & TH_SYN) || tp->t_state >= TCPS_ESTABLISHED)
++                continue;
++            tp->t_flags |= TF_RCVD_SCALE;
++            tp->requested_s_scale = MIN(cp[2], TCP_MAX_WINSHIFT);
++            break;
+         }
+     }
+ }
+@@ -1548,16 +1609,233 @@ int tcp_mss(struct tcpcb *tp, unsigned offer)
+     if (mss < tp->t_maxseg || offer != 0)
+         tp->t_maxseg = MIN(mss, TCP_MAXSEG_MAX);
+ 
+-    tp->snd_cwnd = mss;
++    if (tp->snd_cwnd < (uint32_t)TCP_SNDSPACE) {
++        tp->snd_cwnd = TCP_SNDSPACE;
++    }
+ 
+-    sbreserve(&so->so_snd,
+-              TCP_SNDSPACE +
+-                  ((TCP_SNDSPACE % mss) ? (mss - (TCP_SNDSPACE % mss)) : 0));
+-    sbreserve(&so->so_rcv,
+-              TCP_RCVSPACE +
+-                  ((TCP_RCVSPACE % mss) ? (mss - (TCP_RCVSPACE % mss)) : 0));
++    if (so->so_snd.sb_cc == 0) {
++        sbreserve(&so->so_snd,
++                  TCP_SNDSPACE +
++                      ((TCP_SNDSPACE % mss) ? (mss - (TCP_SNDSPACE % mss)) : 0));
++    }
++    if (so->so_rcv.sb_cc == 0) {
++        sbreserve(&so->so_rcv,
++                  TCP_RCVSPACE +
++                      ((TCP_RCVSPACE % mss) ? (mss - (TCP_RCVSPACE % mss)) : 0));
++    }
+ 
+     DEBUG_MISC(" returning mss = %d", mss);
+ 
+     return mss;
+ }
++
++static bool ip4_hdr_cksum_valid(const uint8_t *hdr)
++{
++    uint32_t sum = 0;
++    for (int i = 0; i < 20; i += 2) {
++        sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
++    }
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    return (sum & 0xffff) == 0xffff;
++}
++
++bool tcp_input_fast_iov(Slirp *slirp, uint16_t ethertype, const uint8_t *hdr,
++                        size_t hdr_len, const SlirpIovec *iov, int iovcnt,
++                        size_t offset, size_t pkt_len, uint32_t offload_flags)
++{
++    struct sockaddr_storage lhost, fhost;
++    size_t ip_hl, ip_total;
++
++    if (ethertype == ETH_P_IP) {
++        if (!slirp->in_enabled ||
++            hdr_len < ETH_HLEN + sizeof(struct ip) + sizeof(struct tcphdr)) {
++            return false;
++        }
++        const uint8_t *ipb = hdr + ETH_HLEN;
++        if ((ipb[0] >> 4) != IPVERSION) {
++            return false;
++        }
++        ip_hl = (size_t)(ipb[0] & 0x0f) << 2;
++        if (ip_hl != sizeof(struct ip)) {
++            return false;
++        }
++        uint16_t ip_len = ((uint16_t)ipb[2] << 8) | ipb[3];
++        uint16_t ip_off = ((uint16_t)ipb[6] << 8) | ipb[7];
++        if ((ip_off & ~IP_DF) != 0 || ipb[8] == 0 || ipb[9] != IPPROTO_TCP ||
++            ip_len < sizeof(struct ip) + sizeof(struct tcphdr) ||
++            ETH_HLEN + (size_t)ip_len > pkt_len ||
++            (ip_len > slirp->if_mtu && !(offload_flags & SLIRP_PKT_GSO_TCPV4)) ||
++            !ip4_hdr_cksum_valid(ipb)) {
++            return false;
++        }
++        ip_total = ip_len;
++        struct sockaddr_in *l4 = (struct sockaddr_in *)&lhost;
++        struct sockaddr_in *f4 = (struct sockaddr_in *)&fhost;
++        memset(l4, 0, sizeof(*l4));
++        memset(f4, 0, sizeof(*f4));
++        l4->sin_family = AF_INET;
++        f4->sin_family = AF_INET;
++        memcpy(&l4->sin_addr, ipb + 12, 4);
++        memcpy(&f4->sin_addr, ipb + 16, 4);
++    } else if (ethertype == ETH_P_IPV6) {
++        if (!slirp->in6_enabled ||
++            hdr_len < ETH_HLEN + sizeof(struct ip6) + sizeof(struct tcphdr)) {
++            return false;
++        }
++        const uint8_t *ip6b = hdr + ETH_HLEN;
++        if ((ip6b[0] >> 4) != IP6VERSION || ip6b[6] != IPPROTO_TCP ||
++            ip6b[7] == 0) {
++            return false;
++        }
++        uint16_t pl = ((uint16_t)ip6b[4] << 8) | ip6b[5];
++        if (pl < sizeof(struct tcphdr) ||
++            ETH_HLEN + sizeof(struct ip6) + (size_t)pl > pkt_len ||
++            (sizeof(struct ip6) + (size_t)pl > slirp->if_mtu &&
++             !(offload_flags & SLIRP_PKT_GSO_TCPV6))) {
++            return false;
++        }
++        ip_hl = sizeof(struct ip6);
++        ip_total = sizeof(struct ip6) + (size_t)pl;
++        struct sockaddr_in6 *l6 = (struct sockaddr_in6 *)&lhost;
++        struct sockaddr_in6 *f6 = (struct sockaddr_in6 *)&fhost;
++        memset(l6, 0, sizeof(*l6));
++        memset(f6, 0, sizeof(*f6));
++        l6->sin6_family = AF_INET6;
++        f6->sin6_family = AF_INET6;
++        memcpy(&l6->sin6_addr, ip6b + 8, 16);
++        memcpy(&f6->sin6_addr, ip6b + 24, 16);
++    } else {
++        return false;
++    }
++
++    const uint8_t *thb = hdr + ETH_HLEN + ip_hl;
++    size_t tcp_hl = (size_t)(thb[12] >> 4) << 2;
++    if (tcp_hl < sizeof(struct tcphdr) ||
++        ip_hl + tcp_hl > ip_total ||
++        ETH_HLEN + ip_hl + tcp_hl > hdr_len) {
++        return false;
++    }
++
++    uint8_t tiflags = thb[13];
++    if ((tiflags & (TH_SYN | TH_FIN | TH_RST | TH_URG | TH_ACK)) != TH_ACK) {
++        return false;
++    }
++
++    uint16_t sport, dport;
++    memcpy(&sport, thb + 0, 2);
++    memcpy(&dport, thb + 2, 2);
++    if (ethertype == ETH_P_IP) {
++        ((struct sockaddr_in *)&lhost)->sin_port = sport;
++        ((struct sockaddr_in *)&fhost)->sin_port = dport;
++    } else {
++        ((struct sockaddr_in6 *)&lhost)->sin6_port = sport;
++        ((struct sockaddr_in6 *)&fhost)->sin6_port = dport;
++    }
++
++    struct socket *so = solookup(&slirp->tcp_last_so, &slirp->tcb, &lhost, &fhost);
++    if (!so || so->so_emu || so->guestfwd || so->so_urgc ||
++        (so->so_state & (SS_NOFDREF | SS_ISFCONNECTING))) {
++        return false;
++    }
++
++    struct tcpcb *tp = sototcpcb(so);
++    if (!tp || tp->t_state != TCPS_ESTABLISHED || !tcpfrag_list_empty(tp) ||
++        tp->snd_nxt != tp->snd_max) {
++        return false;
++    }
++
++    uint32_t seg_seq, seg_ack;
++    uint16_t raw_win;
++    memcpy(&seg_seq, thb + 4, 4);
++    memcpy(&seg_ack, thb + 8, 4);
++    memcpy(&raw_win, thb + 14, 2);
++    seg_seq = ntohl(seg_seq);
++    seg_ack = ntohl(seg_ack);
++    uint32_t tiwin = (uint32_t)ntohs(raw_win) << tp->snd_scale;
++    size_t payload_len = ip_total - ip_hl - tcp_hl;
++
++    if (seg_seq != tp->rcv_nxt || payload_len > sbspace(&so->so_rcv) ||
++        (payload_len > 0 && (so->so_state & SS_FCANTRCVMORE)) ||
++        SEQ_LT(seg_ack, tp->snd_una) || SEQ_GT(seg_ack, tp->snd_max) ||
++        SEQ_LT(seg_seq, tp->snd_wl1) ||
++        (seg_seq == tp->snd_wl1 &&
++         (SEQ_LT(seg_ack, tp->snd_wl2) ||
++          (seg_ack == tp->snd_wl2 && tiwin < tp->snd_wnd))) ||
++        tiwin == 0) {
++        return false;
++    }
++    if (payload_len == 0 && seg_ack == tp->snd_una) {
++        return false;
++    }
++
++    uint32_t acked = SEQ_GT(seg_ack, tp->snd_una) ? (seg_ack - tp->snd_una) : 0;
++    if (acked > so->so_snd.sb_cc) {
++        return false;
++    }
++
++    tp->t_idle = 0;
++    tp->t_timer[TCPT_KEEP] = TCPTV_KEEP_IDLE;
++
++    if (acked > 0) {
++        if (tp->t_dupacks > TCPREXMTTHRESH && tp->snd_cwnd > tp->snd_ssthresh) {
++            tp->snd_cwnd = tp->snd_ssthresh;
++        }
++        tp->t_dupacks = 0;
++        if (tp->t_rtt && SEQ_GT(seg_ack, tp->t_rtseq)) {
++            tcp_xmit_timer(tp, tp->t_rtt);
++        }
++        sodrop(so, (int)acked);
++        tp->snd_una = seg_ack;
++        if (tp->snd_una == tp->snd_max) {
++            tp->t_timer[TCPT_REXMT] = 0;
++        } else if (tp->t_timer[TCPT_PERSIST] == 0) {
++            tp->t_timer[TCPT_REXMT] = tp->t_rxtcur;
++        }
++        uint32_t cw = tp->snd_cwnd;
++        uint32_t incr = tp->t_maxseg;
++        if (cw > tp->snd_ssthresh) {
++            incr = incr * incr / cw;
++        }
++        tp->snd_cwnd = MIN(cw + incr, (uint32_t)TCP_MAXWIN << tp->snd_scale);
++    } else {
++        tp->t_dupacks = 0;
++    }
++
++    tp->snd_wnd = tiwin;
++    tp->snd_wl1 = seg_seq;
++    tp->snd_wl2 = seg_ack;
++    if (tp->snd_wnd > tp->max_sndwnd) {
++        tp->max_sndwnd = tp->snd_wnd;
++    }
++
++    if (payload_len > 0) {
++        tp->rcv_nxt += (uint32_t)payload_len;
++        if (so->so_rcv.sb_cc == 0 && payload_len >= 16384) {
++            so->so_rcv.sb_cc += (uint32_t)payload_len;
++            tp->t_flags |= TF_ACKNOW;
++            tcp_output(tp);
++            so->so_rcv.sb_cc -= (uint32_t)payload_len;
++            sbappend_iov(so, iov, iovcnt,
++                         offset + ETH_HLEN + ip_hl + tcp_hl,
++                         payload_len);
++            return true;
++        }
++        sbappend_iov(so, iov, iovcnt, offset + ETH_HLEN + ip_hl + tcp_hl,
++                     payload_len);
++        if ((tp->t_flags & TF_DELACK) || payload_len >= 512) {
++            tp->t_flags |= TF_ACKNOW;
++        } else {
++            tp->t_flags |= TF_DELACK;
++        }
++        tcp_output(tp);
++        if (tp->t_flags & TF_DELACK) {
++            slirp->delack_pending = true;
++        }
++    } else if (so->so_snd.sb_cc) {
++        tcp_output(tp);
++    }
++
++    return true;
++}
+diff --git a/src/tcp_output.c b/src/tcp_output.c
+index 77c1204..22a1d70 100644
+--- a/src/tcp_output.c
++++ b/src/tcp_output.c
+@@ -48,6 +48,43 @@ static const uint8_t tcp_outflags[TCP_NSTATES] = {
+ #undef MAX_TCPOPTLEN
+ #define MAX_TCPOPTLEN 32 /* max # bytes that go in options */
+ 
++static uint16_t tcp_pseudo_csum(unsigned short af, const struct tcpiphdr *ti,
++                                uint16_t tcp_len)
++{
++    uint32_t sum = 0;
++    const uint8_t *p;
++    size_t n;
++
++    if (af == AF_INET) {
++        p = (const uint8_t *)&ti->ti_src;
++        n = 8;
++    } else {
++        p = (const uint8_t *)&ti->ti_src6;
++        n = 32;
++    }
++    for (size_t i = 0; i < n; i += 2) {
++        sum += ((uint32_t)p[i] << 8) | p[i + 1];
++    }
++    sum += IPPROTO_TCP;
++    sum += tcp_len;
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    return htons((uint16_t)sum);
++}
++
++static uint16_t ip4_hdr_cksum(const uint8_t *hdr)
++{
++    uint32_t sum = 0;
++    for (int i = 0; i < 20; i += 2) {
++        sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
++    }
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    return htons((uint16_t)(~sum & 0xffff));
++}
++
+ /*
+  * Tcp output routine: figure out what should be sent and send it.
+  */
+@@ -63,6 +100,8 @@ int tcp_output(struct tcpcb *tp)
+     uint8_t opt[MAX_TCPOPTLEN];
+     unsigned optlen, hdrlen;
+     int idle, sendalot;
++    bool can_csum, can_gso;
++    long seg_limit;
+ 
+     DEBUG_CALL("tcp_output");
+     DEBUG_ARG("tp = %p", tp);
+@@ -74,13 +113,8 @@ int tcp_output(struct tcpcb *tp)
+      * to send, then transmit; otherwise, investigate further.
+      */
+     idle = (tp->snd_max == tp->snd_una);
+-    if (idle && tp->t_idle >= tp->t_rxtcur)
+-        /*
+-         * We have been idle for "a while" and no acks are
+-         * expected to clock out any data we send --
+-         * slow start to get ack "clock" running again.
+-         */
+-        tp->snd_cwnd = tp->t_maxseg;
++    if (idle && tp->t_idle >= tp->t_rxtcur && tp->snd_cwnd < TCP_SNDSPACE)
++        tp->snd_cwnd = TCP_SNDSPACE;
+ again:
+     sendalot = 0;
+     off = tp->snd_nxt - tp->snd_una;
+@@ -88,6 +122,34 @@ again:
+ 
+     flags = tcp_outflags[tp->t_state];
+ 
++    can_csum = (so->slirp->send_offload_cb != NULL) &&
++               ((so->slirp->guest_offloads & SLIRP_PKT_CSUM_PARTIAL) != 0);
++    can_gso = false;
++    seg_limit = tp->t_maxseg;
++    if (can_csum && tp->t_maxseg > 0 && tp->t_force == 0 &&
++        !(flags & (TH_SYN | TH_RST | TH_URG)) &&
++        !SEQ_LT(tp->snd_nxt, tp->snd_max)) {
++        if (so->so_ffamily == AF_INET &&
++            (so->slirp->guest_offloads & SLIRP_PKT_GSO_TCPV4)) {
++            can_gso = true;
++        } else if (so->so_ffamily == AF_INET6 &&
++                   (so->slirp->guest_offloads & SLIRP_PKT_GSO_TCPV6)) {
++            can_gso = true;
++        }
++    }
++    if (can_gso) {
++        long ip_hdr = (so->so_ffamily == AF_INET) ? (long)sizeof(struct ip)
++                                                  : (long)sizeof(struct ip6);
++        long max_payload = IF_MTU_MAX - ip_hdr - (long)sizeof(struct tcphdr);
++        if (max_payload > 65535 - ip_hdr - (long)sizeof(struct tcphdr)) {
++            max_payload = 65535 - ip_hdr - (long)sizeof(struct tcphdr);
++        }
++        seg_limit = (max_payload / tp->t_maxseg) * tp->t_maxseg;
++        if (seg_limit < tp->t_maxseg) {
++            seg_limit = tp->t_maxseg;
++        }
++    }
++
+     DEBUG_MISC(" --- tcp_output flags = 0x%x", flags);
+ 
+     /*
+@@ -143,12 +205,16 @@ again:
+         }
+     }
+ 
+-    if (len > tp->t_maxseg) {
+-        len = tp->t_maxseg;
++    if (len > seg_limit) {
++        len = seg_limit;
+         sendalot = 1;
+     }
+     if (SEQ_LT(tp->snd_nxt + len, tp->snd_una + so->so_snd.sb_cc))
+         flags &= ~TH_FIN;
++    if (can_gso && len > tp->t_maxseg && (flags & TH_FIN)) {
++        flags &= ~TH_FIN;
++        sendalot = 1;
++    }
+ 
+     win = sbspace(&so->so_rcv);
+ 
+@@ -163,7 +229,7 @@ again:
+      * to send into a small window), then must resend.
+      */
+     if (len) {
+-        if (len == tp->t_maxseg)
++        if (len >= tp->t_maxseg)
+             goto send;
+         if ((1 || idle || tp->t_flags & TF_NODELAY) &&
+             len + off >= so->so_snd.sb_cc)
+@@ -270,6 +336,14 @@ send:
+             mss = htons((uint16_t)tcp_mss(tp, 0));
+             memcpy((char *)(opt + 2), (char *)&mss, sizeof(mss));
+             optlen = 4;
++
++            if ((tp->t_flags & TF_REQ_SCALE) &&
++                ((flags & TH_ACK) == 0 || (tp->t_flags & TF_RCVD_SCALE))) {
++                opt[optlen++] = TCPOPT_NOP;
++                opt[optlen++] = TCPOPT_WINDOW;
++                opt[optlen++] = TCPOLEN_WINDOW;
++                opt[optlen++] = tp->request_r_scale;
++            }
+         }
+     }
+ 
+@@ -277,13 +351,202 @@ send:
+ 
+     /*
+      * Adjust data length if insertion of options will
+-     * bump the packet length beyond the t_maxseg length.
++     * bump the packet length beyond the segment limit.
+      */
+-    if (len > tp->t_maxseg - optlen) {
+-        len = tp->t_maxseg - optlen;
++    if (len > seg_limit - (long)optlen) {
++        len = seg_limit - (long)optlen;
+         sendalot = 1;
+     }
+ 
++    Slirp *slirp = so->slirp;
++    uint8_t eth_dst[ETH_ALEN];
++    bool is_gso = can_gso && (len > tp->t_maxseg);
++    uint16_t ip_hdr_len = (so->so_ffamily == AF_INET)
++                          ? (uint16_t)sizeof(struct ip)
++                          : (uint16_t)sizeof(struct ip6);
++    size_t tcp_seg_len = sizeof(struct tcphdr) + optlen + (size_t)len;
++    size_t ip_pkt_len = (size_t)ip_hdr_len + tcp_seg_len;
++    bool direct_iov = can_csum && slirp->send_offload_iov_cb &&
++                      !slirp->if_start_busy &&
++                      !SEQ_GT(tp->snd_up, tp->snd_una) &&
++                      off >= 0 && len >= 0 &&
++                      (size_t)off + (size_t)len <= so->so_snd.sb_cc &&
++                      ip_pkt_len <= IP_MAXPACKET &&
++                      (is_gso || ip_pkt_len <= slirp->if_mtu) &&
++                      slirp->if_fastq.qh_link == &slirp->if_fastq &&
++                      slirp->if_batchq.qh_link == &slirp->if_batchq &&
++                      ((so->so_ffamily == AF_INET &&
++                        arp_table_search(slirp, tp->t_template.ti_dst.s_addr,
++                                         eth_dst)) ||
++                       (so->so_ffamily == AF_INET6 &&
++                        ndp_table_search(slirp, tp->t_template.ti_dst6,
++                                         eth_dst)));
++
++    if (direct_iov) {
++        if (len && off + len == so->so_snd.sb_cc) {
++            flags |= TH_PUSH;
++        }
++
++        struct tcpiphdr stack_ti;
++        memcpy(&stack_ti, &tp->t_template, sizeof(stack_ti));
++
++        if (flags & TH_FIN && tp->t_flags & TF_SENTFIN &&
++            tp->snd_nxt == tp->snd_max) {
++            tp->snd_nxt--;
++        }
++        if (len || (flags & (TH_SYN | TH_FIN)) || tp->t_timer[TCPT_PERSIST]) {
++            stack_ti.ti_seq = htonl(tp->snd_nxt);
++        } else {
++            stack_ti.ti_seq = htonl(tp->snd_max);
++        }
++        stack_ti.ti_ack = htonl(tp->rcv_nxt);
++        if (optlen) {
++            stack_ti.ti_off = (sizeof(struct tcphdr) + optlen) >> 2;
++        }
++        stack_ti.ti_flags = flags;
++
++        if (win < (long)(so->so_rcv.sb_datalen / 4) && win < (long)tp->t_maxseg) {
++            win = 0;
++        }
++        if (flags & TH_SYN) {
++            if (win > TCP_MAXWIN) {
++                win = TCP_MAXWIN;
++            }
++            stack_ti.ti_win = htons((uint16_t)win);
++        } else {
++            if (win > (long)TCP_MAXWIN << tp->rcv_scale) {
++                win = (long)TCP_MAXWIN << tp->rcv_scale;
++            }
++            if (win < (long)(tp->rcv_adv - tp->rcv_nxt)) {
++                win = (long)(tp->rcv_adv - tp->rcv_nxt);
++            }
++            stack_ti.ti_win = htons((uint16_t)(win >> tp->rcv_scale));
++        }
++
++        tp->snd_up = tp->snd_una;
++
++        uint16_t tcp_len = (uint16_t)tcp_seg_len;
++        stack_ti.ti_sum = tcp_pseudo_csum(so->so_ffamily, &stack_ti, tcp_len);
++
++        uint8_t frame_hdr[ETH_HLEN + sizeof(struct ip6) +
++                          sizeof(struct tcphdr) + MAX_TCPOPTLEN];
++        struct ethhdr *eh = (struct ethhdr *)frame_hdr;
++        memcpy(eh->h_dest, eth_dst, ETH_ALEN);
++        if (so->so_ffamily == AF_INET) {
++            memcpy(eh->h_source, slirp_special_ethaddr, ETH_ALEN - 4);
++            memcpy(&eh->h_source[2], &slirp->vhost_addr, 4);
++            eh->h_proto = htons(ETH_P_IP);
++
++            struct ip *ip4 = (struct ip *)(frame_hdr + ETH_HLEN);
++            memset(ip4, 0, sizeof(*ip4));
++            ip4->ip_v = IPVERSION;
++            ip4->ip_hl = sizeof(struct ip) >> 2;
++            ip4->ip_tos = so->so_iptos;
++            ip4->ip_len = htons((uint16_t)(sizeof(struct ip) + tcp_len));
++            ip4->ip_id = htons(slirp->ip_id++);
++            ip4->ip_off = 0;
++            ip4->ip_ttl = IPDEFTTL;
++            ip4->ip_p = IPPROTO_TCP;
++            ip4->ip_src = stack_ti.ti_src;
++            ip4->ip_dst = stack_ti.ti_dst;
++            ip4->ip_sum = ip4_hdr_cksum((const uint8_t *)ip4);
++        } else {
++            eh->h_proto = htons(ETH_P_IPV6);
++            in6_compute_ethaddr(stack_ti.ti_src6, eh->h_source);
++
++            struct ip6 *ip6h = (struct ip6 *)(frame_hdr + ETH_HLEN);
++            memset(ip6h, 0, sizeof(*ip6h));
++            ip6h->ip_v = IP6VERSION;
++            ip6h->ip_hl = IP6_HOP_LIMIT;
++            ip6h->ip_pl = htons(tcp_len);
++            ip6h->ip_nh = IPPROTO_TCP;
++            ip6h->ip_src = stack_ti.ti_src6;
++            ip6h->ip_dst = stack_ti.ti_dst6;
++        }
++        memcpy(frame_hdr + ETH_HLEN + ip_hdr_len, &stack_ti.ti_t,
++               sizeof(struct tcphdr));
++        if (optlen) {
++            memcpy(frame_hdr + ETH_HLEN + ip_hdr_len + sizeof(struct tcphdr),
++                   opt, optlen);
++        }
++
++        SlirpIovec out_iov[3];
++        int out_iovcnt = 1;
++        out_iov[0].iov_base = frame_hdr;
++        out_iov[0].iov_len = ETH_HLEN + ip_hdr_len + sizeof(struct tcphdr) + optlen;
++        if (len > 0) {
++            struct sbuf *sb = &so->so_snd;
++            const char *right_edge = sb->sb_data + sb->sb_datalen;
++            const char *from = sb->sb_rptr + off;
++            if (from >= right_edge) {
++                from -= sb->sb_datalen;
++            }
++            size_t n_right = MIN((size_t)len, (size_t)(right_edge - from));
++            out_iov[out_iovcnt].iov_base = from;
++            out_iov[out_iovcnt].iov_len = n_right;
++            out_iovcnt++;
++            if (n_right < (size_t)len) {
++                out_iov[out_iovcnt].iov_base = sb->sb_data;
++                out_iov[out_iovcnt].iov_len = (size_t)len - n_right;
++                out_iovcnt++;
++            }
++        }
++
++        SlirpPacketMeta meta = {
++            .flags = SLIRP_PKT_CSUM_PARTIAL,
++            .gso_size = is_gso ? (uint16_t)tp->t_maxseg : 0,
++            .hdr_len = (uint16_t)out_iov[0].iov_len,
++            .csum_start = (uint16_t)(ETH_HLEN + ip_hdr_len),
++            .csum_offset = (uint16_t)offsetof(struct tcphdr, th_sum),
++        };
++        if (is_gso) {
++            meta.flags |= (so->so_ffamily == AF_INET)
++                          ? SLIRP_PKT_GSO_TCPV4
++                          : SLIRP_PKT_GSO_TCPV6;
++        }
++
++        if (tp->t_force == 0 || tp->t_timer[TCPT_PERSIST] == 0) {
++            tcp_seq startseq = tp->snd_nxt;
++            if (flags & TH_SYN) {
++                tp->snd_nxt++;
++            }
++            if (flags & TH_FIN) {
++                tp->snd_nxt++;
++                tp->t_flags |= TF_SENTFIN;
++            }
++            tp->snd_nxt += len;
++            if (SEQ_GT(tp->snd_nxt, tp->snd_max)) {
++                tp->snd_max = tp->snd_nxt;
++                if (tp->t_rtt == 0) {
++                    tp->t_rtt = 1;
++                    tp->t_rtseq = startseq;
++                }
++            }
++            if (tp->t_timer[TCPT_REXMT] == 0 && tp->snd_nxt != tp->snd_una) {
++                tp->t_timer[TCPT_REXMT] = tp->t_rxtcur;
++                if (tp->t_timer[TCPT_PERSIST]) {
++                    tp->t_timer[TCPT_PERSIST] = 0;
++                    tp->t_rxtshift = 0;
++                }
++            }
++        } else if (SEQ_GT(tp->snd_nxt + len, tp->snd_max)) {
++            tp->snd_max = tp->snd_nxt + len;
++        }
++
++        if (win > 0 && SEQ_GT(tp->rcv_nxt + win, tp->rcv_adv)) {
++            tp->rcv_adv = tp->rcv_nxt + win;
++        }
++        tp->last_ack_sent = tp->rcv_nxt;
++        tp->t_flags &= ~(TF_ACKNOW | TF_DELACK);
++
++        slirp->send_offload_iov_cb(out_iov, out_iovcnt, &meta, slirp->opaque);
++
++        if (sendalot) {
++            goto again;
++        }
++        return 0;
++    }
++
+     /*
+      * Grab a header mbuf, attaching a copy of data to
+      * be transmitted, and initialize the header from
+@@ -295,6 +558,9 @@ send:
+             error = 1;
+             goto out;
+         }
++        if (M_FREEROOM(m) < IF_MAXLINKHDR + (int)hdrlen + (int)len) {
++            m_inc(m, IF_MAXLINKHDR + (int)hdrlen + (int)len);
++        }
+         m->m_data += IF_MAXLINKHDR;
+         m->m_len = hdrlen;
+ 
+@@ -360,11 +626,17 @@ send:
+      */
+     if (win < (long)(so->so_rcv.sb_datalen / 4) && win < (long)tp->t_maxseg)
+         win = 0;
+-    if (win > (long)TCP_MAXWIN << tp->rcv_scale)
+-        win = (long)TCP_MAXWIN << tp->rcv_scale;
+-    if (win < (long)(tp->rcv_adv - tp->rcv_nxt))
+-        win = (long)(tp->rcv_adv - tp->rcv_nxt);
+-    ti->ti_win = htons((uint16_t)(win >> tp->rcv_scale));
++    if (flags & TH_SYN) {
++        if (win > TCP_MAXWIN)
++            win = TCP_MAXWIN;
++        ti->ti_win = htons((uint16_t)win);
++    } else {
++        if (win > (long)TCP_MAXWIN << tp->rcv_scale)
++            win = (long)TCP_MAXWIN << tp->rcv_scale;
++        if (win < (long)(tp->rcv_adv - tp->rcv_nxt))
++            win = (long)(tp->rcv_adv - tp->rcv_nxt);
++        ti->ti_win = htons((uint16_t)(win >> tp->rcv_scale));
++    }
+ 
+     if (SEQ_GT(tp->snd_up, tp->snd_una)) {
+         ti->ti_urp = htons((uint16_t)(tp->snd_up - ntohl(ti->ti_seq)));
+@@ -384,7 +656,26 @@ send:
+      */
+     if (len + optlen)
+         ti->ti_len = htons((uint16_t)(sizeof(struct tcphdr) + optlen + len));
+-    ti->ti_sum = cksum(m, (int)(hdrlen + len));
++    if (can_csum) {
++        bool is_gso = can_gso && (len > tp->t_maxseg);
++        uint16_t tcp_len = (uint16_t)(sizeof(struct tcphdr) + optlen + len);
++        uint16_t ip_hdr_len = (so->so_ffamily == AF_INET)
++                              ? sizeof(struct ip) : sizeof(struct ip6);
++
++        ti->ti_sum = tcp_pseudo_csum(so->so_ffamily, ti, tcp_len);
++        m->m_offload_flags = SLIRP_PKT_CSUM_PARTIAL;
++        m->m_hdr_len = ETH_HLEN + ip_hdr_len + sizeof(struct tcphdr) + optlen;
++        m->m_csum_start = ETH_HLEN + ip_hdr_len;
++        m->m_csum_offset = offsetof(struct tcphdr, th_sum);
++        if (is_gso) {
++            m->m_offload_flags |= (so->so_ffamily == AF_INET)
++                                  ? SLIRP_PKT_GSO_TCPV4
++                                  : SLIRP_PKT_GSO_TCPV6;
++            m->m_gso_size = tp->t_maxseg;
++        }
++    } else {
++        ti->ti_sum = cksum(m, (int)(hdrlen + len));
++    }
+ 
+     /*
+      * In transmit state, time the transmission and arrange for
+diff --git a/src/tcp_subr.c b/src/tcp_subr.c
+index 443ebc7..2177bea 100644
+--- a/src/tcp_subr.c
++++ b/src/tcp_subr.c
+@@ -235,13 +235,30 @@ void tcp_respond(struct tcpcb *tp, struct tcpiphdr *ti, struct mbuf *m,
+     ti->ti_x2 = 0;
+     ti->ti_off = sizeof(struct tcphdr) >> 2;
+     ti->ti_flags = flags;
+-    if (tp)
+-        ti->ti_win = htons((uint16_t)(win >> tp->rcv_scale));
+-    else
++    if (tp) {
++        uint32_t maxwin = (uint32_t)TCP_MAXWIN << tp->rcv_scale;
++        if (win < 0) {
++            win = 0;
++        } else if ((uint32_t)win > maxwin) {
++            win = (int)maxwin;
++        }
++        ti->ti_win = htons((uint16_t)((uint32_t)win >> tp->rcv_scale));
++    } else {
++        if (win < 0) {
++            win = 0;
++        } else if (win > TCP_MAXWIN) {
++            win = TCP_MAXWIN;
++        }
+         ti->ti_win = htons((uint16_t)win);
++    }
+     ti->ti_urp = 0;
+     ti->ti_sum = 0;
+     ti->ti_sum = cksum(m, tlen);
++    m->m_offload_flags = 0;
++    m->m_gso_size = 0;
++    m->m_hdr_len = 0;
++    m->m_csum_start = 0;
++    m->m_csum_offset = 0;
+ 
+     struct tcpiphdr tcpiph_save = *(mtod(m, struct tcpiphdr *));
+     struct ip *ip;
+@@ -301,7 +318,15 @@ struct tcpcb *tcp_newtcpcb(struct socket *so)
+         MIN(so->slirp->if_mtu - ((so->so_ffamily == AF_INET) ? 40 : 60),
+             TCP_MAXSEG_MAX);
+ 
+-    tp->t_flags = TCP_DO_RFC1323 ? (TF_REQ_SCALE | TF_REQ_TSTMP) : 0;
++    tp->t_flags = TF_REQ_SCALE;
++    {
++        uint8_t scale = 0;
++        while (scale < TCP_MAX_WINSHIFT &&
++               ((uint32_t)TCP_MAXWIN << scale) < TCP_RCVSPACE) {
++            scale++;
++        }
++        tp->request_r_scale = scale;
++    }
+     tp->t_socket = so;
+ 
+     /*
+diff --git a/test/tcp-fast-test.c b/test/tcp-fast-test.c
+new file mode 100644
+index 0000000..bd07171
+--- /dev/null
++++ b/test/tcp-fast-test.c
+@@ -0,0 +1,1292 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++#undef NDEBUG
++#include "slirp.h"
++#include <assert.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++typedef struct CapturedFrame {
++    uint8_t *data;
++    size_t len;
++    SlirpPacketMeta meta;
++    bool has_meta;
++} CapturedFrame;
++
++typedef struct TestEnv {
++    Slirp *slirp;
++    int64_t now_ns;
++    CapturedFrame frames[256];
++    size_t frame_count;
++    unsigned notify_count;
++    unsigned iov_tx_count;
++    unsigned iov_multi_count;
++} TestEnv;
++
++static const uint8_t GUEST_MAC[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
++static const uint8_t HOST_MAC[6]  = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
++
++static void clear_frames(TestEnv *env)
++{
++    for (size_t i = 0; i < env->frame_count; i++) {
++        g_free(env->frames[i].data);
++        env->frames[i].data = NULL;
++    }
++    env->frame_count = 0;
++}
++
++static slirp_ssize_t capture_packet(const void *buf, size_t len,
++                                    const SlirpPacketMeta *meta, void *opaque)
++{
++    TestEnv *env = opaque;
++    assert(env->frame_count < G_N_ELEMENTS(env->frames));
++    CapturedFrame *f = &env->frames[env->frame_count++];
++    f->data = g_malloc(len);
++    memcpy(f->data, buf, len);
++    f->len = len;
++    if (meta) {
++        f->meta = *meta;
++        f->has_meta = true;
++    } else {
++        memset(&f->meta, 0, sizeof(f->meta));
++        f->has_meta = false;
++    }
++    return (slirp_ssize_t)len;
++}
++
++static slirp_ssize_t capture_plain(const void *buf, size_t len, void *opaque)
++{
++    return capture_packet(buf, len, NULL, opaque);
++}
++
++static slirp_ssize_t capture_packet_iov(const SlirpIovec *iov, int iovcnt,
++                                        const SlirpPacketMeta *meta,
++                                        void *opaque)
++{
++    TestEnv *env = opaque;
++    assert(iovcnt > 0 && iovcnt <= 3);
++    size_t total = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        total += iov[i].iov_len;
++    }
++    uint8_t *flat = g_malloc(total);
++    size_t pos = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        memcpy(flat + pos, iov[i].iov_base, iov[i].iov_len);
++        pos += iov[i].iov_len;
++    }
++    env->iov_tx_count++;
++    if (iovcnt == 3) {
++        env->iov_multi_count++;
++    }
++    slirp_ssize_t ret = capture_packet(flat, total, meta, opaque);
++    g_free(flat);
++    return ret;
++}
++
++static int64_t get_clock_ns(void *opaque)
++{
++    TestEnv *env = opaque;
++    return env->now_ns;
++}
++
++static void on_notify(void *opaque)
++{
++    TestEnv *env = opaque;
++    env->notify_count++;
++}
++
++static void *timer_new_opaque(SlirpTimerId id, void *cb_opaque, void *opaque)
++{
++    (void)id;
++    (void)cb_opaque;
++    (void)opaque;
++    return (void *)1;
++}
++
++static void timer_free_cb(void *timer, void *opaque)
++{
++    (void)timer;
++    (void)opaque;
++}
++
++static void timer_mod_cb(void *timer, int64_t expire_time, void *opaque)
++{
++    (void)timer;
++    (void)expire_time;
++    (void)opaque;
++}
++
++static void register_sock(slirp_os_socket fd, void *opaque)
++{
++    (void)fd;
++    (void)opaque;
++}
++
++static void unregister_sock(slirp_os_socket fd, void *opaque)
++{
++    (void)fd;
++    (void)opaque;
++}
++
++static uint16_t ones_complement(const uint8_t *buf, size_t len, uint32_t seed)
++{
++    uint32_t sum = seed;
++    for (size_t i = 0; i + 1 < len; i += 2) {
++        sum += ((uint32_t)buf[i] << 8) | buf[i + 1];
++    }
++    if (len & 1) {
++        sum += (uint32_t)buf[len - 1] << 8;
++    }
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    return (uint16_t)(~sum);
++}
++
++static uint32_t pseudo_sum4(struct in_addr src, struct in_addr dst,
++                            uint8_t proto, uint16_t len)
++{
++    uint8_t hdr[12];
++    memcpy(hdr, &src, 4);
++    memcpy(hdr + 4, &dst, 4);
++    hdr[8] = 0;
++    hdr[9] = proto;
++    hdr[10] = (uint8_t)(len >> 8);
++    hdr[11] = (uint8_t)(len & 0xff);
++    uint32_t sum = 0;
++    for (size_t i = 0; i < 12; i += 2) {
++        sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
++    }
++    return sum;
++}
++
++static uint32_t pseudo_sum6(const struct in6_addr *src,
++                            const struct in6_addr *dst,
++                            uint8_t proto, uint32_t len)
++{
++    uint32_t sum = 0;
++    for (size_t i = 0; i < 16; i += 2) {
++        sum += ((uint32_t)src->s6_addr[i] << 8) | src->s6_addr[i + 1];
++        sum += ((uint32_t)dst->s6_addr[i] << 8) | dst->s6_addr[i + 1];
++    }
++    sum += proto + (len >> 16) + (len & 0xffff);
++    return sum;
++}
++
++typedef struct PollCtx {
++    struct pollfd pfds[64];
++    nfds_t count;
++} PollCtx;
++
++static int add_poll_cb(slirp_os_socket fd, int events, void *opaque)
++{
++    PollCtx *ctx = opaque;
++    assert(ctx->count < G_N_ELEMENTS(ctx->pfds));
++    short ev = 0;
++    if (events & SLIRP_POLL_IN) ev |= POLLIN;
++    if (events & SLIRP_POLL_OUT) ev |= POLLOUT;
++    if (events & SLIRP_POLL_PRI) ev |= POLLPRI;
++    ctx->pfds[ctx->count].fd = fd;
++    ctx->pfds[ctx->count].events = ev;
++    ctx->pfds[ctx->count].revents = 0;
++    return (int)(ctx->count++);
++}
++
++static int get_revents_cb(int idx, void *opaque)
++{
++    PollCtx *ctx = opaque;
++    short rev = ctx->pfds[idx].revents;
++    int out = 0;
++    if (rev & POLLIN) out |= SLIRP_POLL_IN;
++    if (rev & POLLOUT) out |= SLIRP_POLL_OUT;
++    if (rev & POLLPRI) out |= SLIRP_POLL_PRI;
++    if (rev & POLLERR) out |= SLIRP_POLL_ERR;
++    if (rev & POLLHUP) out |= SLIRP_POLL_HUP;
++    return out;
++}
++
++static void pump_slirp(TestEnv *env, int wait_ms)
++{
++    PollCtx ctx;
++    uint32_t timeout = (uint32_t)wait_ms;
++    memset(&ctx, 0, sizeof(ctx));
++    slirp_pollfds_fill_socket(env->slirp, &timeout, add_poll_cb, &ctx);
++    int r = poll(ctx.pfds, ctx.count, MIN((int)timeout, wait_ms));
++    slirp_pollfds_poll(env->slirp, r < 0, get_revents_cb, &ctx);
++}
++
++static void init_env(TestEnv *env, uint32_t guest_offloads)
++{
++    static const SlirpCb cbs = {
++        .send_packet = capture_plain,
++        .clock_get_ns = get_clock_ns,
++        .timer_new_opaque = timer_new_opaque,
++        .timer_free = timer_free_cb,
++        .timer_mod = timer_mod_cb,
++        .register_poll_socket = register_sock,
++        .unregister_poll_socket = unregister_sock,
++        .notify = on_notify,
++    };
++    SlirpConfig cfg = { 0 };
++    memset(env, 0, sizeof(*env));
++    env->now_ns = 1000 * SCALE_MS;
++    cfg.version = 6;
++    cfg.in_enabled = true;
++    inet_pton(AF_INET, "10.0.2.0", &cfg.vnetwork);
++    inet_pton(AF_INET, "255.255.255.0", &cfg.vnetmask);
++    inet_pton(AF_INET, "10.0.2.2", &cfg.vhost);
++    inet_pton(AF_INET, "10.0.2.15", &cfg.vdhcp_start);
++    inet_pton(AF_INET, "10.0.2.3", &cfg.vnameserver);
++    cfg.in6_enabled = true;
++    inet_pton(AF_INET6, "fec0::", &cfg.vprefix_addr6);
++    cfg.vprefix_len = 64;
++    inet_pton(AF_INET6, "fec0::2", &cfg.vhost6);
++    inet_pton(AF_INET6, "fec0::3", &cfg.vnameserver6);
++
++    env->slirp = slirp_new(&cfg, &cbs, env);
++    assert(env->slirp != NULL);
++    assert(slirp_state_version() == 4);
++    if (guest_offloads != 0) {
++        slirp_set_offload(env->slirp, guest_offloads, capture_packet);
++    }
++
++    struct in_addr guest4;
++    struct in6_addr guest6;
++    inet_pton(AF_INET, "10.0.2.15", &guest4);
++    inet_pton(AF_INET6, "fec0::15", &guest6);
++    arp_table_add(env->slirp, guest4.s_addr, GUEST_MAC);
++    ndp_table_add(env->slirp, guest6, (uint8_t *)GUEST_MAC);
++}
++
++static size_t build_tcp4_frame(uint8_t *buf, size_t cap,
++                               uint16_t sport, uint16_t dport,
++                               uint32_t seq, uint32_t ack,
++                               uint8_t flags, uint16_t win,
++                               const uint8_t *opts, size_t optlen,
++                               const uint8_t *payload, size_t plen,
++                               bool bad_tcp_csum)
++{
++    assert((optlen % 4) == 0);
++    size_t ip_len = sizeof(struct ip) + sizeof(struct tcphdr) + optlen + plen;
++    size_t total = ETH_HLEN + ip_len;
++    assert(total <= cap);
++
++    memset(buf, 0, total);
++    memcpy(buf, HOST_MAC, 6);
++    memcpy(buf + 6, GUEST_MAC, 6);
++    buf[12] = 0x08;
++    buf[13] = 0x00;
++
++    struct ip *ip = (struct ip *)(buf + ETH_HLEN);
++    ip->ip_v = 4;
++    ip->ip_hl = 5;
++    ip->ip_len = htons((uint16_t)ip_len);
++    ip->ip_ttl = 64;
++    ip->ip_p = IPPROTO_TCP;
++    inet_pton(AF_INET, "10.0.2.15", &ip->ip_src);
++    inet_pton(AF_INET, "10.0.2.2", &ip->ip_dst);
++    ip->ip_sum = htons(ones_complement((uint8_t *)ip, sizeof(struct ip), 0));
++
++    struct tcphdr *th = (struct tcphdr *)(buf + ETH_HLEN + sizeof(struct ip));
++    th->th_sport = htons(sport);
++    th->th_dport = htons(dport);
++    th->th_seq = htonl(seq);
++    th->th_ack = htonl(ack);
++    th->th_off = (uint8_t)((sizeof(struct tcphdr) + optlen) >> 2);
++    th->th_flags = flags;
++    th->th_win = htons(win);
++    if (optlen) {
++        memcpy((uint8_t *)(th + 1), opts, optlen);
++    }
++    if (plen) {
++        memcpy((uint8_t *)(th + 1) + optlen, payload, plen);
++    }
++
++    if (bad_tcp_csum) {
++        th->th_sum = htons(0xbeef);
++    } else {
++        uint16_t tlen = (uint16_t)(sizeof(struct tcphdr) + optlen + plen);
++        uint32_t ps = pseudo_sum4(ip->ip_src, ip->ip_dst, IPPROTO_TCP, tlen);
++        th->th_sum = htons(ones_complement((uint8_t *)th, tlen, ps));
++    }
++    return total;
++}
++
++static size_t build_tcp6_frame(uint8_t *buf, size_t cap,
++                               uint16_t sport, uint16_t dport,
++                               uint32_t seq, uint32_t ack,
++                               uint8_t flags, uint16_t win,
++                               const uint8_t *opts, size_t optlen,
++                               const uint8_t *payload, size_t plen,
++                               bool bad_tcp_csum)
++{
++    assert((optlen % 4) == 0);
++    size_t tlen = sizeof(struct tcphdr) + optlen + plen;
++    size_t total = ETH_HLEN + sizeof(struct ip6) + tlen;
++    assert(total <= cap);
++
++    memset(buf, 0, total);
++    memcpy(buf, HOST_MAC, 6);
++    memcpy(buf + 6, GUEST_MAC, 6);
++    buf[12] = 0x86;
++    buf[13] = 0xdd;
++
++    struct ip6 *ip6 = (struct ip6 *)(buf + ETH_HLEN);
++    ip6->ip_v = 6;
++    ip6->ip_pl = htons((uint16_t)tlen);
++    ip6->ip_nh = IPPROTO_TCP;
++    ip6->ip_hl = 64;
++    inet_pton(AF_INET6, "fec0::15", &ip6->ip_src);
++    inet_pton(AF_INET6, "fec0::2", &ip6->ip_dst);
++
++    struct tcphdr *th = (struct tcphdr *)(buf + ETH_HLEN + sizeof(struct ip6));
++    th->th_sport = htons(sport);
++    th->th_dport = htons(dport);
++    th->th_seq = htonl(seq);
++    th->th_ack = htonl(ack);
++    th->th_off = (uint8_t)((sizeof(struct tcphdr) + optlen) >> 2);
++    th->th_flags = flags;
++    th->th_win = htons(win);
++    if (optlen) {
++        memcpy((uint8_t *)(th + 1), opts, optlen);
++    }
++    if (plen) {
++        memcpy((uint8_t *)(th + 1) + optlen, payload, plen);
++    }
++
++    if (bad_tcp_csum) {
++        th->th_sum = htons(0xbeef);
++    } else {
++        uint32_t ps = pseudo_sum6(&ip6->ip_src, &ip6->ip_dst, IPPROTO_TCP,
++                                  (uint32_t)tlen);
++        th->th_sum = htons(ones_complement((uint8_t *)th, tlen, ps));
++    }
++    return total;
++}
++
++static bool find_wscale_option(const uint8_t *opts, size_t len, uint8_t *scale)
++{
++    for (size_t i = 0; i < len; ) {
++        uint8_t kind = opts[i];
++        if (kind == TCPOPT_EOL) {
++            break;
++        }
++        if (kind == TCPOPT_NOP) {
++            i++;
++            continue;
++        }
++        assert(i + 1 < len);
++        uint8_t olen = opts[i + 1];
++        assert(olen >= 2 && i + olen <= len);
++        if (kind == TCPOPT_WINDOW && olen == TCPOLEN_WINDOW) {
++            *scale = opts[i + 2];
++            return true;
++        }
++        i += olen;
++    }
++    return false;
++}
++
++static int listen_loopback(int family, uint16_t *port_out)
++{
++    int s = socket(family, SOCK_STREAM, 0);
++    assert(s >= 0);
++    struct sockaddr_storage addr;
++    memset(&addr, 0, sizeof(addr));
++    socklen_t len;
++    if (family == AF_INET) {
++        struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
++        a4->sin_family = AF_INET;
++        a4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++        len = sizeof(*a4);
++    } else {
++        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
++        a6->sin6_family = AF_INET6;
++        a6->sin6_addr = in6addr_loopback;
++        len = sizeof(*a6);
++    }
++    assert(bind(s, (struct sockaddr *)&addr, len) == 0);
++    assert(listen(s, 4) == 0);
++    assert(getsockname(s, (struct sockaddr *)&addr, &len) == 0);
++    *port_out = (family == AF_INET)
++                ? ntohs(((struct sockaddr_in *)&addr)->sin_port)
++                : ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
++    return s;
++}
++
++static void verify_partial_csum_matches_full(const CapturedFrame *f, int family)
++{
++    assert(f->has_meta);
++    assert((f->meta.flags & SLIRP_PKT_CSUM_PARTIAL) != 0);
++    size_t ip_hdr_len = (family == AF_INET) ? sizeof(struct ip)
++                                            : sizeof(struct ip6);
++    assert(f->meta.csum_start == ETH_HLEN + ip_hdr_len);
++    assert(f->meta.csum_offset == offsetof(struct tcphdr, th_sum));
++
++    size_t tlen;
++    uint32_t expected_ps;
++    if (family == AF_INET) {
++        const struct ip *ip = (const struct ip *)(f->data + ETH_HLEN);
++        /* Verify IPv4 header checksum is valid. */
++        assert(ones_complement((const uint8_t *)ip, sizeof(struct ip), 0) == 0);
++        tlen = ntohs(ip->ip_len) - sizeof(struct ip);
++        expected_ps = pseudo_sum4(ip->ip_src, ip->ip_dst, IPPROTO_TCP,
++                                  (uint16_t)tlen);
++    } else {
++        const struct ip6 *ip6 = (const struct ip6 *)(f->data + ETH_HLEN);
++        tlen = ntohs(ip6->ip_pl);
++        expected_ps = pseudo_sum6(&ip6->ip_src, &ip6->ip_dst, IPPROTO_TCP,
++                                  (uint32_t)tlen);
++    }
++    while (expected_ps >> 16) {
++        expected_ps = (expected_ps & 0xffff) + (expected_ps >> 16);
++    }
++    const struct tcphdr *th = (const struct tcphdr *)(f->data + f->meta.csum_start);
++    assert(ntohs(th->th_sum) == (uint16_t)expected_ps);
++
++    if (!(f->meta.flags & (SLIRP_PKT_GSO_TCPV4 | SLIRP_PKT_GSO_TCPV6))) {
++        /* Completing partial checksum via 1's-complement sum over [csum_start..end)
++         * must produce the exact valid full TCP checksum. */
++        uint16_t completed = ones_complement(f->data + f->meta.csum_start, tlen, 0);
++        uint8_t *copy = g_malloc(tlen);
++        memcpy(copy, f->data + f->meta.csum_start, tlen);
++        struct tcphdr *cth = (struct tcphdr *)copy;
++        cth->th_sum = htons(completed);
++        uint16_t verify = ones_complement(copy, tlen, expected_ps);
++        assert(verify == 0);
++        g_free(copy);
++    } else {
++        /* Simulate Linux tcp_gso_segment(): delta = ~tlen + (thlen + seg_len),
++         * adjusting th->th_sum from the super-packet length to each segment's
++         * length, then completing partial checksum per segment. */
++        size_t thlen = (size_t)(th->th_off << 2);
++        size_t mss = f->meta.gso_size;
++        assert(mss > 0 && tlen > thlen + mss);
++        size_t payload_total = tlen - thlen;
++        const uint8_t *payload_base = f->data + f->meta.csum_start + thlen;
++        uint32_t seq = ntohl(th->th_seq);
++        for (size_t off = 0; off < payload_total; off += mss) {
++            size_t seg_pay = MIN(mss, payload_total - off);
++            size_t seg_tlen = thlen + seg_pay;
++            uint8_t *seg = g_malloc(seg_tlen);
++            memcpy(seg, th, thlen);
++            memcpy(seg + thlen, payload_base + off, seg_pay);
++            struct tcphdr *sth = (struct tcphdr *)seg;
++            sth->th_seq = htonl(seq + (uint32_t)off);
++            if (off + seg_pay < payload_total) {
++                sth->th_flags &= ~(TH_FIN | TH_PUSH);
++            }
++            /* Fold Linux's 1's-complement delta (~tlen + seg_tlen) into partial seed. */
++            uint32_t adj = (uint32_t)ntohs(th->th_sum) + ((uint32_t)(~tlen) & 0xffff) +
++                           (uint32_t)seg_tlen;
++            while (adj >> 16) {
++                adj = (adj & 0xffff) + (adj >> 16);
++            }
++            sth->th_sum = htons((uint16_t)adj);
++            uint16_t completed = ones_complement(seg, seg_tlen, 0);
++            sth->th_sum = htons(completed);
++            uint32_t seg_ps;
++            if (family == AF_INET) {
++                const struct ip *ip = (const struct ip *)(f->data + ETH_HLEN);
++                seg_ps = pseudo_sum4(ip->ip_src, ip->ip_dst, IPPROTO_TCP,
++                                     (uint16_t)seg_tlen);
++            } else {
++                const struct ip6 *ip6 = (const struct ip6 *)(f->data + ETH_HLEN);
++                seg_ps = pseudo_sum6(&ip6->ip_src, &ip6->ip_dst, IPPROTO_TCP,
++                                     (uint32_t)seg_tlen);
++            }
++            assert(ones_complement(seg, seg_tlen, seg_ps) == 0);
++            g_free(seg);
++        }
++    }
++}
++
++static void test_tso_gso_and_wscale(int family)
++{
++    TestEnv env;
++    uint32_t offloads = SLIRP_PKT_CSUM_PARTIAL |
++                        (family == AF_INET ? SLIRP_PKT_GSO_TCPV4
++                                           : SLIRP_PKT_GSO_TCPV6);
++    init_env(&env, offloads);
++
++    uint16_t port = 0;
++    int listener = listen_loopback(family, &port);
++    uint16_t sport = 41234;
++    uint32_t guest_seq = 100000;
++
++    /* Guest SYN with MSS=1460/1440 and WSCALE=7. */
++    uint8_t syn_opts[8] = {
++        TCPOPT_MAXSEG, TCPOLEN_MAXSEG, 0x05, (family == AF_INET) ? 0xb4 : 0xa0,
++        TCPOPT_NOP, TCPOPT_WINDOW, TCPOLEN_WINDOW, 7,
++    };
++    uint8_t *pkt = g_malloc(66000);
++    size_t flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, 0,
++                           TH_SYN, 65535, syn_opts, sizeof(syn_opts),
++                           NULL, 0, false)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, 0,
++                           TH_SYN, 65535, syn_opts, sizeof(syn_opts),
++                           NULL, 0, false);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++    guest_seq++;
++
++    struct pollfd lpfd = { .fd = listener, .events = POLLIN };
++    assert(poll(&lpfd, 1, 5000) == 1);
++    int peer = accept(listener, NULL, NULL);
++    assert(peer >= 0);
++
++    for (int i = 0; i < 20 && env.frame_count == 0; i++) {
++        pump_slirp(&env, 50);
++    }
++    assert(env.frame_count == 1);
++    verify_partial_csum_matches_full(&env.frames[0], family);
++
++    size_t ip_hdr_len = (family == AF_INET) ? sizeof(struct ip)
++                                            : sizeof(struct ip6);
++    const struct tcphdr *synack =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + ip_hdr_len);
++    assert((synack->th_flags & (TH_SYN | TH_ACK)) == (TH_SYN | TH_ACK));
++    assert(ntohl(synack->th_ack) == guest_seq);
++    /* SYN-ACK window MUST be unscaled and <= 65535. */
++    assert(ntohs(synack->th_win) == 65535);
++    size_t synack_optlen = (synack->th_off << 2) - sizeof(struct tcphdr);
++    uint8_t slirp_rscale = 0;
++    assert(find_wscale_option((const uint8_t *)(synack + 1), synack_optlen,
++                              &slirp_rscale));
++    assert(slirp_rscale >= 3);
++    uint32_t slirp_seq = ntohl(synack->th_seq) + 1;
++    clear_frames(&env);
++
++    /* Guest ACK completing handshake with scaled window (4096 << 7 = 524,288). */
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK, 4096, NULL, 0, NULL, 0, false)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK, 4096, NULL, 0, NULL, 0, false);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++
++    /* Completing handshake triggers immediate scaled window update >= 256 KiB. */
++    assert(env.frame_count == 1);
++    {
++        const struct tcphdr *wup =
++            (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + ip_hdr_len);
++        uint32_t adv = ((uint32_t)ntohs(wup->th_win)) << slirp_rscale;
++        assert(adv >= 256 * 1024);
++    }
++    clear_frames(&env);
++
++    /* 1) Verify corrupted checksum WITHOUT CSUM_VALID is still dropped. */
++    uint8_t bad_payload[16] = "dropped-payload!";
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, bad_payload,
++                           sizeof(bad_payload), true)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, bad_payload,
++                           sizeof(bad_payload), true);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++    struct pollfd ppfd = { .fd = peer, .events = POLLIN };
++    assert(poll(&ppfd, 1, 20) == 0);
++
++    /* 2) TX TSO super-segment (65,160 bytes) with offloaded bogus checksum. */
++    size_t tx_size = 65160;
++    uint8_t *tx_data = g_malloc(tx_size);
++    for (size_t i = 0; i < tx_size; i++) {
++        tx_data[i] = (uint8_t)((i * 31 + 7) & 0xff);
++    }
++    SlirpPacketMeta tx_meta = {
++        .flags = SLIRP_PKT_CSUM_VALID |
++                 (family == AF_INET ? SLIRP_PKT_GSO_TCPV4 : SLIRP_PKT_GSO_TCPV6),
++        .gso_size = (family == AF_INET) ? 1460 : 1440,
++    };
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, tx_data, tx_size,
++                           true)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, tx_data, tx_size,
++                           true);
++    slirp_input_offload(env.slirp, pkt, (int)flen, &tx_meta);
++    guest_seq += (uint32_t)tx_size;
++
++    /* Large TX segment triggers immediate window-update ACK advertising > 65535. */
++    assert(env.frame_count >= 1);
++    const struct tcphdr *ack_hdr =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + ip_hdr_len);
++    assert(ntohl(ack_hdr->th_ack) == guest_seq);
++    uint32_t advertised = ((uint32_t)ntohs(ack_hdr->th_win)) << slirp_rscale;
++    assert(advertised >= 256 * 1024);
++    clear_frames(&env);
++
++    /* Read all 65,160 bytes from host peer socket and verify exact bytes. */
++    uint8_t *got_tx = g_malloc(tx_size);
++    size_t got = 0;
++    while (got < tx_size) {
++        ssize_t n = read(peer, got_tx + got, tx_size - got);
++        assert(n > 0);
++        got += (size_t)n;
++    }
++    assert(memcmp(got_tx, tx_data, tx_size) == 0);
++
++    /* 3) RX GSO super-segment: send 65,536 bytes from host peer -> guest. */
++    size_t rx_size = 65536;
++    uint8_t *rx_data = g_malloc(rx_size);
++    for (size_t i = 0; i < rx_size; i++) {
++        rx_data[i] = (uint8_t)((i * 17 + 3) & 0xff);
++    }
++    size_t written = 0;
++    while (written < rx_size) {
++        ssize_t n = write(peer, rx_data + written, rx_size - written);
++        assert(n > 0);
++        written += (size_t)n;
++    }
++
++    uint8_t *got_rx = g_malloc(rx_size);
++    size_t rx_got = 0;
++    size_t gso_frames = 0;
++    size_t total_rx_frames = 0;
++    for (int iter = 0; iter < 10 && rx_got < rx_size; iter++) {
++        clear_frames(&env);
++        pump_slirp(&env, 50);
++        for (size_t i = 0; i < env.frame_count; i++) {
++            CapturedFrame *f = &env.frames[i];
++            verify_partial_csum_matches_full(f, family);
++            const struct tcphdr *th =
++                (const struct tcphdr *)(f->data + ETH_HLEN + ip_hdr_len);
++            size_t thlen = th->th_off << 2;
++            size_t payload_off = ETH_HLEN + ip_hdr_len + thlen;
++            size_t ip_total = (family == AF_INET)
++                ? ntohs(((const struct ip *)(f->data + ETH_HLEN))->ip_len)
++                : sizeof(struct ip6) +
++                  ntohs(((const struct ip6 *)(f->data + ETH_HLEN))->ip_pl);
++            size_t plen = ip_total - ip_hdr_len - thlen;
++            if (plen == 0) {
++                continue;
++            }
++            assert(ntohl(th->th_seq) == slirp_seq + rx_got);
++            memcpy(got_rx + rx_got, f->data + payload_off, plen);
++            rx_got += plen;
++            total_rx_frames++;
++            uint32_t expected_gso = (family == AF_INET) ? SLIRP_PKT_GSO_TCPV4
++                                                        : SLIRP_PKT_GSO_TCPV6;
++            if (f->meta.flags & expected_gso) {
++                gso_frames++;
++                assert(f->meta.gso_size == ((family == AF_INET) ? 1460 : 1440));
++                assert(plen > f->meta.gso_size);
++            }
++        }
++    }
++    assert(rx_got == rx_size);
++    assert(memcmp(got_rx, rx_data, rx_size) == 0);
++    assert(gso_frames >= 1);
++    /* Entire 64 KiB must be coalesced into a handful of GSO frames (not 45+ MSS frames). */
++    assert(total_rx_frames <= 8);
++    slirp_seq += (uint32_t)rx_size;
++
++    /* 4) Delayed ACK behavior: small 8-byte segment sets TF_DELACK and
++     * slirp_needs_fasttimo(); slirp_fasttimo() flushes ACK. */
++    clear_frames(&env);
++    uint8_t small[8] = "ping1234";
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, small, 8, false)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, small, 8, false);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++    guest_seq += 8;
++    assert(env.frame_count == 0);
++    assert(slirp_needs_fasttimo(env.slirp));
++
++    slirp_fasttimo(env.slirp);
++    assert(!slirp_needs_fasttimo(env.slirp));
++    assert(env.frame_count == 1);
++    const struct tcphdr *dack =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + ip_hdr_len);
++    assert(ntohl(dack->th_ack) == guest_seq);
++
++    /* Second small segment back-to-back promotes DELACK -> immediate ACK. */
++    clear_frames(&env);
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, small, 8, false)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, small, 8, false);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++    guest_seq += 8;
++    assert(env.frame_count == 0);
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, small, 8, false)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, small, 8, false);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++    guest_seq += 8;
++    assert(env.frame_count == 1);
++
++    /* Bulk-sized tail segment (>= 512 bytes) ACKs immediately. */
++    clear_frames(&env);
++    uint8_t tail_buf[1296];
++    memset(tail_buf, 0x42, sizeof(tail_buf));
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, tail_buf,
++                           sizeof(tail_buf), false)
++        : build_tcp6_frame(pkt, 66000, sport, port, guest_seq, slirp_seq,
++                           TH_ACK | TH_PUSH, 4096, NULL, 0, tail_buf,
++                           sizeof(tail_buf), false);
++    slirp_input_offload(env.slirp, pkt, (int)flen, NULL);
++    guest_seq += sizeof(tail_buf);
++    assert(env.frame_count == 1);
++
++    g_free(got_rx);
++    g_free(rx_data);
++    g_free(got_tx);
++    g_free(tx_data);
++    g_free(pkt);
++    clear_frames(&env);
++    close(peer);
++    close(listener);
++    slirp_cleanup(env.slirp);
++    printf("PASS: IPv%d window scaling, TX TSO, RX GSO, partial csum and delack\n",
++           family == AF_INET ? 4 : 6);
++}
++
++static void test_no_wscale_and_malformed_options(void)
++{
++    TestEnv env;
++    init_env(&env, 0);
++
++    uint16_t port = 0;
++    int listener = listen_loopback(AF_INET, &port);
++    uint8_t pkt[256];
++
++    /* SYN without window-scale option plus truncated trailing option byte. */
++    uint8_t bad_opts[8] = {
++        TCPOPT_MAXSEG, TCPOLEN_MAXSEG, 0x05, 0xb4,
++        TCPOPT_NOP, TCPOPT_NOP, TCPOPT_NOP, TCPOPT_WINDOW,
++    };
++    size_t flen = build_tcp4_frame(pkt, sizeof(pkt), 42345, port, 5000, 0,
++                                   TH_SYN, 32768, bad_opts, sizeof(bad_opts),
++                                   NULL, 0, false);
++    slirp_input(env.slirp, pkt, (int)flen);
++
++    struct pollfd lpfd = { .fd = listener, .events = POLLIN };
++    assert(poll(&lpfd, 1, 5000) == 1);
++    int peer = accept(listener, NULL, NULL);
++    assert(peer >= 0);
++
++    for (int i = 0; i < 20 && env.frame_count == 0; i++) {
++        pump_slirp(&env, 50);
++    }
++    assert(env.frame_count == 1);
++    const struct tcphdr *synack =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + sizeof(struct ip));
++    size_t optlen = (synack->th_off << 2) - sizeof(struct tcphdr);
++    uint8_t dummy = 0;
++    /* Must NOT send WSCALE in SYN-ACK when peer did not offer it. */
++    assert(!find_wscale_option((const uint8_t *)(synack + 1), optlen, &dummy));
++
++    clear_frames(&env);
++    close(peer);
++    close(listener);
++    slirp_cleanup(env.slirp);
++    puts("PASS: peer without WSCALE and truncated TCP options handled safely");
++}
++
++static void test_hostfwd_wscale_and_oversized_ip6(void)
++{
++    TestEnv env;
++    init_env(&env, 0);
++
++    /* Hostfwd TCP listener -> active SYN sent to guest must advertise WSCALE. */
++    struct in_addr haddr = { .s_addr = htonl(INADDR_LOOPBACK) };
++    struct in_addr gaddr;
++    inet_pton(AF_INET, "10.0.2.15", &gaddr);
++
++    int probe = socket(AF_INET, SOCK_STREAM, 0);
++    assert(probe >= 0);
++    struct sockaddr_in sin = {
++        .sin_family = AF_INET,
++        .sin_addr = haddr,
++    };
++    socklen_t slen = sizeof(sin);
++    assert(bind(probe, (struct sockaddr *)&sin, slen) == 0);
++    assert(getsockname(probe, (struct sockaddr *)&sin, &slen) == 0);
++    int hport = ntohs(sin.sin_port);
++    close(probe);
++
++    assert(slirp_add_hostfwd(env.slirp, 0, haddr, hport, gaddr, 2222) == 0);
++
++    int client = socket(AF_INET, SOCK_STREAM, 0);
++    assert(client >= 0);
++    slirp_set_nonblock(client);
++    (void)connect(client, (struct sockaddr *)&sin, sizeof(sin));
++
++    for (int i = 0; i < 20 && env.frame_count == 0; i++) {
++        pump_slirp(&env, 50);
++    }
++    assert(env.frame_count == 1);
++    const struct tcphdr *syn =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + sizeof(struct ip));
++    assert((syn->th_flags & (TH_SYN | TH_ACK)) == TH_SYN);
++    uint8_t syn_scale = 0;
++    size_t optlen = (syn->th_off << 2) - sizeof(struct tcphdr);
++    assert(find_wscale_option((const uint8_t *)(syn + 1), optlen, &syn_scale));
++    assert(syn_scale >= 3);
++
++    /* Oversized IPv6 TCP packet WITHOUT SLIRP_PKT_GSO_TCPV6 must be rejected
++     * with ICMP6_TOOBIG, not accepted. */
++    clear_frames(&env);
++    uint8_t *big = g_malloc0(2200);
++    uint8_t dummy_payload[2000];
++    memset(dummy_payload, 0x5a, sizeof(dummy_payload));
++    size_t blen = build_tcp6_frame(big, 2200, 44444, 80, 1, 1, TH_ACK, 1024,
++                                   NULL, 0, dummy_payload, sizeof(dummy_payload),
++                                   false);
++    slirp_input(env.slirp, big, (int)blen);
++    assert(env.frame_count == 1);
++    const struct ip6 *err_ip6 = (const struct ip6 *)(env.frames[0].data + ETH_HLEN);
++    assert(err_ip6->ip_nh == IPPROTO_ICMPV6);
++
++    g_free(big);
++    clear_frames(&env);
++    close(client);
++    slirp_cleanup(env.slirp);
++
++    /* ARP reply must immediately flush queued hostfwd SYN without waiting for
++     * the next slirp_pollfds_poll() timer tick. */
++    init_env(&env, 0);
++    struct in_addr uncached_guest;
++    inet_pton(AF_INET, "10.0.2.25", &uncached_guest);
++    probe = socket(AF_INET, SOCK_STREAM, 0);
++    assert(probe >= 0);
++    memset(&sin, 0, sizeof(sin));
++    sin.sin_family = AF_INET;
++    sin.sin_addr = haddr;
++    slen = sizeof(sin);
++    assert(bind(probe, (struct sockaddr *)&sin, slen) == 0);
++    assert(getsockname(probe, (struct sockaddr *)&sin, &slen) == 0);
++    hport = ntohs(sin.sin_port);
++    close(probe);
++
++    assert(slirp_add_hostfwd(env.slirp, 0, haddr, hport, uncached_guest, 2223) == 0);
++    client = socket(AF_INET, SOCK_STREAM, 0);
++    assert(client >= 0);
++    slirp_set_nonblock(client);
++    (void)connect(client, (struct sockaddr *)&sin, sizeof(sin));
++    for (int i = 0; i < 20 && env.frame_count == 0; i++) {
++        pump_slirp(&env, 50);
++    }
++    /* First frame is an ARP request for 10.0.2.25; SYN is queued. */
++    assert(env.frame_count == 1);
++    assert(env.frames[0].data[12] == 0x08 && env.frames[0].data[13] == 0x06);
++    clear_frames(&env);
++
++    uint8_t arp_reply[ETH_HLEN + sizeof(struct slirp_arphdr)];
++    memset(arp_reply, 0, sizeof(arp_reply));
++    memcpy(arp_reply, HOST_MAC, 6);
++    memcpy(arp_reply + 6, GUEST_MAC, 6);
++    arp_reply[12] = 0x08;
++    arp_reply[13] = 0x06;
++    struct slirp_arphdr *ah = (struct slirp_arphdr *)(arp_reply + ETH_HLEN);
++    ah->ar_hrd = htons(1);
++    ah->ar_pro = htons(ETH_P_IP);
++    ah->ar_hln = ETH_ALEN;
++    ah->ar_pln = 4;
++    ah->ar_op = htons(ARPOP_REPLY);
++    memcpy(ah->ar_sha, GUEST_MAC, ETH_ALEN);
++    ah->ar_sip = uncached_guest.s_addr;
++    memcpy(ah->ar_tha, HOST_MAC, ETH_ALEN);
++    inet_pton(AF_INET, "10.0.2.2", &ah->ar_tip);
++    /* Delivering ARP reply alone must flush the queued SYN immediately. */
++    slirp_input(env.slirp, arp_reply, (int)sizeof(arp_reply));
++    assert(env.frame_count == 1);
++    assert(env.frames[0].data[12] == 0x08 && env.frames[0].data[13] == 0x00);
++
++    clear_frames(&env);
++    close(client);
++    slirp_cleanup(env.slirp);
++
++    /* Forwarded UDP to an unresolved guest IP must notify once so_queued
++     * exceeds 4 so a kqueue backend stops polling EVFILT_READ, and notify
++     * again once ARP resolves and drains the queue. */
++    init_env(&env, 0);
++    probe = socket(AF_INET, SOCK_DGRAM, 0);
++    assert(probe >= 0);
++    memset(&sin, 0, sizeof(sin));
++    sin.sin_family = AF_INET;
++    sin.sin_addr = haddr;
++    slen = sizeof(sin);
++    assert(bind(probe, (struct sockaddr *)&sin, slen) == 0);
++    assert(getsockname(probe, (struct sockaddr *)&sin, &slen) == 0);
++    hport = ntohs(sin.sin_port);
++    close(probe);
++
++    assert(slirp_add_hostfwd(env.slirp, 1, haddr, hport, uncached_guest, 5555) == 0);
++    int udp_sender = socket(AF_INET, SOCK_DGRAM, 0);
++    assert(udp_sender >= 0);
++    unsigned notifies_before = env.notify_count;
++    for (int i = 0; i < 5; i++) {
++        uint8_t msg[8] = { 'u', 'd', 'p', (uint8_t)i, 0, 0, 0, 0 };
++        assert(sendto(udp_sender, msg, sizeof(msg), 0,
++                      (struct sockaddr *)&sin, sizeof(sin)) == (ssize_t)sizeof(msg));
++        pump_slirp(&env, 20);
++    }
++    assert(env.notify_count > notifies_before);
++
++    /* Verify slirp_pollfds_fill_socket stops polling once so_queued > 4. */
++    PollCtx pctx;
++    uint32_t ptmo = 100;
++    memset(&pctx, 0, sizeof(pctx));
++    slirp_pollfds_fill_socket(env.slirp, &ptmo, add_poll_cb, &pctx);
++    assert(pctx.count == 0);
++
++    /* Resolving ARP drains the first queued batchq datagram immediately,
++     * drops so_queued from 5 to 4, notifies to resume polling, and subsequent
++     * polls deliver the remaining 4 datagrams. */
++    clear_frames(&env);
++    notifies_before = env.notify_count;
++    slirp_input(env.slirp, arp_reply, (int)sizeof(arp_reply));
++    assert(env.frame_count == 1);
++    assert(env.notify_count > notifies_before);
++    memset(&pctx, 0, sizeof(pctx));
++    slirp_pollfds_fill_socket(env.slirp, &ptmo, add_poll_cb, &pctx);
++    assert(pctx.count == 1);
++    for (int i = 0; i < 4; i++) {
++        pump_slirp(&env, 0);
++    }
++    assert(env.frame_count == 5);
++
++    clear_frames(&env);
++    close(udp_sender);
++    slirp_cleanup(env.slirp);
++    puts("PASS: hostfwd active SYN advertises WSCALE, ARP flushes queued SYN/UDP, UDP queue notifies at limit, and non-GSO oversized IPv6 is rejected");
++}
++
++static void test_iov_zero_copy_tx_rx(int family)
++{
++    TestEnv env;
++    uint32_t offloads = SLIRP_PKT_CSUM_PARTIAL |
++                        (family == AF_INET ? SLIRP_PKT_GSO_TCPV4
++                                           : SLIRP_PKT_GSO_TCPV6);
++    init_env(&env, offloads);
++    slirp_set_offload_iov(env.slirp, capture_packet_iov);
++
++    uint16_t port = 0;
++    int listener = listen_loopback(family, &port);
++    uint16_t sport = (family == AF_INET) ? 45123 : 45124;
++    size_t ip_hl = (family == AF_INET) ? sizeof(struct ip) : sizeof(struct ip6);
++
++    uint8_t syn_opts[8] = {
++        TCPOPT_MAXSEG, TCPOLEN_MAXSEG, 0x05, 0xb4,
++        TCPOPT_NOP, TCPOPT_WINDOW, TCPOLEN_WINDOW, 7,
++    };
++    uint8_t hdr_pkt[256];
++    uint32_t guest_seq = 500000;
++    size_t flen = (family == AF_INET)
++        ? build_tcp4_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq, 0,
++                           TH_SYN, 65535, syn_opts, sizeof(syn_opts),
++                           NULL, 0, false)
++        : build_tcp6_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq, 0,
++                           TH_SYN, 65535, syn_opts, sizeof(syn_opts),
++                           NULL, 0, false);
++    slirp_input(env.slirp, hdr_pkt, (int)flen);
++    guest_seq++;
++
++    struct pollfd lpfd = { .fd = listener, .events = POLLIN };
++    assert(poll(&lpfd, 1, 5000) == 1);
++    int peer = accept(listener, NULL, NULL);
++    assert(peer >= 0);
++
++    for (int i = 0; i < 20 && env.frame_count == 0; i++) {
++        pump_slirp(&env, 50);
++    }
++    assert(env.frame_count == 1);
++    const struct tcphdr *synack =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + ip_hl);
++    uint32_t host_seq = ntohl(synack->th_seq) + 1;
++    uint8_t slirp_rscale = 0;
++    size_t synack_optlen = (synack->th_off << 2) - sizeof(struct tcphdr);
++    assert(find_wscale_option((const uint8_t *)(synack + 1), synack_optlen,
++                              &slirp_rscale));
++    clear_frames(&env);
++
++    /* Complete 3-way handshake */
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                           host_seq, TH_ACK, 4096, NULL, 0, NULL, 0, false)
++        : build_tcp6_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                           host_seq, TH_ACK, 4096, NULL, 0, NULL, 0, false);
++    slirp_input(env.slirp, hdr_pkt, (int)flen);
++    clear_frames(&env);
++
++    /* Send 32 KiB via slirp_input_offload_iov split across 5 chunks with a
++     * 12-byte leading vnet header offset. */
++    const size_t tx_len = 32768;
++    uint8_t *tx_payload = g_malloc(tx_len);
++    for (size_t i = 0; i < tx_len; i++) {
++        tx_payload[i] = (uint8_t)((i * 73 + 17) & 0xff);
++    }
++    uint8_t *full_frame = g_malloc(12 + ETH_HLEN + ip_hl + sizeof(struct tcphdr) + tx_len);
++    memset(full_frame, 0xaa, 12);
++    size_t pkt_len = (family == AF_INET)
++        ? build_tcp4_frame(full_frame + 12,
++                           ETH_HLEN + ip_hl + sizeof(struct tcphdr) + tx_len,
++                           sport, port, guest_seq, host_seq, TH_ACK | TH_PUSH,
++                           4096, NULL, 0, tx_payload, tx_len, true)
++        : build_tcp6_frame(full_frame + 12,
++                           ETH_HLEN + ip_hl + sizeof(struct tcphdr) + tx_len,
++                           sport, port, guest_seq, host_seq, TH_ACK | TH_PUSH,
++                           4096, NULL, 0, tx_payload, tx_len, true);
++    SlirpIovec chunks[5] = {
++        { full_frame, 12 + 20 },
++        { full_frame + 12 + 20, 40 },
++        { full_frame + 12 + 60, 4096 },
++        { full_frame + 12 + 60 + 4096, 12288 },
++        { full_frame + 12 + 60 + 4096 + 12288, pkt_len - (60 + 4096 + 12288) },
++    };
++    SlirpPacketMeta tx_meta = {
++        .flags = SLIRP_PKT_CSUM_VALID |
++                 (family == AF_INET ? SLIRP_PKT_GSO_TCPV4 : SLIRP_PKT_GSO_TCPV6),
++        .gso_size = 1440,
++    };
++
++    /* Untrusted / malformed iov inputs must be rejected without advancing state */
++    SlirpIovec short_iov[2] = { chunks[0], chunks[1] };
++    slirp_input_offload_iov(env.slirp, short_iov, 2, 12, pkt_len, &tx_meta);
++    slirp_input_offload_iov(env.slirp, chunks, 5, SIZE_MAX - 10, pkt_len, &tx_meta);
++    SlirpIovec null_iov[1] = { { NULL, pkt_len + 12 } };
++    slirp_input_offload_iov(env.slirp, null_iov, 1, 12, pkt_len, &tx_meta);
++    assert(env.frame_count == 0);
++
++    if (family == AF_INET) {
++        /* Corrupt IPv4 header checksum must be rejected */
++        full_frame[12 + ETH_HLEN + 10] ^= 0xff;
++        slirp_input_offload_iov(env.slirp, chunks, 5, 12, pkt_len, &tx_meta);
++        assert(env.frame_count == 0);
++        full_frame[12 + ETH_HLEN + 10] ^= 0xff;
++
++        /* Data-bearing TTL=0 packet must fall back to ip_input and emit
++         * ICMP Time Exceeded rather than taking the fast path. */
++        uint8_t ttl0[128];
++        const uint8_t probe_data[16] = "ttl0-probe-data!";
++        size_t tlen0 = build_tcp4_frame(ttl0, sizeof(ttl0), sport, port,
++                                        guest_seq, host_seq, TH_ACK, 4096,
++                                        NULL, 0, probe_data, sizeof(probe_data),
++                                        true);
++        struct ip *ip0 = (struct ip *)(ttl0 + ETH_HLEN);
++        ip0->ip_ttl = 0;
++        ip0->ip_sum = 0;
++        ip0->ip_sum = htons(ones_complement((uint8_t *)ip0, sizeof(struct ip), 0));
++        SlirpIovec tiov0 = { ttl0, tlen0 };
++        SlirpPacketMeta tmeta0 = { .flags = SLIRP_PKT_CSUM_VALID };
++        slirp_input_offload_iov(env.slirp, &tiov0, 1, 0, tlen0, &tmeta0);
++        assert(env.frame_count == 1);
++        const struct ip *err_ip4 = (const struct ip *)(env.frames[0].data + ETH_HLEN);
++        assert(err_ip4->ip_p == IPPROTO_ICMP);
++        assert(env.frames[0].data[ETH_HLEN + sizeof(struct ip)] == ICMP_TIMXCEED);
++        clear_frames(&env);
++    } else {
++        /* Oversized IPv6 packet with CSUM_VALID but without GSO_TCPV6 must
++         * trigger ICMP6_TOOBIG instead of bypassing ip6_input. */
++        SlirpPacketMeta no_gso = { .flags = SLIRP_PKT_CSUM_VALID };
++        slirp_input_offload_iov(env.slirp, chunks, 5, 12, pkt_len, &no_gso);
++        assert(env.frame_count == 1);
++        const struct ip6 *err_ip6 =
++            (const struct ip6 *)(env.frames[0].data + ETH_HLEN);
++        assert(err_ip6->ip_nh == IPPROTO_ICMPV6);
++        clear_frames(&env);
++
++        /* Data-bearing hop-limit=0 packet must fall back to ip6_input and
++         * emit ICMPv6 Time Exceeded rather than taking the fast path. */
++        uint8_t hl0[160];
++        const uint8_t probe_data[16] = "hl0-probe-data!!";
++        size_t tlen0 = build_tcp6_frame(hl0, sizeof(hl0), sport, port,
++                                        guest_seq, host_seq, TH_ACK, 4096,
++                                        NULL, 0, probe_data, sizeof(probe_data),
++                                        true);
++        struct ip6 *ip6_0 = (struct ip6 *)(hl0 + ETH_HLEN);
++        ip6_0->ip_hl = 0;
++        SlirpIovec tiov0 = { hl0, tlen0 };
++        SlirpPacketMeta tmeta0 = { .flags = SLIRP_PKT_CSUM_VALID };
++        slirp_input_offload_iov(env.slirp, &tiov0, 1, 0, tlen0, &tmeta0);
++        assert(env.frame_count == 1);
++        const struct ip6 *icmp6_ip = (const struct ip6 *)(env.frames[0].data + ETH_HLEN);
++        assert(icmp6_ip->ip_nh == IPPROTO_ICMPV6);
++        assert(env.frames[0].data[ETH_HLEN + sizeof(struct ip6)] == ICMP6_TIMXCEED);
++        clear_frames(&env);
++    }
++
++    /* Now deliver the valid 32 KiB scatter-gather TSO frame */
++    slirp_input_offload_iov(env.slirp, chunks, 5, 12, pkt_len, &tx_meta);
++    guest_seq += (uint32_t)tx_len;
++    assert(env.frame_count >= 1);
++    const struct tcphdr *ack_th =
++        (const struct tcphdr *)(env.frames[0].data + ETH_HLEN + ip_hl);
++    assert(ntohl(ack_th->th_ack) == guest_seq);
++    /* Early ACK must account for tx_len in advertised rcv_wnd. */
++    uint32_t adv_win = (uint32_t)ntohs(ack_th->th_win) << slirp_rscale;
++    assert(adv_win <= TCP_RCVSPACE - tx_len + 1460);
++    if (family == AF_INET) {
++        assert(ones_complement(env.frames[0].data + ETH_HLEN,
++                               sizeof(struct ip), 0) == 0);
++    }
++    clear_frames(&env);
++
++    uint8_t *rx_check = g_malloc(tx_len);
++    size_t got = 0;
++    while (got < tx_len) {
++        ssize_t n = recv(peer, rx_check + got, tx_len - got, 0);
++        if (n > 0) {
++            got += (size_t)n;
++        } else {
++            pump_slirp(&env, 20);
++        }
++    }
++    assert(memcmp(rx_check, tx_payload, tx_len) == 0);
++
++    /* Stream 768 KiB from host peer to guest with lagged ACKs so so->so_snd
++     * does not reset to sb_data on every burst and wraps around the 512 KiB
++     * ring buffer, exercising 3-iovec direct_iov GSO frames. */
++    const size_t stream_len = 768 * 1024;
++    uint8_t *host_tx = g_malloc(stream_len);
++    for (size_t i = 0; i < stream_len; i++) {
++        host_tx[i] = (uint8_t)((i * 29 + 5) & 0xff);
++    }
++    uint8_t *guest_rx = g_malloc(stream_len);
++    size_t sent_peer = 0;
++    size_t recvd_guest = 0;
++    uint32_t acked_seq = host_seq;
++    slirp_set_nonblock(peer);
++
++    unsigned iters = 0;
++    while (recvd_guest < stream_len && iters < 2000) {
++        iters++;
++        if (sent_peer < stream_len) {
++            size_t want = MIN((size_t)40000, stream_len - sent_peer);
++            ssize_t n = send(peer, host_tx + sent_peer, want, 0);
++            if (n > 0) {
++                sent_peer += (size_t)n;
++            }
++        }
++        pump_slirp(&env, 20);
++        for (size_t f = 0; f < env.frame_count; f++) {
++            const CapturedFrame *cf = &env.frames[f];
++            verify_partial_csum_matches_full(cf, family);
++            const struct tcphdr *th =
++                (const struct tcphdr *)(cf->data + ETH_HLEN + ip_hl);
++            size_t th_len = (size_t)(th->th_off << 2);
++            size_t dlen = cf->len - ETH_HLEN - ip_hl - th_len;
++            if (dlen > 0) {
++                assert(ntohl(th->th_seq) == host_seq);
++                assert(recvd_guest + dlen <= stream_len);
++                memcpy(guest_rx + recvd_guest,
++                       cf->data + ETH_HLEN + ip_hl + th_len, dlen);
++                recvd_guest += dlen;
++                host_seq += (uint32_t)dlen;
++            }
++        }
++        clear_frames(&env);
++
++        /* Hold back 1000 bytes un-ACKed until the end so sb_rptr advances
++         * across the end of sb_data and wraps around. */
++        uint32_t target_ack = (recvd_guest < stream_len &&
++                               (uint32_t)(host_seq - acked_seq) > 1000)
++                              ? (host_seq - 1000) : host_seq;
++        if (target_ack != acked_seq) {
++            acked_seq = target_ack;
++            flen = (family == AF_INET)
++                ? build_tcp4_frame(hdr_pkt, sizeof(hdr_pkt), sport, port,
++                                   guest_seq, acked_seq, TH_ACK, 4096, NULL, 0,
++                                   NULL, 0, true)
++                : build_tcp6_frame(hdr_pkt, sizeof(hdr_pkt), sport, port,
++                                   guest_seq, acked_seq, TH_ACK, 4096, NULL, 0,
++                                   NULL, 0, true);
++            SlirpIovec ack_iov = { hdr_pkt, flen };
++            SlirpPacketMeta ack_meta = { .flags = SLIRP_PKT_CSUM_VALID };
++            slirp_input_offload_iov(env.slirp, &ack_iov, 1, 0, flen, &ack_meta);
++        }
++    }
++    assert(recvd_guest == stream_len);
++    assert(memcmp(guest_rx, host_tx, stream_len) == 0);
++    assert(env.iov_tx_count > 0);
++    assert(env.iov_multi_count > 0);
++
++    /* Verify fast-path advancing ACK resets t_dupacks: send 4 KiB from peer,
++     * send 2 dupACKs, advance by 2 KiB via fast-path iov ACK, then send 2 more
++     * dupACKs — must NOT trigger premature fast retransmit (threshold is 3). */
++    uint8_t dup_buf[4096];
++    memset(dup_buf, 0x42, sizeof(dup_buf));
++    assert(send(peer, dup_buf, sizeof(dup_buf), 0) == (ssize_t)sizeof(dup_buf));
++    uint32_t before_dup_seq = host_seq;
++    for (int i = 0; i < 10 && host_seq < before_dup_seq + sizeof(dup_buf); i++) {
++        pump_slirp(&env, 20);
++        for (size_t f = 0; f < env.frame_count; f++) {
++            const struct tcphdr *th =
++                (const struct tcphdr *)(env.frames[f].data + ETH_HLEN + ip_hl);
++            size_t th_len = (size_t)(th->th_off << 2);
++            size_t dlen = env.frames[f].len - ETH_HLEN - ip_hl - th_len;
++            host_seq += (uint32_t)dlen;
++        }
++        clear_frames(&env);
++    }
++    assert(host_seq == before_dup_seq + sizeof(dup_buf));
++
++    for (int d = 0; d < 2; d++) {
++        flen = (family == AF_INET)
++            ? build_tcp4_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                               before_dup_seq, TH_ACK, 4096, NULL, 0, NULL, 0, false)
++            : build_tcp6_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                               before_dup_seq, TH_ACK, 4096, NULL, 0, NULL, 0, false);
++        slirp_input(env.slirp, hdr_pkt, (int)flen);
++    }
++    clear_frames(&env);
++    /* Advance by 2048 via fast-path iov ACK (must clear t_dupacks). */
++    uint32_t mid_ack = before_dup_seq + 2048;
++    flen = (family == AF_INET)
++        ? build_tcp4_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                           mid_ack, TH_ACK, 4096, NULL, 0, NULL, 0, true)
++        : build_tcp6_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                           mid_ack, TH_ACK, 4096, NULL, 0, NULL, 0, true);
++    SlirpIovec mid_iov = { hdr_pkt, flen };
++    SlirpPacketMeta mid_meta = { .flags = SLIRP_PKT_CSUM_VALID };
++    slirp_input_offload_iov(env.slirp, &mid_iov, 1, 0, flen, &mid_meta);
++    clear_frames(&env);
++    /* 2 more dupACKs at mid_ack must NOT trigger fast retransmit. */
++    for (int d = 0; d < 2; d++) {
++        flen = (family == AF_INET)
++            ? build_tcp4_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                               mid_ack, TH_ACK, 4096, NULL, 0, NULL, 0, false)
++            : build_tcp6_frame(hdr_pkt, sizeof(hdr_pkt), sport, port, guest_seq,
++                               mid_ack, TH_ACK, 4096, NULL, 0, NULL, 0, false);
++        slirp_input(env.slirp, hdr_pkt, (int)flen);
++    }
++    assert(env.frame_count == 0);
++
++    g_free(guest_rx);
++    g_free(host_tx);
++    g_free(rx_check);
++    g_free(full_frame);
++    g_free(tx_payload);
++    clear_frames(&env);
++    close(peer);
++    close(listener);
++    slirp_cleanup(env.slirp);
++    printf("PASS: IPv%d zero-copy iov TX/RX, ring wrap, IPv4 hdr csum and bounds checks (iov_tx=%u multi=%u)\n",
++           family == AF_INET ? 4 : 6, env.iov_tx_count, env.iov_multi_count);
++}
++
++int main(void)
++{
++    alarm(25);
++    test_tso_gso_and_wscale(AF_INET);
++    test_tso_gso_and_wscale(AF_INET6);
++    test_iov_zero_copy_tx_rx(AF_INET);
++    test_iov_zero_copy_tx_rx(AF_INET6);
++    test_no_wscale_and_malformed_options();
++    test_hostfwd_wscale_and_oversized_ip6();
++    return 0;
++}
