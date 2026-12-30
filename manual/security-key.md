@@ -28,7 +28,7 @@ Omarchy acquires the physical FIDO interface when a Linux program writes a FIDO 
 
 When the Mac sleeps, the bridge attempts a bounded release of any active guest lease before sleep, pauses new acquisitions until wake, and resumes on demand after wake.
 
-Note: On-demand sharing and fast hotplug require guest package `0.1.0-59` or newer; older protocol-2 guest packages (`0.1.0-51`–`0.1.0-58`) still work with this app, but hold the key for the whole session until released and may take up to 30 seconds to detect a newly plugged key.
+Note: On-demand sharing and fast hotplug require guest package `0.1.0-63` or newer; older protocol-2 guest packages (`0.1.0-51`–`0.1.0-62`) still work with this app, but hold the key for the whole session until released and may take up to 30 seconds to detect a newly plugged key.
 
 ## Command-line override
 
@@ -44,4 +44,4 @@ When `OMARCHY_QEMU_GPU_FIDO_DEVICE` is set in the environment, it overrides the 
 
 ## Compatibility
 
-Security key forwarding uses protocol 2 (`dev.tryomarchy.fido.v2`), introduced in guest package `0.1.0-51`, with on-demand leasing added in `0.1.0-59`. The app offers its bundled package at boot as usual, and newer and older versions of the app and package remain interoperable. See [FIDO bridge design](../docs/fido.md) for protocol details and hardware notes.
+Security key forwarding uses protocol 2 (`dev.tryomarchy.fido.v2`), introduced in guest package `0.1.0-51`, with on-demand leasing added in `0.1.0-63`. The app offers its bundled package at boot as usual, and newer and older versions of the app and package remain interoperable. See [FIDO bridge design](../docs/fido.md) for protocol details and hardware notes.

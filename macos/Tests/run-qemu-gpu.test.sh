@@ -778,9 +778,6 @@ grep -q '^  echo "run-qemu-gpu: \$\*" >&2$' "$resources/scripts/run-qemu-gpu.sh"
 qemu_ran && fail "QEMU was started outside the real-launch case"
 
 # --- live session monitoring uses kqueue instead of polling ps ------------------------------
-real_helper="$macos_dir/.build/debug/omarchy-vm-helper"
-[[ -x $real_helper ]] || fail "native helper missing at $real_helper; build with swift build first"
-
 live_root="$test_root/live-session"
 live_app="$live_root/Try Omarchy.app"
 live_res="$live_app/Contents/Resources"

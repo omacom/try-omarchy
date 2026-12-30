@@ -408,11 +408,11 @@ class FIDOSetup(unittest.TestCase):
             marker = runtime / "fido-unit-present"
             (root / "systemctl").write_text(
                 "#!/bin/bash\nprintf \"%s\\n\" \"$*\" >>\"$FIDO_TEST_CALLS\"\n"
-                "if [[ $1 == preset ]]; then\n"
+                "if [[ $1 == preset && $* == *omarchy-native-fido-bridge.service* ]]; then\n"
                 "  [[ $(cat \"$FIDO_TEST_STATE_FILE\") == masked ]] || echo enabled >\"$FIDO_TEST_STATE_FILE\"\n"
                 "elif [[ ($1 == restart || $1 == try-restart) && $* == *omarchy-native-fido-bridge.service* ]]; then cp \"$FIDO_TEST_INSTALLED_HELPER\" \"$FIDO_TEST_RUNNING_HELPER\";\n"
                 "elif [[ $1 == stop && $* == *omarchy-native-fido-bridge.service* ]]; then : >\"$FIDO_TEST_RUNNING_HELPER\";\n"
-                "elif [[ $1 == is-enabled ]]; then cat \"$FIDO_TEST_STATE_FILE\";\n"
+                "elif [[ $1 == is-enabled && $* == *omarchy-native-fido-bridge.service* ]]; then cat \"$FIDO_TEST_STATE_FILE\";\n"
                 "elif [[ $1 == --global && $2 == is-enabled ]]; then echo disabled; fi\nexit 0\n")
             (root / "vercmp").write_text(
                 "#!/bin/bash\na=${1##*-}; b=${2##*-}\n"
@@ -428,7 +428,7 @@ class FIDOSetup(unittest.TestCase):
                    "FIDO_TEST_CALLS": str(calls), "FIDO_TEST_STATE_FILE": str(state_file),
                    "FIDO_TEST_INSTALLED_HELPER": str(installed_helper),
                    "FIDO_TEST_RUNNING_HELPER": str(running_helper)}
-            upgrades = ([(59, old) for old in (30, 49, 50, 51, 58)] + [(60, 59)])
+            upgrades = ([(63, old) for old in (30, 49, 50, 51, 58, 62)] + [(62, 61), (64, 63)])
             for new_release, old_release in upgrades:
                 new, old = f"0.1.0-{new_release}", f"0.1.0-{old_release}"
                 for present in (False, True):
@@ -465,7 +465,7 @@ class FIDOSetup(unittest.TestCase):
                                 else:
                                     expected.append("stop --no-block omarchy-native-fido-bridge.service")
                                     final_helper = ""
-                            elif old_release < 59:
+                            elif new_release >= 63 and old_release < 63:
                                 expected.append("is-enabled omarchy-native-fido-bridge.service")
                                 if final_state == "enabled":
                                     expected.append("try-restart --no-block omarchy-native-fido-bridge.service")
@@ -474,7 +474,7 @@ class FIDOSetup(unittest.TestCase):
                             self.assertEqual(running_helper.read_text(), final_helper)
                             self.assertEqual(fido_calls, expected)
                             operations = calls.read_text().splitlines()
-                            if old_release < 59:
+                            if old_release < 51 or (new_release >= 63 and old_release < 63):
                                 self.assertLess(operations.index("daemon-reload"),
                                                 operations.index(fido_calls[0]))
                             else:
