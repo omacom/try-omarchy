@@ -205,11 +205,7 @@ script invocations retain the 2048 MiB minimum and the 4 GiB host floor for
 allocations above the default. The optional `OMARCHY_QEMU_GPU_DISK_GIB` selects up to 8192 GiB of sparse
 capacity. New resource settings default to 64 GiB; existing saved preferences
 without a disk maximum retain their capacity. Use Defaults selects at least
-64 GiB and never reduces a larger existing disk. The launcher grows the disk
-file sparsely under the VM's lock and never shrinks it;
-`try-omarchy-grow-root.service` grows the root partition and btrfs to fill the
-disk at boot. Storage-only resets strip all three resource keys. Changes apply on the next launch without rebuilding
-or re-signing the app.
+64 GiB and never reduces a larger existing disk. The launcher grows the disk file sparsely under the VM's lock and never shrinks it; `try-omarchy-grow-root.service` grows the root partition and btrfs to fill the disk at boot. The root `virtio-blk-pci` device uses a dedicated `iothread` (`omarchy-blk-io`) with `poll-max-ns=32768`, four queues, and `qemu-darwin-blk-iothread.patch` so buffered regular-file writes (up to 4 MiB), flushes, and small reads (up to 64 KiB) run directly in that `iothread` on macOS. Storage-only resets strip all three resource keys. Changes apply on the next launch without rebuilding or re-signing the app.
 
 Port forwarding is one versioned generic mapping list. The editor's **Add SSH**
 action only inserts the ordinary TCP `2222 → 22` preset; users may edit it like

@@ -12,7 +12,7 @@ install running in the Mac app (see [the architecture](../../docs/architecture.m
 - SSH on demand;
 - `try-omarchy-import-previous`, which copies files and packages from a VM of
   an earlier direct-boot app version that the app attaches read-only;
-- root filesystem growth;
+- root filesystem growth and virtual-disk tuning (`99-try-omarchy-disk.conf` sorts after Omarchy's `99-omarchy-sysctl.conf` to set `vm.dirty_background_bytes = 8388608` system-wide and clear `vm.dirty_background_ratio`, overridable or maskable via `/etc/sysctl.d/99-try-omarchy-disk.conf` or a `zz-*.conf` drop-in; `try-omarchy-disk-tuning.service` converts single-device btrfs `DUP` metadata to `single` once—trading away Btrfs's second metadata copy for localized corruption recovery, restorable with `sudo btrfs balance start -mconvert=dup /`—and remounts unmodified bare `compress=zstd` mounts to `compress=zstd:1`, disableable by masking the unit);
 - removing the factory image build's boot entry once the VM has its own;
 - the Hyprland display and input profile for the VM, and the Mac's camera
   notch for Omarchy's bar ([camera notch](../../docs/camera-notch.md));

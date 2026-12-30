@@ -333,6 +333,21 @@ guest systemctl is-system-running --wait >/dev/null 2>&1 || true
 pass "second boot in $((SECONDS - boot_start)) s ($(guest systemctl is-system-running 2>/dev/null))"
 [[ $(guest "cat /home/$user/e2e-marker" 2>/dev/null) == "$share_token" ]] && pass "the user's files survive a shutdown" ||
   miss "the user's files did not survive the shutdown"
+if guest "runuser -u $user -- python3 -c '
+import os, sqlite3
+p = os.path.expanduser(\"~/.e2e-sqlite.db\")
+con = sqlite3.connect(p)
+assert con.execute(\"PRAGMA integrity_check\").fetchone()[0] == \"ok\"
+assert con.execute(\"SELECT sum(v) FROM t\").fetchone()[0] == 200 * 199 // 2 * 3
+con.close()
+for ext in (\"\", \"-wal\", \"-shm\"):
+    if os.path.exists(p + ext):
+        os.unlink(p + ext)
+'"; then
+  pass "the SQLite WAL database passes integrity check after shutdown"
+else
+  miss "the SQLite WAL database failed integrity check after shutdown"
+fi
 guest test -e /var/lib/omarchy/provisioning/pending && miss "first-boot setup is pending again" || pass "first-boot setup does not run again"
 hypr() { guest "ls /run/user/$uid/hypr/*/.socket.sock" >/dev/null 2>&1; }
 for _ in $(seq 1 90); do hypr && break; sleep 1; done

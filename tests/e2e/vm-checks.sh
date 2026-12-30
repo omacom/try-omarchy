@@ -117,3 +117,72 @@ if [[ -n $share_token ]]; then
   link=$(find "/home/$user" -maxdepth 1 -type l -lname '/mnt/mac*' 2>/dev/null | head -1)
   [[ -n $link ]] && ok "the home folder links the share (${link##*/})" || bad "no link to /mnt/mac in the home folder"
 fi
+
+# --- guest disk tuning -----------------------------------------------------------------
+active_state=""
+sub_state=""
+tune_result=""
+exit_ts=0
+for _ in $(seq 1 60); do
+  active_state="" sub_state="" tune_result="" exit_ts=0
+  while IFS='=' read -r prop val; do
+    case "$prop" in
+      ActiveState) active_state=$val ;;
+      SubState) sub_state=$val ;;
+      Result) tune_result=$val ;;
+      ExecMainExitTimestampMonotonic) exit_ts=$val ;;
+    esac
+  done < <(systemctl show -p ActiveState -p SubState -p Result -p ExecMainExitTimestampMonotonic try-omarchy-disk-tuning.service 2>/dev/null || true)
+  if [[ $active_state == failed ]] ||
+     { [[ $active_state == inactive && $sub_state == dead && $tune_result == success && $exit_ts =~ ^[1-9][0-9]*$ ]]; }; then
+    break
+  fi
+  sleep 0.5
+done
+if [[ $active_state == inactive && $sub_state == dead && $tune_result == success && $exit_ts =~ ^[1-9][0-9]*$ ]] && [[ -e /var/lib/try-omarchy/btrfs-metadata-single-applied ]]; then
+  ok "try-omarchy-disk-tuning.service completed cleanly"
+else
+  bad "try-omarchy-disk-tuning.service did not complete cleanly ($active_state/$sub_state/$tune_result/$exit_ts)"
+fi
+if [[ $(cat /proc/sys/vm/dirty_background_bytes 2>/dev/null) == 8388608 ]]; then
+  ok "guest disk writeback threshold is set to 8 MiB"
+else
+  bad "guest disk writeback threshold is $(cat /proc/sys/vm/dirty_background_bytes 2>/dev/null || echo missing)"
+fi
+btrfs_df=$(btrfs filesystem df / 2>/dev/null || true)
+if grep -Eq '^Metadata,[[:space:]]+single:' <<<"$btrfs_df" &&
+   grep -Eq '^System,[[:space:]]+single:' <<<"$btrfs_df" &&
+   ! grep -Eq '^(Metadata|System),[[:space:]]+DUP:' <<<"$btrfs_df"; then
+  ok "root btrfs metadata and system chunks use single profile only"
+else
+  bad "root btrfs metadata or system chunks still include DUP or lack single"
+fi
+root_opts=$(findmnt -no OPTIONS / 2>/dev/null || true)
+if [[ ,$root_opts, == *,compress=zstd:1,* ]]; then
+  ok "root btrfs uses compress=zstd:1"
+else
+  bad "root btrfs mount options lack compress=zstd:1 ($root_opts)"
+fi
+if [[ $(findmnt -no FSTYPE -T "/home/$user" 2>/dev/null) == btrfs ]] && as_user python3 -c '
+import os, sqlite3
+p = os.path.expanduser("~/.e2e-sqlite.db")
+for ext in ("", "-wal", "-shm"):
+    if os.path.exists(p + ext):
+        os.unlink(p + ext)
+con = sqlite3.connect(p)
+mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+assert mode.lower() == "wal", mode
+con.execute("PRAGMA synchronous=FULL")
+con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+con.executemany("INSERT INTO t VALUES (?, ?)", [(i, i * 3) for i in range(200)])
+con.commit()
+con.close()
+con2 = sqlite3.connect(p)
+assert con2.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+assert con2.execute("SELECT sum(v) FROM t").fetchone()[0] == 200 * 199 // 2 * 3
+con2.close()
+'; then
+  ok "SQLite WAL commits pass reopen integrity check on btrfs home"
+else
+  bad "SQLite WAL commit check failed on btrfs home"
+fi

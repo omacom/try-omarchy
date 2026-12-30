@@ -1,0 +1,11 @@
+[Unit]
+Description=Tune the root btrfs filesystem for virtual disk performance
+ConditionVirtualization=vm
+After=local-fs.target try-omarchy-grow-root.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/try-omarchy/tune-disk
+
+[Install]
+WantedBy=multi-user.target

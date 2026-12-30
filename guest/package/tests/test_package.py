@@ -3206,5 +3206,286 @@ class ImportPrevious(unittest.TestCase):
             self.assertNotIn(name, result.stdout)
 
 
+class DiskTuning(unittest.TestCase):
+    """tune-disk converts single-disk DUP metadata once and tunes bare factory zstd."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.tmp / "log"
+        self.fstab = self.tmp / "fstab"
+        self.stamp = self.tmp / "state/btrfs-metadata-single-applied"
+
+    def write_tool(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+
+    def run_tune(self, *, fstype="btrfs", root_source="/dev/vda2[/@]", root_uuid="abc",
+                 mount_opts="rw,noatime,compress=zstd:3,subvol=/@",
+                 btrfs_df="Data, single: total=12.00GiB, used=8.00GiB\nSystem, DUP: total=32.00MiB, used=16.00KiB\nMetadata, DUP: total=512.00MiB, used=240.00MiB\n",
+                 post_df=None,
+                 dev_count=1, show_rc=0,
+                 balance_status="No balance found on '/'\n", balance_status_rc=0,
+                 unalloc_bytes=2 * 1024 * 1024 * 1024, usage_rc=0,
+                 fstab_text="UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=abc /home btrfs rw,noatime,compress=zstd,subvol=/@home 0 0\n",
+                 balance_rc=0, mount_rc=0, stamp_exists=False, stamp_path=None,
+                 blkid_map=None):
+        self.log.write_text("")
+        self.fstab.write_text(fstab_text)
+        stamp = stamp_path if stamp_path is not None else self.stamp
+        if stamp.exists() and not stamp.is_dir():
+            stamp.unlink()
+        if stamp_exists:
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text("")
+        df_state = self.tmp / "df_calls"
+        df_state.write_text("0")
+        post_df_text = post_df if post_df is not None else (
+            "Data, single: total=12.00GiB, used=8.00GiB\n"
+            "System, single: total=32.00MiB, used=16.00KiB\n"
+            "Metadata, single: total=512.00MiB, used=240.00MiB\n"
+        )
+        show_lines = "\n".join(f"\tdevid    {i} size 62.00GiB used 12.00GiB path /dev/vda2"
+                               for i in range(1, dev_count + 1))
+        self.write_tool("findmnt", f'''
+case "$2" in
+  FSTYPE) echo "{fstype}" ;;
+  OPTIONS) echo "{mount_opts}" ;;
+  SOURCE) echo "{root_source}" ;;
+  UUID) echo "{root_uuid}" ;;
+esac
+''')
+        blkid_cases = "\n".join(
+            f'  {spec!r}) printf "%s\\n" {dev!r}; exit 0 ;;'
+            for spec, dev in (blkid_map or {}).items()
+        )
+        self.write_tool("blkid", f'''
+if [[ $1 == -t && $3 == -o && $4 == device ]]; then
+  case "$2" in
+{blkid_cases}
+  esac
+fi
+exit 1
+''')
+        self.write_tool("btrfs", f'''
+case "$1 $2" in
+  "filesystem df")
+    n=$(cat "{df_state}")
+    echo $((n + 1)) >"{df_state}"
+    if ((n == 0)); then
+      cat <<'EOF'
+{btrfs_df}EOF
+    else
+      cat <<'EOF'
+{post_df_text}EOF
+    fi
+    ;;
+  "filesystem show")
+    cat <<'EOF'
+Label: 'omarchy'  uuid: abc
+{show_lines}
+EOF
+    exit {show_rc}
+    ;;
+  "balance status")
+    printf '%s' '{balance_status}'
+    exit {balance_status_rc}
+    ;;
+  "device usage")
+    cat <<'EOF'
+/dev/vda2, ID: 1
+   Device size:           66571993088
+   Device slack:                    0
+   Data,single:           12884901888
+   Metadata,DUP:           1073741824
+   System,DUP:               67108864
+   Unallocated:           {unalloc_bytes}
+EOF
+    exit {usage_rc}
+    ;;
+  "balance start")
+    printf "btrfs %s\\n" "$*" >>"$TEST_LOG"
+    exit {balance_rc}
+    ;;
+esac
+''')
+        self.write_tool("mount", f'printf "mount %s\\n" "$*" >>"$TEST_LOG"\nexit {mount_rc}')
+        env = {
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "TEST_LOG": str(self.log),
+            "TRY_OMARCHY_FSTAB": str(self.fstab),
+            "TRY_OMARCHY_DISK_STAMP": str(stamp),
+        }
+        return run(LIB / "tune-disk", env=env)
+
+    def test_sysctl_drop_in_sets_writeback_threshold(self):
+        name = "99-try-omarchy-disk.conf"
+        self.assertGreater(name, "99-omarchy-sysctl.conf")
+        conf = (FILES / "usr/lib/sysctl.d" / name).read_text()
+        self.assertEqual(conf.strip(), "vm.dirty_background_bytes = 8388608")
+
+    def test_converts_dup_metadata_once_and_remounts_with_live_source(self):
+        result = self.run_tune()
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(self.stamp.exists())
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "btrfs balance start -mprofiles=dup,convert=single,soft -sprofiles=dup,convert=single,soft -f /",
+            "mount -o remount,compress=zstd:1,noatime /dev/vda2 /",
+        ])
+
+    def test_remount_preserves_live_vfs_restrictions(self):
+        single_df = "Data, single: total=12.00GiB\nSystem, single: total=32.00MiB\nMetadata, single: total=512.00MiB\n"
+        self.run_tune(
+            btrfs_df=single_df,
+            mount_opts="rw,nosuid,nodev,noexec,nosymfollow,noatime,compress=zstd:3,subvol=/@",
+        )
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "mount -o remount,compress=zstd:1,nosuid,nodev,noexec,nosymfollow,noatime /dev/vda2 /",
+        ])
+
+    def test_stamp_preserves_admin_restored_dup_on_later_boots(self):
+        result = self.run_tune(stamp_exists=True, mount_opts="rw,noatime,compress=zstd:1,subvol=/@")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_noop_and_stamps_when_already_single_and_zstd1(self):
+        self.run_tune(
+            mount_opts="rw,noatime,compress=zstd:1,subvol=/@",
+            btrfs_df="Data, single: total=12.00GiB\nSystem, single: total=32.00MiB\nMetadata, single: total=512.00MiB\n",
+        )
+        self.assertTrue(self.stamp.exists())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_does_not_stamp_on_unrecognized_btrfs_df_output(self):
+        self.run_tune(
+            mount_opts="rw,noatime,compress=zstd:1,subvol=/@",
+            btrfs_df="Data, single: total=12.00GiB\n",
+        )
+        self.assertFalse(self.stamp.exists())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_skips_readonly_and_non_btrfs_roots(self):
+        self.run_tune(mount_opts="ro,noatime,compress=zstd:3,subvol=/@factory")
+        self.assertFalse(self.stamp.exists())
+        self.assertEqual(self.log.read_text(), "")
+        self.run_tune(fstype="ext4", mount_opts="rw,noatime")
+        self.assertFalse(self.stamp.exists())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_skips_balance_on_low_unallocated_multidevice_or_active_balance(self):
+        for kwargs in (
+            {"unalloc_bytes": 256 * 1024 * 1024},
+            {"usage_rc": 1},
+            {"dev_count": 2},
+            {"show_rc": 1},
+            {"balance_status": "Balance on '/' is running\n", "balance_status_rc": 1},
+            {"balance_status": "Balance on '/' is paused\n", "balance_status_rc": 2},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.run_tune(**kwargs)
+                self.assertFalse(self.stamp.exists())
+                self.assertEqual(self.log.read_text().splitlines(), [
+                    "mount -o remount,compress=zstd:1,noatime /dev/vda2 /",
+                ])
+
+    def test_incomplete_balance_does_not_write_stamp(self):
+        dup_df = "Data, single: total=12.00GiB\nSystem, single: total=32.00MiB\nMetadata, DUP: total=512.00MiB\n"
+        result = self.run_tune(post_df=dup_df)
+        self.assertFalse(self.stamp.exists())
+        self.assertIn("did not reach single-only profile", result.stderr)
+
+    def test_respects_explicit_conflicting_or_ambiguous_fstab_choices(self):
+        single_df = "Data, single: total=12.00GiB\nSystem, single: total=32.00MiB\nMetadata, single: total=512.00MiB\n"
+        cases = (
+            ("explicit zstd:3", "UUID=abc / btrfs rw,noatime,compress=zstd:3,subvol=/@ 0 0\n"),
+            ("explicit no", "UUID=abc / btrfs rw,noatime,compress=no,subvol=/@ 0 0\n"),
+            ("explicit lzo", "UUID=abc / btrfs rw,noatime,compress=lzo,subvol=/@ 0 0\n"),
+            ("compress-force", "UUID=abc / btrfs rw,noatime,compress-force=zstd,subvol=/@ 0 0\n"),
+            ("no compress", "UUID=abc / btrfs rw,noatime,subvol=/@ 0 0\n"),
+            ("duplicate directives", "UUID=abc / btrfs rw,noatime,compress=zstd,compress=zstd:3,subvol=/@ 0 0\n"),
+            ("multiple roots", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=def / btrfs rw,compress=zstd:3,subvol=/@alt 0 0\n"),
+            ("missing subvol", "UUID=abc / btrfs rw,noatime,compress=zstd 0 0\n"),
+            ("mismatched subvol", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@custom 0 0\n"),
+            ("mismatched root device", "UUID=other / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\n"),
+            ("home overrides compression via UUID", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=abc /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n"),
+            ("unterminated home override", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=abc /home btrfs rw,noatime,compress=zstd:3,subvol=/@home 0 0"),
+            ("home overrides compression via device path", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\n/dev/vda2 /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n"),
+            ("home overrides compression via unresolvable LABEL", "UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nLABEL=unknown /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n"),
+        )
+        for label, fstab_text in cases:
+            with self.subTest(label=label):
+                self.run_tune(btrfs_df=single_df, fstab_text=fstab_text)
+                self.assertEqual(self.log.read_text(), "")
+
+    def test_detects_device_aliases_and_allows_separate_btrfs_disks(self):
+        single_df = "Data, single: total=12.00GiB\nSystem, single: total=32.00MiB\nMetadata, single: total=512.00MiB\n"
+        dev_dir = self.tmp / "dev"
+        dev_dir.mkdir()
+        real_dev = dev_dir / "vda2"
+        real_dev.write_text("")
+        alias_dev = dev_dir / "by-uuid-abc"
+        alias_dev.symlink_to(real_dev)
+
+        self.run_tune(
+            root_source=f"{real_dev}[/@]",
+            btrfs_df=single_df,
+            fstab_text=f"UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\n{alias_dev} /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n",
+        )
+        self.assertEqual(self.log.read_text(), "")
+
+        self.run_tune(
+            root_source=f"{real_dev}[/@]",
+            btrfs_df=single_df,
+            blkid_map={"PARTUUID=root-part": str(alias_dev)},
+            fstab_text="UUID=abc / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nPARTUUID=root-part /home btrfs rw,noatime,compress=no,subvol=/@home 0 0\n",
+        )
+        self.assertEqual(self.log.read_text(), "")
+
+        self.run_tune(
+            root_source=f"{real_dev}[/@]",
+            btrfs_df=single_df,
+            fstab_text=f"{alias_dev} / btrfs rw,noatime,compress=zstd,subvol=/@ 0 0\nUUID=other /mnt/usb btrfs rw,noatime,compress=no,subvol=/@usb 0 0\n/dev/vdb1 /mnt/data btrfs rw,noatime,compress=zstd:3,subvol=/@data 0 0\n",
+        )
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"mount -o remount,compress=zstd:1,noatime {real_dev} /",
+        ])
+
+    def test_logs_warning_and_exits_zero_on_tool_failure(self):
+        result = self.run_tune(balance_rc=1, mount_rc=1)
+        self.assertFalse(self.stamp.exists())
+        self.assertIn("skipped btrfs single-metadata balance", result.stderr)
+        self.assertIn("skipped btrfs compress=zstd:1 remount", result.stderr)
+
+    def test_post_upgrade_enables_and_starts_disk_tuning_once(self):
+        self.write_tool("systemctl", '''
+printf "systemctl %s\\n" "$*" >>"$TEST_LOG"
+if [[ $1 == is-enabled && $2 == try-omarchy-disk-tuning.service ]]; then
+  echo "$DISK_STATE"
+fi
+''')
+        self.write_tool("vercmp", 'python3 -c \'import re, sys; a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3]); print((a > b) - (a < b))\' "$@"')
+        for old, state, expect_start in (("0.1.0-59", "enabled", True), ("0.1.0-59", "disabled", False), ("0.1.0-60", "enabled", False)):
+            with self.subTest(old=old, state=state):
+                self.log.write_text("")
+                subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-60 "$2"', "bash",
+                                str(PACKAGE / "try-omarchy.install"), old], check=True,
+                               capture_output=True, text=True, env={
+                                   **os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                                   "TEST_LOG": str(self.log), "DISK_STATE": state,
+                               })
+                lines = self.log.read_text().splitlines()
+                if old == "0.1.0-59":
+                    self.assertIn("systemctl preset try-omarchy-disk-tuning.service", lines)
+                    if expect_start:
+                        self.assertIn("systemctl start --no-block try-omarchy-disk-tuning.service", lines)
+                    else:
+                        self.assertNotIn("systemctl start --no-block try-omarchy-disk-tuning.service", lines)
+                else:
+                    self.assertNotIn("systemctl preset try-omarchy-disk-tuning.service", lines)
+
+
 if __name__ == "__main__":
     unittest.main()

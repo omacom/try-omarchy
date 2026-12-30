@@ -1,0 +1,217 @@
+#!/bin/bash
+
+set -euo pipefail
+
+fstab=${TRY_OMARCHY_FSTAB:-/etc/fstab}
+stamp=${TRY_OMARCHY_DISK_STAMP:-/var/lib/try-omarchy/btrfs-metadata-single-applied}
+
+command -v findmnt >/dev/null 2>&1 || exit 0
+command -v btrfs >/dev/null 2>&1 || exit 0
+
+[[ $(findmnt -no FSTYPE / 2>/dev/null || true) == btrfs ]] || exit 0
+root_opts=$(findmnt -no OPTIONS / 2>/dev/null || true)
+[[ ,$root_opts, == *,rw,* ]] || exit 0
+root_source=$(findmnt -no SOURCE / 2>/dev/null | sed 's/\[.*//' || true)
+root_source_canon=$root_source
+if [[ -n $root_source ]] && command -v readlink >/dev/null 2>&1; then
+  root_source_canon=$(readlink -f "$root_source" 2>/dev/null || printf '%s' "$root_source")
+fi
+root_uuid=$(findmnt -no UUID / 2>/dev/null || true)
+
+write_stamp() {
+  if ! mkdir -p "${stamp%/*}" || ! : >"$stamp"; then
+    echo "try-omarchy: could not record $stamp" >&2
+  fi
+}
+
+is_single_only() {
+  local df_out=$1
+  grep -Eq '^Metadata,[[:space:]]+single:' <<<"$df_out" &&
+    grep -Eq '^System,[[:space:]]+single:' <<<"$df_out" &&
+    ! grep -Eq '^(Metadata|System),[[:space:]]+DUP:' <<<"$df_out"
+}
+
+balance_metadata_to_single() {
+  local df_out show_out status_out status_rc usage_out dev_count unalloc_bytes
+  local -a balance_args=()
+
+  [[ ! -e $stamp ]] || return 0
+
+  df_out=$(btrfs filesystem df / 2>/dev/null) || return 0
+  if is_single_only "$df_out"; then
+    write_stamp
+    return 0
+  fi
+  if grep -Eq '^Metadata,[[:space:]]+DUP:' <<<"$df_out"; then
+    balance_args+=(-mprofiles=dup,convert=single,soft)
+  fi
+  if grep -Eq '^System,[[:space:]]+DUP:' <<<"$df_out"; then
+    balance_args+=(-sprofiles=dup,convert=single,soft)
+  fi
+  ((${#balance_args[@]} > 0)) || return 0
+
+  show_out=$(btrfs filesystem show / 2>/dev/null) || return 0
+  dev_count=$(grep -cE '^[[:space:]]*devid[[:space:]]+' <<<"$show_out" || true)
+  ((dev_count == 1)) || return 0
+
+  status_rc=0
+  status_out=$(btrfs balance status / 2>/dev/null) || status_rc=$?
+  if ((status_rc != 0)) || grep -Eiq 'running|paused' <<<"$status_out"; then
+    return 0
+  fi
+
+  usage_out=$(btrfs device usage -b / 2>/dev/null) || return 0
+  unalloc_bytes=$(awk '/^[[:space:]]*Unallocated:[[:space:]]*[0-9]+/ { print $2; exit }' <<<"$usage_out")
+  [[ $unalloc_bytes =~ ^[0-9]+$ ]] && ((unalloc_bytes >= 536870912)) || return 0
+
+  if ! btrfs balance start "${balance_args[@]}" -f / >/dev/null; then
+    echo "try-omarchy: skipped btrfs single-metadata balance" >&2
+    return 0
+  fi
+
+  df_out=$(btrfs filesystem df / 2>/dev/null) || return 0
+  if ! is_single_only "$df_out"; then
+    echo "try-omarchy: btrfs single-metadata balance did not reach single-only profile" >&2
+    return 0
+  fi
+  write_stamp
+}
+
+extract_subvol() {
+  local opts=$1 token subvol=""
+  local -a tokens=()
+  IFS=, read -ra tokens <<<"$opts"
+  for token in "${tokens[@]}"; do
+    if [[ $token == subvol=* ]]; then
+      subvol=${token#subvol=}
+      subvol=${subvol#/}
+    fi
+  done
+  printf '%s' "$subvol"
+}
+
+resolve_device() {
+  local spec=$1 dev=""
+  if [[ $spec == *=* ]]; then
+    if [[ -n $root_uuid && $spec == "UUID=$root_uuid" ]]; then
+      printf '%s' "$root_source_canon"
+      return 0
+    fi
+    if command -v blkid >/dev/null 2>&1; then
+      dev=$(blkid -t "$spec" -o device 2>/dev/null | head -n 1 || true)
+    fi
+  else
+    dev=$spec
+  fi
+  [[ -n $dev ]] || return 1
+  if command -v readlink >/dev/null 2>&1; then
+    dev=$(readlink -f "$dev" 2>/dev/null || printf '%s' "$dev")
+  fi
+  printf '%s' "$dev"
+}
+
+same_block_device() {
+  local a=$1 b=$2 a_rdev="" b_rdev=""
+  [[ $a == "$b" ]] && return 0
+  if [[ -b $a && -b $b ]] && command -v stat >/dev/null 2>&1; then
+    a_rdev=$(stat -Lc '%t:%T' "$a" 2>/dev/null || true)
+    b_rdev=$(stat -Lc '%t:%T' "$b" 2>/dev/null || true)
+    [[ -n $a_rdev && $a_rdev == "$b_rdev" ]] && return 0
+  fi
+  return 1
+}
+
+matches_root_device() {
+  local spec=$1 resolved=""
+  [[ $spec == "$root_source" || $spec == "$root_source_canon" ]] && return 0
+  [[ -n $root_uuid && $spec == "UUID=$root_uuid" ]] && return 0
+  resolved=$(resolve_device "$spec" || true)
+  [[ -n $resolved ]] && same_block_device "$resolved" "$root_source_canon"
+}
+
+maybe_root_device() {
+  local spec=$1 resolved=""
+  matches_root_device "$spec" && return 0
+  if [[ -n $root_uuid && $spec == UUID=* && $spec != "UUID=$root_uuid" ]]; then
+    return 1
+  fi
+  resolved=$(resolve_device "$spec" || true)
+  if [[ -z $resolved ]]; then
+    return 0
+  fi
+  same_block_device "$resolved" "$root_source_canon"
+}
+
+remount_fast_zstd() {
+  local root_count=0 root_dev="" root_fstab_opts=""
+  local dev mp fstype opts _rest token comp_count=0 comp_tok=""
+  local fstab_subvol live_subvol remount_opts="remount,compress=zstd:1"
+  local -a comp_entries=() tokens=()
+
+  [[ ,$root_opts, == *,compress=zstd:3,* ]] || return 0
+  [[ -n $root_source && -r $fstab ]] || return 0
+
+  while read -r dev mp fstype opts _rest || [[ -n $dev ]]; do
+    [[ -n $dev && $dev != \#* ]] || continue
+    if [[ $mp == / ]]; then
+      root_count=$((root_count + 1))
+      if [[ $fstype != btrfs ]]; then
+        return 0
+      fi
+      root_dev=$dev
+      root_fstab_opts=$opts
+    fi
+    if [[ $fstype == btrfs ]]; then
+      comp_entries+=("$dev"$'\t'"$opts")
+    fi
+  done <"$fstab"
+
+  ((root_count == 1)) || return 0
+  matches_root_device "$root_dev" || return 0
+
+  fstab_subvol=$(extract_subvol "$root_fstab_opts")
+  live_subvol=$(extract_subvol "$root_opts")
+  [[ -n $fstab_subvol && $fstab_subvol == "$live_subvol" ]] || return 0
+
+  IFS=, read -ra tokens <<<"$root_fstab_opts"
+  for token in "${tokens[@]}"; do
+    if [[ $token == compress=* || $token == compress-force=* ]]; then
+      comp_count=$((comp_count + 1))
+      comp_tok=$token
+    fi
+  done
+  ((comp_count == 1)) && [[ $comp_tok == compress=zstd ]] || return 0
+
+  local entry entry_dev entry_opts
+  for entry in "${comp_entries[@]}"; do
+    entry_dev=${entry%%$'\t'*}
+    entry_opts=${entry#*$'\t'}
+    if [[ $entry_dev != "$root_dev" ]] && ! maybe_root_device "$entry_dev"; then
+      continue
+    fi
+    tokens=()
+    IFS=, read -ra tokens <<<"$entry_opts"
+    for token in "${tokens[@]}"; do
+      if [[ $token == compress=* || $token == compress-force=* ]] && [[ $token != compress=zstd ]]; then
+        return 0
+      fi
+    done
+  done
+
+  tokens=()
+  IFS=, read -ra tokens <<<"$root_opts"
+  for token in "${tokens[@]}"; do
+    case "$token" in
+      noatime|nodiratime|relatime|strictatime|lazytime|nosuid|nodev|noexec|nosymfollow|sync|dirsync|mand)
+        remount_opts+=",$token"
+        ;;
+    esac
+  done
+
+  if ! mount -o "$remount_opts" "$root_source" /; then
+    echo "try-omarchy: skipped btrfs compress=zstd:1 remount" >&2
+  fi
+}
+
+balance_metadata_to_single
+remount_fast_zstd

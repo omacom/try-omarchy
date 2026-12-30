@@ -87,6 +87,7 @@ hda_no_catch_up_patch="$native_dir/patches/qemu-hda-no-catch-up.patch"
 audio_capture_thread_patch="$native_dir/patches/qemu-sdl-audio-capture-thread.patch"
 audio_playback_thread_patch="$native_dir/patches/qemu-sdl-audio-playback-thread.patch"
 main_loop_qos_patch="$native_dir/patches/qemu-darwin-main-loop-qos.patch"
+blk_iothread_patch="$native_dir/patches/qemu-darwin-blk-iothread.patch"
 slirp_patch="$native_dir/patches/libslirp-darwin-icmp-matching.patch"
 udp_patch="$native_dir/patches/libslirp-ipv4-udp-translation.patch"
 close_patch="$native_dir/patches/libslirp-darwin-async-close.patch"
@@ -163,6 +164,7 @@ release_key_patch_sha256=d82f09081a86a4cc653db64bc50be5554576b92c77ff22bccae5b95
 side_buttons_patch_sha256=fe80fd783c7a283895944a822828bb6cd570d3c2015d724eee032f4e728f025e
 fullscreen_launch_patch_sha256=22d30d47bca5d3dddf5c08ae084dfe552f390b70d90d9f65221e27ee84c9e4b2
 main_loop_qos_patch_sha256=a8e7dbdf602b9451123fe55a6a714c816dbcc5c94811d85dbbaedda473647e49
+blk_iothread_patch_sha256=cc95b3db627f0b975a19a844a2446e962e8e0f037c3c7c3e27d165020068609d
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
 slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289a0e
 close_patch_sha256=f9e456afb54f50dbc5dafe5d5215b4e5848b8fab70eacab1e1931f7de39951b1
@@ -328,6 +330,8 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing SDL audio playback-thread patch: $audio_playback_thread_patch"
 [[ -f $main_loop_qos_patch && ! -L $main_loop_qos_patch ]] || \
   die "missing Darwin main-loop QoS patch: $main_loop_qos_patch"
+[[ -f $blk_iothread_patch && ! -L $blk_iothread_patch ]] || \
+  die "missing Darwin block IOThread patch: $blk_iothread_patch"
 [[ -f $multi_display_patch && ! -L $multi_display_patch ]] || \
   die "missing Cocoa multi-display patch: $multi_display_patch"
 [[ -f $guest_layout_patch && ! -L $guest_layout_patch ]] || \
@@ -663,6 +667,8 @@ verify_file_sha "Try Omarchy SDL audio playback-thread patch" \
   "$audio_playback_thread_patch" "$audio_playback_thread_patch_sha256"
 verify_file_sha "Try Omarchy Darwin main-loop QoS patch" \
   "$main_loop_qos_patch" "$main_loop_qos_patch_sha256"
+verify_file_sha "Try Omarchy Darwin block IOThread patch" \
+  "$blk_iothread_patch" "$blk_iothread_patch_sha256"
 
 log "Applying the exact render, identity, display, immersive, pause-ownership, audio, folder, Darwin compatibility, memory reclaim, pinch, precise-scroll, ISO keyboard, USB exact-bus, minimum guest size, App Nap, audio pacing and threading, main-loop QoS, notch, Command-chord, touch-scroll, Korean Caps Lock, pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons, and full-screen launch patches"
 patch -d "$source_dir" -p1 -f -i "$texture_patch"
@@ -696,6 +702,7 @@ patch -d "$source_dir" -p1 -f -i "$usb_exact_bus_patch"
 patch -d "$source_dir" -p1 -f -i "$minimum_guest_size_patch"
 patch -d "$source_dir" -p1 -f -i "$no_app_nap_patch"
 patch -d "$source_dir" -p1 -f -i "$main_loop_qos_patch"
+patch -d "$source_dir" -p1 -f -i "$blk_iothread_patch"
 patch -d "$source_dir" -p1 -f -i "$notch_patch"
 patch -d "$source_dir" -p1 -f -i "$command_chord_patch"
 patch -d "$source_dir" -p1 -f -i "$touch_scroll_patch"
