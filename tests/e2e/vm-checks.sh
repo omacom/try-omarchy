@@ -112,7 +112,7 @@ fi
 if [[ -n $share_token ]]; then
   pkg_ver=$(pacman -Q try-omarchy 2>/dev/null | awk '{print $2}')
   expect_virtiofs=1
-  if [[ -n $pkg_ver ]] && command -v vercmp >/dev/null 2>&1 && [[ $(vercmp "$pkg_ver" 0.1.0-60) -lt 0 ]]; then
+  if [[ -n $pkg_ver ]] && command -v vercmp >/dev/null 2>&1 && [[ $(vercmp "$pkg_ver" 0.1.0-62) -lt 0 ]]; then
     expect_virtiofs=0
   fi
   share_fs=$(findmnt -n -o FSTYPE /mnt/mac 2>/dev/null || true)

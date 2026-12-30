@@ -3598,7 +3598,7 @@ class MacShareMountTests(unittest.TestCase):
             [f"-t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=readahead mac {self.mount_point}"],
         )
 
-    def _run_upgrade_hook(self, fstype, umount_ok, has_virtiofs, old_version="0.1.0-59", new_version="0.1.0-60", source="mac"):
+    def _run_upgrade_hook(self, fstype, umount_ok, has_virtiofs, old_version="0.1.0-61", new_version="0.1.0-62", source="mac"):
         calls = self.tmp / "upgrade.log"
         calls.write_text("")
         for name, body in (
