@@ -40,17 +40,21 @@ cp "$macos_dir/run-qemu-gpu.sh" "$macos_dir/qemu-port-forwarding.sh" "$macos_dir
   "$macos_dir/network-identity.py" "$resources/scripts/"
 chmod 755 "$resources/scripts/run-qemu-gpu.sh"
 
-cat >"$app/Contents/MacOS/omarchy-vm-helper" <<'SH'
+real_helper="$macos_dir/.build/debug/omarchy-vm-helper"
+[[ -x $real_helper ]] || fail "build the Swift helper before running run-qemu-gpu.test.sh"
+
+cat >"$app/Contents/MacOS/omarchy-vm-helper" <<SH
 #!/bin/bash
-case $1 in
-  --host-keyboard-geometry) echo "${FAKE_KEYBOARD-jis}" ;;
-  --host-caps-lock-input) printf '%s\n' "${FAKE_CAPS_LOCK_INPUT-}" ;;
-  --host-display-cutouts) printf '%s\n' "${FAKE_DISPLAY_CUTOUTS-3024x1964:64,2048x1330:44}" ;;
-  --host-display-layout) printf '%s\n' "${FAKE_DISPLAY_LAYOUT-Virtual-1:0x0}" ;;
-  --host-display-panel) printf '%s\n' "${FAKE_DISPLAY_PANEL-Virtual-1}" ;;
-  --host-display-pixels) printf '%s\n' "${FAKE_DISPLAY_PIXELS-3024x1964}" ;;
+case \$1 in
+  --host-keyboard-geometry) echo "\${FAKE_KEYBOARD-jis}" ;;
+  --host-caps-lock-input) printf '%s\n' "\${FAKE_CAPS_LOCK_INPUT-}" ;;
+  --host-display-cutouts) printf '%s\n' "\${FAKE_DISPLAY_CUTOUTS-3024x1964:64,2048x1330:44}" ;;
+  --host-display-layout) printf '%s\n' "\${FAKE_DISPLAY_LAYOUT-Virtual-1:0x0}" ;;
+  --host-display-panel) printf '%s\n' "\${FAKE_DISPLAY_PANEL-Virtual-1}" ;;
+  --host-display-pixels) printf '%s\n' "\${FAKE_DISPLAY_PIXELS-3024x1964}" ;;
   --host-timezone) echo America/Sao_Paulo ;;
   --sparsify) exit 0 ;;
+  --validate-fido-device) exec "$real_helper" "\$@" ;;
   *) exit 1 ;;
 esac
 SH
@@ -600,15 +604,70 @@ duplicate_ports=$(grep -oE 'bus=omarchy-serial[.]0,nr=[0-9]+' <<<"$output" | sor
 [[ -z $duplicate_ports ]] || fail "duplicate serial port assignment: $duplicate_ports"
 assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
 assert_contains "$output" "socket,id=omarchy-fido-bridge,path="
+assert_contains "$output" "tryomarchy.fido_fast_reacquire=1"
 assert_not_contains "$output" "usb-host"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+assert_contains "$output" "tryomarchy.fido_fast_reacquire=1"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x01100000)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,location=0x01100000,serial=31323334)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x0bda,productid=0x2838,hostbus=1,hostport=2)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+assert_contains "$output" "usb-host,bus=omarchy-usb.0,id=omarchy-usb-host,vendorid=0x0bda,productid=0x2838,hostbus=1,hostport=2"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x01100000
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050,productid=0x0120,hostbus=0x2,hostport=1)
+output=$(launch)
+assert_contains "$output" "nr=11,chardev=omarchy-fido-bridge,name=dev.tryomarchy.fido.v2"
+
+for conflicting_usb in \
+  'vendorid=0x1050,productid=0x0407,hostbus=1,hostport=1' \
+  'vendorid=010120,productid=02007' \
+  'vendorid=4176,productid=1031' \
+  'vendorid=0,productid=0x0407' \
+  'vendorid=0x1050,productid=0x0' \
+  'vendorid=0x0bda,vendorid=0x1050'; do
+  launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0407,serial=31323334
+    "OMARCHY_QEMU_GPU_USB_HOST=$conflicting_usb")
+  output=$(launch) && fail "conflicting USB filter ($conflicting_usb) was allowed with FIDO"
+  assert_contains "$output" "choose FIDO forwarding"
+done
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x01100000
+  OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050,productid=0x0120,hostbus=0x1,hostport=1)
+output=$(launch) && fail "equivalent hex hostbus conflict was allowed"
+assert_contains "$output" "choose FIDO forwarding"
+
+launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=vid=1050,pid=0120,location=0x08100000
+  OMARCHY_QEMU_GPU_USB_HOST=hostbus=010,hostport=1)
+output=$(launch) && fail "equivalent octal hostbus conflict was allowed"
+assert_contains "$output" "choose FIDO forwarding"
+
 launch_env=(OMARCHY_QEMU_GPU_FIDO_DEVICE=0x2a OMARCHY_QEMU_GPU_USB_HOST=vendorid=0x1050)
 output=$(launch) && fail "FIDO and whole-device capture were enabled together"
 assert_contains "$output" "choose FIDO forwarding"
-for selection in 0x0 42 '0x2a --anything' 0x10000000000000000; do
+for selection in 0x0 42 '0x2a --anything' 0x10000000000000000 \
+  vid=1050,pid=0407,serial=abc vid=1050,pid=0407,serial=00 vid=1050,pid=0407,serial=30303030 \
+  vid=1050,pid=0407,serial=6e6f6e65 vid=1050,pid=0407,serial=20313233 \
+  vid=1050,pid=0407,location=0x01000000 \
+  vid=1050,pid=0407,location=0x01100001 vid=105,pid=0407,serial=3132; do
   launch_env=("OMARCHY_QEMU_GPU_FIDO_DEVICE=$selection")
   output=$(launch) && fail "invalid FIDO selection was accepted"
   assert_contains "$output" "must be one ID"
 done
+! grep -q 'python3' "$resources/scripts/run-qemu-gpu.sh" ||
+  fail "run-qemu-gpu.sh must not depend on python3 at runtime"
 
 # --- shared folder --------------------------------------------------------------------
 mkdir -p "$test_root/My Work" "$test_root/Work, 2026"
@@ -719,9 +778,6 @@ grep -q '^  echo "run-qemu-gpu: \$\*" >&2$' "$resources/scripts/run-qemu-gpu.sh"
 qemu_ran && fail "QEMU was started outside the real-launch case"
 
 # --- live session monitoring uses kqueue instead of polling ps ------------------------------
-real_helper="$macos_dir/.build/debug/omarchy-vm-helper"
-[[ -x $real_helper ]] || fail "native helper missing at $real_helper; build with swift build first"
-
 live_root="$test_root/live-session"
 live_app="$live_root/Try Omarchy.app"
 live_res="$live_app/Contents/Resources"

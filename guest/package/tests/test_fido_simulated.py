@@ -144,12 +144,13 @@ class FIDOSimulatedRelay(unittest.TestCase):
     def test_wrong_direction_messages_never_inject_kernel_reports(self):
         cases = [(False, kind) for kind in (1, 4)] + [(True, kind) for kind in (1, 2, 4)]
         for ready, kind in cases:
-            reads = ([bridge.message(bridge.READY, NONCE)] if ready else [])
+            reads = [output_event(bytes(64))] + ([bridge.message(bridge.READY, NONCE)] if ready else [])
             reads.append(bridge.message(kind, NONCE if kind in (bridge.HELLO, bridge.READY) else bytes(64) if kind == bridge.REPORT else b""))
+            steps = iter([([11], [], [])] + [([10], [], [])] * (len(reads) - 1))
             with self.subTest(ready=ready, kind=kind), \
                     patch.object(bridge.os, "read", side_effect=reads), patch.object(bridge, "emit") as emit:
                 with self.assertRaises(ValueError):
-                    bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: ([10], [], []))
+                    bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
                 emit.assert_not_called()
         print(f"FIDO_SIM_CASES guest_wrong_directions={len(cases)}")
 
@@ -161,14 +162,15 @@ class FIDOSimulatedRelay(unittest.TestCase):
             wire = (bridge.message(bridge.READY, NONCE)
                     + b"".join(bridge.message(bridge.REPORT, report) for report in reports)
                     + bridge.message(bridge.PONG) + bridge.message(bridge.BYE))
-            chunks, offset = [], 0
+            chunks, offset = [output_event(bytes(64))], 0
             while offset < len(wire):
                 size = min(len(wire) - offset, generator.randrange(1, 34))
                 chunks.append(wire[offset:offset + size])
                 offset += size
+            steps = iter([([11], [], [])] + [([10], [], [])] * (len(chunks) - 1))
             with patch.object(bridge.os, "read", side_effect=chunks), patch.object(bridge, "emit") as emit:
                 with self.assertRaisesRegex(ConnectionError, "released"):
-                    bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: ([10], [], []))
+                    bridge.relay(10, 11, nonce=NONCE, clock=lambda: 0, wait=lambda *_: next(steps), reacquire_cooldown=0.0)
                 self.assertEqual(emit.call_args_list, [call(11, 12, struct.pack("<H", 64) + report)
                                                       for report in reports])
             forwarded += count

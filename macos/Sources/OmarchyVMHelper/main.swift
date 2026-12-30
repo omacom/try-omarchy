@@ -6,7 +6,7 @@ import TryOmarchyKitClient
 private var terminationSignalSources: [DispatchSourceSignal] = []
 
 private func usage() -> Never {
-    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --wait-for-session-event [--timeout-ms MS] [--network-dir DIR [--network-dir-id DEV:INO]] PID... | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID\n", stderr)
+    fputs("Usage: omarchy-vm-helper --run-qemu [--ephemeral | --reset-storage | --reset-storage-only] [GUEST_DIR] | --run-vm | --copy-vm SOURCE EMPTY_DESTINATION | --trash-vm SOURCE CONFIRMED_IDENTITY | --host-keyboard-geometry | --host-caps-lock-input | --host-display-cutouts | --host-display-layout | --host-display-panel | --host-display-pixels | --host-timezone | --host-audio-frequency output|input [SDL_NAME] | --wait-for-qmp QEMU_PID SOCKET | --wait-for-session-event [--timeout-ms MS] [--network-dir DIR [--network-dir-id DEV:INO]] PID... | --sparsify DISK | --bridge-guest-status QEMU_PID SOCKET STATUS_FILE | --bridge-stay-awake QEMU_PID SOCKET | --bridge-command-super QEMU_PID QMP_SOCKET | --bridge-native-audio QEMU_PID SOCKET ROUTE_DIRECTORY | --bridge-native-authentication QEMU_PID SOCKET | --bridge-native-camera QEMU_PID SOCKET | --bridge-native-battery QEMU_PID SOCKET | --bridge-native-clipboard QEMU_PID SOCKET | --bridge-native-timezone QEMU_PID SOCKET | --list-fido-devices | --validate-fido-device SELECTOR [USB_HOST_PROPERTIES] | --bridge-native-fido QEMU_PID SOCKET DEVICE_ID [--state-root DIR]\n", stderr)
     exit(64)
 }
 
@@ -205,26 +205,90 @@ do {
 
     if arguments.first == "--list-fido-devices" {
         guard arguments.count == 1 else { usage() }
-        let devices: [[String: Any]] = HostFIDODevices.connected().map {
-            ["id": $0.selector, "name": $0.name, "supported": $0.isSupported]
+        let connected = HostFIDODevices.connected()
+        let devices: [[String: Any]] = connected.map { device in
+            var entry: [String: Any] = [
+                "id": device.selector,
+                "name": device.name,
+                "supported": device.isSupported,
+            ]
+            if let vendorId = device.vendorId { entry["vendorId"] = String(format: "0x%04x", vendorId) }
+            if let productId = device.productId { entry["productId"] = String(format: "0x%04x", productId) }
+            if let locationId = device.locationId { entry["locationId"] = String(format: "0x%08x", UInt32(truncatingIfNeeded: locationId)) }
+            if let serial = device.serialNumber { entry["serial"] = serial }
+            if let stable = device.stableSelector(among: connected) { entry["selector"] = stable.wireValue }
+            return entry
         }
         let data = try JSONSerialization.data(withJSONObject: devices, options: [.sortedKeys])
         print(String(decoding: data, as: UTF8.self))
         exit(0)
     }
 
+    if arguments.first == "--validate-fido-device" {
+        guard arguments.count == 2 || arguments.count == 3 else { usage() }
+        let usbProperties = arguments.count == 3 ? arguments[2] : ""
+        if let error = FIDODevicePolicy.validateLaunch(selectorRaw: arguments[1], usbHostProperties: usbProperties) {
+            fputs("\(error)\n", stderr)
+            exit(1)
+        }
+        exit(0)
+    }
+
     if arguments.first == "--bridge-native-fido" {
-        guard arguments.count == 4, let pid = Int32(arguments[1]), pid > 1,
-              let id = FIDODevicePolicy.registryID(arguments[3]) else { usage() }
-        let bridge = try NativeFIDOBridge(targetPID: pid, socketPath: arguments[2], registryID: id)
+        guard (arguments.count == 4 || (arguments.count == 6 && arguments[4] == "--state-root")),
+              let pid = Int32(arguments[1]), pid > 1,
+              let selector = FIDODevicePolicy.selector(arguments[3]) else { usage() }
+        let socketPath = arguments[2]
+        let stateRootPath = arguments.count == 6 ? arguments[5] : nil
+        let sessionLockURL = URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("fido-ambiguous.lock", isDirectory: false)
+        let selectionID = ProcessInfo.processInfo.environment[SecurityKeyPreferenceStore.selectionEnvironmentKey]
+            .flatMap(UUID.init(uuidString:))
+        let persistedStore: SecurityKeyPreferenceStore? = stateRootPath.flatMap { path in
+            guard path.hasPrefix("/") else { return nil }
+            let root = URL(fileURLWithPath: path, isDirectory: true)
+            let settings = LauncherSettingsFile.vmSettings(
+                legacy: LauncherSettingsFile.fullAppPreferences(),
+                legacyIsWritable: false,
+                adoptsLegacy: { false },
+                root: { root }
+            )
+            return SecurityKeyPreferenceStore(storage: settings)
+        }
+        let sessionLocked = FileManager.default.fileExists(atPath: sessionLockURL.path)
+        let persistedLocked: Bool = persistedStore.map { store in
+            let pref = store.load()
+            return pref.key?.selector == selector && pref.requiresReselection
+        } ?? false
+        let supervisor = try NativeFIDOSupervisor(
+            targetPID: pid,
+            socketPath: socketPath,
+            selector: selector,
+            initiallyAmbiguousLocked: sessionLocked || persistedLocked,
+            initiallyAmbiguousPersisted: persistedStore == nil ? sessionLocked : (sessionLocked && persistedLocked),
+            onAmbiguousSerial: {
+                let fd = Darwin.open(sessionLockURL.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                let sessionOK: Bool
+                if fd >= 0 {
+                    Darwin.close(fd)
+                    sessionOK = true
+                } else {
+                    fputs("[fido-bridge] Could not write session ambiguity lock: \(String(cString: strerror(errno)))\n", stderr)
+                    sessionOK = false
+                }
+                let persistedOK = persistedStore?.recordAmbiguousIfMatching(selector, selectionID: selectionID) ?? true
+                return sessionOK && persistedOK
+            }
+        )
         for signalNumber in [SIGINT, SIGTERM] {
             Darwin.signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global(qos: .userInitiated))
-            source.setEventHandler { bridge.stop() }
+            source.setEventHandler { supervisor.stop() }
             source.resume()
             terminationSignalSources.append(source)
         }
-        try bridge.run()
+        try supervisor.run()
         exit(0)
     }
 

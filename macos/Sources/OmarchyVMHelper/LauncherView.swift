@@ -14,6 +14,8 @@ struct LauncherActions {
     var cameraAction: () -> Void = {}
     var chooseSharedFolder: () -> Void = {}
     var setSharedFolderEnabled: (Bool) -> Void = { _ in }
+    var chooseSecurityKey: () -> Void = {}
+    var setSecurityKeyEnabled: (Bool) -> Void = { _ in }
     var chooseUSBDevice: () -> Void = {}
     var setUSBDeviceEnabled: (Bool) -> Void = { _ in }
     var configureNetwork: () -> Void = {}
@@ -51,6 +53,7 @@ extension LauncherAttentionItem {
         switch kind {
         case .storage: SettingIcon("externaldrive.fill", .gray)
         case .network: SettingIcon("network", .blue)
+        case .securityKey: SettingIcon("key.fill", .teal)
         case .usb: SettingIcon("cable.connector", .gray)
         case .sharedFolder: SettingIcon("folder.fill", .cyan)
         }
@@ -659,6 +662,23 @@ private struct SharingSection: View {
                         "Shared Folder",
                         isOn: state.sharedFolderState.isEnabled,
                         set: actions.setSharedFolderEnabled
+                    )
+                }
+            }
+
+            SettingRow(
+                icon: SettingIcon("key.fill", .teal),
+                title: "Security Key",
+                detail: state.securityKey.compactDetailLines ?? [state.securityKey.detail],
+                warning: state.securityKey.warning
+            ) {
+                Button("Choose…", action: actions.chooseSecurityKey)
+                    .disabled(!state.securityKey.actionsEnabled)
+                if state.securityKey.toggleActionTitle != nil {
+                    LauncherSwitch(
+                        "Security Key",
+                        isOn: state.securityKeyState.isEnabled,
+                        set: actions.setSecurityKeyEnabled
                     )
                 }
             }

@@ -172,7 +172,7 @@ struct FIDOSimulatedLifecycleTests {
     func rapidReconnectFails() throws {
         let result = try run(initial: FIDOFrame.hello(Array(0..<16)).bytes,
                              action: .bytes(FIDOFrame.hello(Array(0..<16)).bytes))
-        #expect(result.error != nil)
+        #expect(result.error as? FIDODeviceOpenError == .busy)
         #expect(result.opens == 1)
         #expect(result.device.closes == 1)
     }

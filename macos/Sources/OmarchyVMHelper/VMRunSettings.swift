@@ -17,6 +17,7 @@ struct VMRunLaunchSettings {
     static let environmentOverrides = [
         PortForwardPolicy.environmentKey,
         SharedFolderPolicy.environmentKey,
+        FIDODevicePolicy.environmentKey,
         FullscreenLaunchConfiguration.immersiveEnvironmentKey,
         FullscreenLaunchConfiguration.notchEnvironmentKey,
         FullscreenLaunchConfiguration.displaysEnvironmentKey,
@@ -36,6 +37,7 @@ struct VMRunLaunchSettings {
         bridgeInterfaces: () -> [VMBridgeInterface] = { VMBridgeInterfaces.available() },
         limits: VMResourceLimits = .current,
         connectedUSBDevices: () -> [USBDeviceIdentity] = { HostUSBDevices.connected() },
+        connectedSecurityKeys: () -> [FIDODeviceIdentity] = { HostFIDODevices.connected() },
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
         metrics: BundledGuestMetrics?,
         probe: VolumeProbing = URLVolumeProbe(),
@@ -107,8 +109,15 @@ struct VMRunLaunchSettings {
             preference: USBDevicePreferenceStore(storage: stored).load(),
             connected: connectedUSBDevices()
         )
-        let forwarding = PortForwardLaunchConfiguration.make(
+        let connectedFIDO = connectedSecurityKeys()
+        let securityKey = SecurityKeyLaunchConfiguration.make(
             baseEnvironment: usb.environment,
+            preference: SecurityKeyPreferenceStore(storage: stored).loadAndRecordAmbiguity(connected: connectedFIDO),
+            connected: connectedFIDO,
+            usbDevice: usb.device
+        )
+        let forwarding = PortForwardLaunchConfiguration.make(
+            baseEnvironment: securityKey.environment,
             mappings: network.mode == .nat ? PortForwardingPreferenceStore(storage: stored).load() : []
         )
         var resolved = FullscreenLaunchConfiguration.make(
@@ -217,6 +226,7 @@ final class VMRunSettingsWindow {
 
     private func makeWindow() -> StartMenuWindow {
         let sharedFolderStore = SharedFolderPreferenceStore(storage: settings)
+        let securityKeyStore = SecurityKeyPreferenceStore(storage: settings)
         let usbDeviceStore = USBDevicePreferenceStore(storage: settings)
         let portForwardingStore = PortForwardingPreferenceStore(storage: settings)
         let networkStore = VMNetworkPreferenceStore(storage: settings)
@@ -255,7 +265,13 @@ final class VMRunSettingsWindow {
             chooseStorageLocation: { _ in "Shut down Omarchy before changing its VM." },
             useDefaultStorageLocation: {},
             resetSettings: { [settings] in
+                var failure: String?
                 SharedFolderPreferenceStore(storage: settings).save(.disabled)
+                do {
+                    try SecurityKeyPreferenceStore(storage: settings).save(.disabled)
+                } catch {
+                    failure = error.localizedDescription
+                }
                 USBDevicePreferenceStore(storage: settings).save(.disabled)
                 try? PortForwardingPreferenceStore(storage: settings).save([])
                 try? VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
@@ -263,6 +279,7 @@ final class VMRunSettingsWindow {
                 KeyboardRoutingPreferenceStore(storage: settings).save(.defaults)
                 VideoAccelerationPreferenceStore(storage: settings).save(.defaults)
                 VMResourcePreferenceStore(storage: settings).clear()
+                return failure
             },
             sharedFolderStatus: {
                 SharedFolderMenuState.make(preference: sharedFolderStore.load(), homeDirectory: homeDirectory)
@@ -282,9 +299,45 @@ final class VMRunSettingsWindow {
                 preference.isEnabled = enabled
                 sharedFolderStore.save(preference)
             },
+            securityKeyStatus: {
+                let environment = ProcessInfo.processInfo.environment
+                let resolvedUSB = USBPassthroughLaunchConfiguration.make(
+                    baseEnvironment: environment,
+                    preference: usbDeviceStore.load(),
+                    connected: HostUSBDevices.connected()
+                ).device
+                let connectedFIDO = HostFIDODevices.connected()
+                return SecurityKeyMenuState.make(
+                    preference: securityKeyStore.loadAndRecordAmbiguity(connected: connectedFIDO),
+                    connected: connectedFIDO,
+                    usbDevice: resolvedUSB,
+                    environment: environment
+                )
+            },
+            connectedSecurityKeys: { HostFIDODevices.connected() },
+            saveSecurityKey: { preference in
+                do { try securityKeyStore.save(preference); return nil } catch { return error.localizedDescription }
+            },
+            setSecurityKeyEnabled: { enabled, expectedSelector in
+                do {
+                    try securityKeyStore.setEnabled(enabled, expectedSelector: expectedSelector)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            },
+            startSecurityKeyWatcher: { onChange in
+                let watcher = HostFIDODeviceWatcher(
+                    recordTracked: { tracked in
+                        _ = securityKeyStore.loadAndRecordAmbiguity(connected: tracked)
+                    },
+                    onChange: onChange
+                )
+                return { watcher.stop() }
+            },
             usbDeviceStatus: {
                 USBDeviceMenuState.make(preference: usbDeviceStore.load(), connected: HostUSBDevices.connected(),
-                                        environment: [:])
+                                        environment: ProcessInfo.processInfo.environment)
             },
             connectedUSBDevices: { HostUSBDevices.connected() },
             saveUSBDevice: { usbDeviceStore.save($0) },

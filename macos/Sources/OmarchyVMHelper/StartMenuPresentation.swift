@@ -48,6 +48,15 @@ struct StartMenuMemoryPresentation: Equatable {
     let isAdjustable: Bool
 }
 
+struct StartMenuSecurityKeyPresentation: Equatable {
+    let detail: String
+    let compactDetailLines: [String]?
+    let warning: String?
+    let isGranted: Bool
+    let toggleActionTitle: String?
+    let actionsEnabled: Bool
+}
+
 struct StartMenuUSBDevicePresentation: Equatable {
     let detail: String
     let compactDetailLines: [String]?
@@ -254,6 +263,119 @@ enum StartMenuPresentation {
             isGranted: state.isEnabled && state.problem == nil,
             toggleActionTitle: state.path == nil ? nil : (state.isEnabled ? "Turn Off" : "Turn On")
         )
+    }
+
+    static func securityKey(
+        state: SecurityKeyMenuState
+    ) -> StartMenuSecurityKeyPresentation {
+        if let override = state.environmentOverride {
+            return StartMenuSecurityKeyPresentation(
+                detail: "Set by \(FIDODevicePolicy.environmentKey): \(override)",
+                compactDetailLines: [
+                    "Set by \(FIDODevicePolicy.environmentKey)",
+                    override,
+                ],
+                warning: nil,
+                isGranted: true,
+                toggleActionTitle: nil,
+                actionsEnabled: false
+            )
+        }
+        guard let key = state.key else {
+            return StartMenuSecurityKeyPresentation(
+                detail: "Optional. Share a Mac USB security key with Omarchy on demand. Your Mac can still use it when Omarchy isn’t.",
+                compactDetailLines: nil,
+                warning: nil,
+                isGranted: false,
+                toggleActionTitle: nil,
+                actionsEnabled: true
+            )
+        }
+        if !state.isEnabled {
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). In Omarchy: Off.",
+                compactDetailLines: [
+                    "Mac key: \(key.selectionName)",
+                    "In Omarchy: Off",
+                ],
+                warning: nil,
+                isGranted: false,
+                toggleActionTitle: state.requiresReselection ? nil : "Turn On",
+                actionsEnabled: true
+            )
+        }
+        if state.hasConflictWithUSB {
+            let warning = "Also selected as a USB device. Turn off one to use the other."
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(warning)",
+                compactDetailLines: ["Mac key: \(key.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        }
+        if state.requiresReselection {
+            let warning = "More than one security key shared this serial number. Choose the key again to re-enable forwarding."
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(warning)",
+                compactDetailLines: ["Mac key: \(key.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        }
+        switch state.matchStatus {
+        case .ambiguous:
+            let warning = "More than one matching security key is connected. Unplug the extra key or choose again."
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(warning)",
+                compactDetailLines: ["Mac key: \(key.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .unsupported:
+            let warning = "This security key’s report layout is not supported."
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(warning)",
+                compactDetailLines: ["Mac key: \(key.selectionName)"],
+                warning: warning,
+                isGranted: false,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .connected:
+            let statusLine = "Shared on demand — your Mac can still use it when idle"
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(statusLine).",
+                compactDetailLines: [
+                    "Mac key: \(key.selectionName)",
+                    statusLine,
+                ],
+                warning: nil,
+                isGranted: true,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        case .absent:
+            let statusLine = key.survivesAnyPort
+                ? "Not plugged in — connects automatically when plugged in"
+                : "Not plugged in — connects automatically on the same USB port"
+            return StartMenuSecurityKeyPresentation(
+                detail: "Mac key: \(key.selectionName). \(statusLine).",
+                compactDetailLines: [
+                    "Mac key: \(key.selectionName)",
+                    statusLine,
+                ],
+                warning: nil,
+                isGranted: true,
+                toggleActionTitle: "Turn Off",
+                actionsEnabled: true
+            )
+        }
     }
 
     static func usbDevice(

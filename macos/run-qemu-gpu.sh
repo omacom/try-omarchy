@@ -377,14 +377,6 @@ credential() { # name value
   printf 'io.systemd.credential.binary:%s=%s' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
 }
 
-fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
-if [[ -n $fido_device ]]; then
-  [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]] ||
-    fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID from --list-fido-devices"
-  [[ -z ${OMARCHY_QEMU_GPU_USB_HOST:-} ]] ||
-    fail "choose FIDO forwarding or experimental whole-device USB passthrough"
-fi
-
 # Experimental host USB passthrough: usb-host properties, either a device
 # class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
 # than reinterpreted as further QEMU options.
@@ -396,6 +388,14 @@ if [[ -n $usb_host_properties ]]; then
   # Unpatched QEMU reads hostbus=0 as "any bus" and could take a twin.
   LC_ALL=C grep -aFq 'exact bus 0 matching' "$qemu_bin" ||
     fail "the bundled QEMU lacks exact USB bus matching; run make runtime"
+fi
+
+fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
+if [[ -n $fido_device ]]; then
+  if ! fido_error=$("$native_bridge" --validate-fido-device "$fido_device" "$usb_host_properties" 2>&1); then
+    fail "${fido_error:-OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID or selector from --list-fido-devices}"
+  fi
+  host_options+=" tryomarchy.fido_fast_reacquire=1"
 fi
 
 # Diagnostics for HVF memory-mapping crashes.
@@ -1068,7 +1068,13 @@ start_bridge() { # index
     clipboard) "$native_bridge" --bridge-native-clipboard "$qemu_pid" "$clipboard_socket" 9>&- & ;;
     authentication) "$native_bridge" --bridge-native-authentication "$qemu_pid" "$authentication_socket" 9>&- & ;;
     camera) "$native_bridge" --bridge-native-camera "$qemu_pid" "$camera_socket" 9>&- & ;;
-    fido) "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- & ;;
+    fido)
+      if [[ $storage_mode == persistent ]]; then
+        "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" --state-root "$state_root" 9>&- &
+      else
+        "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- &
+      fi
+      ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;
     timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;

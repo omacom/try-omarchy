@@ -171,7 +171,7 @@ While the VM runs, the launcher waits on QEMU, its active bridges, and any bridg
 
 During shutdown the launcher verifies child ownership before sending signals, falling back to `pgrep` if `ps` fails. If it cannot confirm that QEMU stopped, it leaves the run directory for a later launch to clean up.
 
-An opt-in [FIDO bridge](fido.md) temporarily assigns one explicitly selected USB FIDO interface to the guest through `dev.tryomarchy.fido.v2`. It uses a private host socket and a temporary guest UHID device, and releases the interface when the lease ends. It is disabled by default and does not promise simultaneous Mac FIDO use.
+An opt-in [FIDO bridge](fido.md) shares one explicitly selected USB FIDO interface with the guest on demand through `dev.tryomarchy.fido.v2`. The host supervisor watches IOKit for the saved key (by USB serial number or physical port), connects its private host socket only while the key is attached, and acquires the FIDO interface only while a Linux program writes to the guest's temporary UHID device, releasing it immediately on `UHID_CLOSE` so macOS can keep using the key while Omarchy is idle. It is disabled by default.
 
 A further virtio-serial port (`dev.tryomarchy.battery`) mirrors the Mac's
 battery into the guest. A Swift bridge watches IOKit power sources and sends

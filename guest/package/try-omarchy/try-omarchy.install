@@ -110,6 +110,11 @@ post_upgrade() {
     else
       systemctl stop --no-block omarchy-native-fido-bridge.service >/dev/null 2>&1 || true
     fi
+  elif [ "$(vercmp "$1" 0.1.0-63)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-63)" -lt 0 ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$(systemctl is-enabled omarchy-native-fido-bridge.service 2>/dev/null)" = enabled ]; then
+      systemctl try-restart --no-block omarchy-native-fido-bridge.service >/dev/null 2>&1 || true
+    fi
   fi
   rm -f /run/try-omarchy/fido-unit-present
   # The app upgrades the package at boot, after the old host-config ran, and
