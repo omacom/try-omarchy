@@ -1420,6 +1420,24 @@ int main(int argc, char **argv)
         assert(err == 0);
         assert(atomic_load(&g_fsync_hits) == 1);
 
+        si.size = 2;
+        send_op(core, FUSE_SETATTR, fe.nodeid, &si, sizeof(si), resp, sizeof(resp), &err);
+        assert(err == 0);
+        for (int i = 1; i < VIRTIO_FS_MAX_ALIASES_PER_INODE; i++) {
+            char alias[32];
+            snprintf(alias, sizeof(alias), "alias-%d", i);
+            assert(linkat(core->root_fd, "meta_dirty.txt", core->root_fd, alias, 0) == 0);
+            send_op(core, FUSE_LOOKUP, FUSE_ROOT_ID, alias, strlen(alias) + 1, resp, sizeof(resp), &err);
+            assert(err == 0);
+            assert(unlinkat(core->root_fd, alias, 0) == 0);
+        }
+        atomic_store(&g_fsync_hits, 0);
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == 0);
+        assert(atomic_load(&g_fsync_hits) == 1);
+        struct fuse_forget_in aliases = { .nlookup = VIRTIO_FS_MAX_ALIASES_PER_INODE - 1 };
+        send_op(core, FUSE_FORGET, fe.nodeid, &aliases, sizeof(aliases), NULL, 0, NULL);
+
         /* 3c. OPEN(O_RDONLY | O_TRUNC) + RELEASE + FORGET -> SYNCFS fsyncs once. */
         struct fuse_open_in oi = { .flags = 0U | (1U << 9) };
         send_op(core, FUSE_OPEN, fe.nodeid, &oi, sizeof(oi), resp, sizeof(resp), &err);

@@ -23,7 +23,7 @@ new file mode 100644
 index 0000000..116a195
 --- /dev/null
 +++ b/hw/virtio/virtio-fs-local-core.c
-@@ -0,0 +1,5195 @@
+@@ -0,0 +1,5202 @@
 +/*
 + * Local POSIX/Darwin FUSE core for QEMU's in-process virtio-fs-pci device.
 + *
@@ -4248,7 +4248,8 @@ index 0000000..116a195
 +        }
 +        for (size_t i = 0; i < dn; i++) {
 +            bool retry = false;
-+            for (int attempt = 0; attempt < 32; attempt++) {
++            int attempt;
++            for (attempt = 0; attempt < VIRTIO_FS_MAX_ALIASES_PER_INODE; attempt++) {
 +                uint64_t parent_id = 0;
 +                char name[VIRTIO_FS_NAME_MAX + 1];
 +                mode_t file_type = 0;
@@ -4323,6 +4324,12 @@ index 0000000..116a195
 +                }
 +                retry = true;
 +                break;
++            }
++            if (attempt == VIRTIO_FS_MAX_ALIASES_PER_INODE) {
++                if (first_err == 0) {
++                    first_err = EAGAIN;
++                }
++                retry = true;
 +            }
 +            pthread_mutex_lock(&core->lock);
 +            if (retry) {
