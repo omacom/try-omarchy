@@ -678,25 +678,85 @@ printf 'run-qemu-gpu:v2:%s\n' "$$" >"$work_dir/.run-qemu-gpu.owner"
 # Every exit from here on stops QEMU and the bridges and removes the work directory.
 qemu_pid=""
 decompress_pid=''
+waiter_pid=''
 bridge_pids=()
 
-terminate() { # pid attempts
-  local pid=$1 attempt
-  [[ $pid =~ ^[0-9]+$ ]] || return 0
-  kill -TERM "$pid" 2>/dev/null || true
-  for ((attempt = 0; attempt < $2; attempt++)); do
-    kill -0 "$pid" 2>/dev/null || break
+child_state() { # pid -> prints live | zombie | absent | unknown
+  local attempt line ppid state ps_rc children child
+  for ((attempt = 0; attempt < 5; attempt++)); do
+    ps_rc=0
+    line=$(ps -p "$1" -o ppid=,state= 2>/dev/null) || ps_rc=$?
+    if ((ps_rc == 0)); then
+      if read -r ppid state <<<"$line" && [[ $ppid =~ ^[0-9]+$ && -n $state ]]; then
+        if [[ $ppid != "$$" ]]; then
+          printf 'absent\n'
+        elif [[ $state == *Z* ]]; then
+          printf 'zombie\n'
+        else
+          printf 'live\n'
+        fi
+        return 0
+      fi
+    elif ((ps_rc == 1)) && ! kill -0 "$1" 2>/dev/null; then
+      printf 'absent\n'
+      return 0
+    fi
+    if children=$(/usr/bin/pgrep -P "$$" 2>/dev/null); then
+      while read -r child; do
+        if [[ $child == "$1" ]]; then
+          printf 'live\n'
+          return 0
+        fi
+      done <<<"$children"
+      printf 'absent\n'
+      return 0
+    elif (($? == 1)); then
+      printf 'absent\n'
+      return 0
+    fi
     sleep 0.05
   done
-  kill -KILL "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  printf 'unknown\n'
+}
+
+is_running() {
+  local state
+  state=$(child_state "$1")
+  [[ $state == live || $state == unknown ]]
+}
+
+terminate() { # pid attempts
+  local pid=$1 attempt state killed=0
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  state=$(child_state "$pid")
+  [[ $state != unknown ]] || return 1
+  if [[ $state == live ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((attempt = 0; attempt < $2; attempt++)); do
+      state=$(child_state "$pid")
+      [[ $state == live || $state == unknown ]] || break
+      sleep 0.05
+    done
+    if [[ $state == live || $state == unknown ]]; then
+      state=$(child_state "$pid")
+      [[ $state != unknown ]] || return 1
+      if [[ $state == live ]]; then
+        kill -KILL "$pid" 2>/dev/null || return 1
+        killed=1
+      fi
+    fi
+  fi
+  if ((killed)) || [[ $state == zombie ]]; then
+    wait "$pid" 2>/dev/null || true
+  fi
 }
 
 cleanup() {
-  local status=$? pid
+  local status=$? pid keep_work_dir=0
   trap - EXIT HUP INT TERM
   set +e
-  [[ -z $qemu_pid ]] || terminate "$qemu_pid" 40
+  [[ -z $waiter_pid ]] || terminate "$waiter_pid" 20
+  [[ -z $qemu_pid ]] || terminate "$qemu_pid" 40 || keep_work_dir=1
   [[ -z $decompress_pid ]] || terminate "$decompress_pid" 20
   for pid in ${bridge_pids[@]+"${bridge_pids[@]}"}; do
     terminate "$pid" 20
@@ -704,7 +764,12 @@ cleanup() {
   if declare -F qemu_network_stop >/dev/null && ! qemu_network_stop; then
     ((status != 0)) || status=1
   fi
-  case $work_dir in /private/tmp/omarchy-qemu-gpu.??????) rm -rf "$work_dir" ;; esac
+  if ((keep_work_dir)); then
+    echo "[qemu-gpu] Could not confirm QEMU stopped. Keeping $work_dir" >&2
+    ((status != 0)) || status=1
+  else
+    case $work_dir in /private/tmp/omarchy-qemu-gpu.??????) rm -rf "$work_dir" ;; esac
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -815,11 +880,14 @@ console_log="$vm_dir/console.log"
 ((dry_run)) || [[ ! -f $console_log ]] || mv -f "$console_log" "$console_log.1"
 
 network_mac=$(qemu_network_mac) || fail "cannot prepare the VM network identity"
+network_dir_identity=''
 if [[ $QEMU_NETWORK_MODE == bridged ]]; then
   if ((dry_run)); then
     qemu_netdev='stream,id=omarchy-net,server=off,addr.type=unix,addr.path=/private/tmp/bridge-dry-run/network.sock'
   else
     qemu_network_start "$resources_dir" "$work_dir"
+    network_dir_identity=$(/usr/bin/stat -f '%d:%i' "$QEMU_NETWORK_DIRECTORY" 2>/dev/null || true)
+    [[ $network_dir_identity =~ ^[0-9]+:[0-9]+$ ]] || fail "the networking session directory is unavailable"
     qemu_netdev=$QEMU_NETWORK_NETDEV
   fi
 fi
@@ -986,6 +1054,7 @@ for bridge in clipboard authentication camera battery timezone stay-awake; do
 done
 bridge_names+=(guest-status)
 [[ -z $fido_device ]] || bridge_names+=(fido)
+[[ $QEMU_NETWORK_MODE != bridged ]] || bridge_names+=(network-link)
 bridge_restarts=()
 for _ in "${bridge_names[@]}"; do bridge_restarts+=(0); done
 start_bridge() { # index
@@ -999,45 +1068,65 @@ start_bridge() { # index
     timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;
     stay-awake) "$native_bridge" --bridge-stay-awake "$qemu_pid" "$stay_awake_socket" 9>&- & ;;
+    network-link) "$native_bridge" --bridge-network-link "$qemu_pid" "$qmp_socket" "$QEMU_NETWORK_DIRECTORY/link-state" 9>&- & ;;
   esac
   bridge_pids[$1]=$!
 }
 for index in "${!bridge_names[@]}"; do
   start_bridge "$index"
 done
-if [[ $QEMU_NETWORK_MODE == bridged ]]; then
-  "$native_bridge" --bridge-network-link "$qemu_pid" "$qmp_socket" "$QEMU_NETWORK_DIRECTORY/link-state" 9>&- &
-  bridge_pids+=($!)
-fi
 
-is_running() {
-  local state
-  state=$(ps -p "$1" -o state= 2>/dev/null || true)
-  [[ -n $state && $state != *Z* ]]
+# Wait in the background so bash interrupts `wait` immediately on HUP/INT/TERM.
+wait_for_session_event() { # args...
+  local status=0
+  "$native_bridge" --wait-for-session-event "$@" 9>&- &
+  waiter_pid=$!
+  wait "$waiter_pid" || status=$?
+  waiter_pid=''
+  return "$status"
 }
 
-# Bash 3.2 has no `wait -n`; poll QEMU, the bridges and the network session.
+wait_for_child_exit() {
+  local wait_status=0 attempt
+  is_running "$1" || return 0
+  wait_for_session_event --timeout-ms 2000 "$1" || wait_status=$?
+  if ((wait_status != 0 && wait_status != 2)); then
+    for ((attempt = 0; attempt < 40; attempt++)); do
+      is_running "$1" || break
+      sleep 0.05
+    done
+  fi
+}
+
+last_wait_was_event=0
+polls_before_retry=0
 while is_running "$qemu_pid"; do
   if [[ $QEMU_NETWORK_MODE == bridged ]]; then
     if [[ -f $QEMU_NETWORK_DIRECTORY/failed ]]; then
       cat "$QEMU_NETWORK_DIRECTORY/log" >&2
       fail "the network helper stopped while Omarchy was running"
     fi
-    [[ -d $QEMU_NETWORK_DIRECTORY && ! -f $QEMU_NETWORK_DIRECTORY/done ]] ||
+    [[ -d $QEMU_NETWORK_DIRECTORY && ! -f $QEMU_NETWORK_DIRECTORY/done &&
+      $(/usr/bin/stat -f '%d:%i' "$QEMU_NETWORK_DIRECTORY" 2>/dev/null || true) == "$network_dir_identity" ]] ||
       fail "the networking session ended while Omarchy was running"
   fi
+  watch_pids=("$qemu_pid")
+  bridge_changed=0
   for index in "${!bridge_names[@]}"; do
     pid=${bridge_pids[$index]}
     [[ $pid =~ ^[0-9]+$ ]] || continue
-    is_running "$pid" && continue
+    bridge_state=$(child_state "$pid")
+    if [[ $bridge_state == live || $bridge_state == unknown ]]; then
+      watch_pids+=("$pid")
+      continue
+    fi
+    bridge_changed=1
     if wait "$pid"; then bridge_status=0; else bridge_status=$?; fi
     bridge_pids[$index]=""
     name=${bridge_names[$index]}
     # QEMU closes its channels before it finishes exiting.
-    for ((attempt = 0; attempt < 40; attempt++)); do
-      is_running "$qemu_pid" || break 3
-      sleep 0.05
-    done
+    wait_for_child_exit "$qemu_pid"
+    is_running "$qemu_pid" || break 2
     [[ $name != audio ]] || fail "the native audio bridge exited while QEMU was running (status $bridge_status)"
     if ((bridge_restarts[index] < 5)); then
       bridge_restarts[index]=$((bridge_restarts[index] + 1))
@@ -1047,14 +1136,40 @@ while is_running "$qemu_pid"; do
       echo "[qemu-gpu] the $name bridge is unavailable for the rest of this session" >&2
     fi
   done
-  sleep 0.1
+  if ((bridge_changed)); then
+    last_wait_was_event=0
+    continue
+  fi
+  if ((polls_before_retry > 0)); then
+    polls_before_retry=$((polls_before_retry - 1))
+    sleep 0.1
+    continue
+  fi
+  ((last_wait_was_event)) && sleep 0.1
+  wait_args=()
+  if [[ $QEMU_NETWORK_MODE == bridged ]]; then
+    wait_args+=(--network-dir "$QEMU_NETWORK_DIRECTORY" --network-dir-id "$network_dir_identity")
+  fi
+  wait_status=0
+  wait_for_session_event ${wait_args[@]+"${wait_args[@]}"} "${watch_pids[@]}" || wait_status=$?
+  if ((wait_status == 3)); then
+    if [[ -f $QEMU_NETWORK_DIRECTORY/failed ]]; then
+      cat "$QEMU_NETWORK_DIRECTORY/log" >&2
+      fail "the network helper stopped while Omarchy was running"
+    fi
+    fail "the networking session ended while Omarchy was running"
+  elif ((wait_status == 0)); then
+    last_wait_was_event=1
+  else
+    last_wait_was_event=0
+    polls_before_retry=20
+  fi
 done
 
 if wait "$qemu_pid"; then qemu_status=0; else qemu_status=$?; fi
 qemu_pid=""
 # Let the audio bridge drain after QEMU closes its channel.
-for ((attempt = 0; attempt < 40; attempt++)); do
-  [[ ${bridge_pids[0]} =~ ^[0-9]+$ ]] && is_running "${bridge_pids[0]}" || break
-  sleep 0.05
-done
+if [[ ${bridge_pids[0]:-} =~ ^[0-9]+$ ]]; then
+  wait_for_child_exit "${bridge_pids[0]}"
+fi
 exit "$qemu_status"

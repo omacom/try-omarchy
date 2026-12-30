@@ -257,10 +257,13 @@ touch "$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img"
             rows = [f"{i} /App Name/omarchy-vm-helper --bridge-{name} 90 /tmp/socket"
                     for i, name in enumerate(vm.BRIDGES + ["native-audio", "guest-status"], 91)]
             rows.append("111 /App Name/omarchy-vm-helper --bridge-camera 900 /tmp/other")
-            with patch("vm.subprocess.check_output", side_effect=["89", "90 91", "\n".join(rows)]):
+            rows.append("112 /App Name/omarchy-vm-helper --wait-for-session-event 90 91")
+            rows.append("113 /App Name/omarchy-vm-helper --wait-for-session-event 900 91")
+            with patch("vm.subprocess.check_output", side_effect=["89", "90 91 112", "\n".join(rows)]):
                 pids = vm.processes(88, directory / "qmp.sock")
-            self.assertEqual((pids["helper"], pids["launcher"], pids["qemu"]), (88, 89, 90))
+            self.assertEqual((pids["helper"], pids["launcher"], pids["qemu"], pids["session-waiter"]), (88, 89, 90, 112))
             self.assertNotIn(111, pids.values())
+            self.assertNotIn(113, pids.values())
             with patch("vm.subprocess.check_output", return_value="42"), self.assertRaises(RuntimeError):
                 vm.processes(88, directory / "qmp.sock")
 

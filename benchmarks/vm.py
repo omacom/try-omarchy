@@ -84,6 +84,10 @@ def processes(helper_pid, qmp):
         match = re.match(r"\s*(\d+) .*omarchy-vm-helper --bridge-(?:native-)?([a-z-]+) " + str(qemu) + " ", row)
         if match:
             pids[match[2]] = int(match[1])
+            continue
+        waiter = re.match(r"\s*(\d+) .*omarchy-vm-helper --wait-for-session-event(?: .*)? " + str(qemu) + r"(?: |$)", row)
+        if waiter:
+            pids["session-waiter"] = int(waiter[1])
     for name in BRIDGES + ["audio", "guest-status"]:
         if name not in pids:
             raise RuntimeError(f"Missing {name} bridge")
