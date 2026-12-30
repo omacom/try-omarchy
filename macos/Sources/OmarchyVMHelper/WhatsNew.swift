@@ -5,9 +5,7 @@ import SwiftUI
 /// shows nothing. An item that is a setting carries its switch, so people can
 /// try it from there. See docs/releasing.md.
 enum WhatsNew {
-    enum Setting {
-        case videoAcceleration
-    }
+    enum Setting {}
 
     struct Item: Identifiable {
         let id: String
@@ -19,41 +17,43 @@ enum WhatsNew {
         var setting: Setting?
     }
 
-    static let version = AppReleaseVersion("1.6.0")!
-    static let releaseNotesURL = AppRelease.releasesURL.appendingPathComponent("tag/v1.6.0")
+    static let version = AppReleaseVersion("1.7.0")!
+    static let releaseNotesURL = AppRelease.releasesURL.appendingPathComponent("tag/v1.7.0")
 
     static let items: [Item] = [
         Item(
-            id: "video-acceleration",
-            symbol: "film",
-            color: .indigo,
-            title: "Video Acceleration",
-            badge: "Beta",
-            detail: "Decode and encode H.264 and HEVC video with macOS VideoToolbox. Turn it on here or in Virtual Machine settings.",
-            setting: .videoAcceleration
-        ),
-        Item(
-            id: "macos-27-3-permissions",
-            symbol: "hand.raised.fill",
+            id: "virtiofs-shared-folder",
+            symbol: "folder.fill",
             color: .blue,
-            title: "macOS 27.3 Permissions",
-            detail: "Supports macOS 27.3’s System & App Protection Override pane, with all-apps trust checks and clearer setup guidance."
+            title: "Faster Shared Folder",
+            detail: "Your Mac shared folder now uses virtio-fs, speeding up file operations and Git while adding writable memory-mapped files and SQLite support."
         ),
         Item(
-            id: "mouse-and-shortcuts",
-            symbol: "computermouse.fill",
+            id: "faster-vm-performance",
+            symbol: "bolt.fill",
             color: .orange,
-            title: "Mouse Side Buttons & Command–Tab",
-            detail: "Mouse side buttons act as Back and Forward in Omarchy, and keeping Command–Tab in Startup → Keyboard opens the Mac app switcher."
+            title: "Faster Graphics, Networking, and Disk",
+            detail: "Async GPU fences, faster texture uploads, offloaded NAT TCP networking, and tuned disk writes speed up everyday work while cutting idle Mac CPU."
+        ),
+        Item(
+            id: "bitwarden-touch-id",
+            symbol: "touchid",
+            color: .indigo,
+            title: "Touch ID for Bitwarden",
+            detail: "Unlock Bitwarden with your Mac’s Touch ID. Turn it on in Omarchy under Setup → Security → Touch ID for Bitwarden."
         ),
         Item(
             id: "fixes",
             symbol: "wrench.and.screwdriver.fill",
             color: .gray,
             title: "Fixes",
-            detail: "Omareel screen recordings stay visible, audio stays steady across Mac device changes, large clipboard pastes keep flowing, and more. For more information, check the release notes."
+            detail: "Shift + mouse wheel horizontal scrolling works again, held arrow keys keep repeating with Korean enabled, clicks in the immersive camera strip land on the first try, and more. For more information, check the release notes."
         ),
     ]
+
+    static var hasSettings: Bool {
+        items.contains { $0.setting != nil }
+    }
 
     /// Once per version, to people who already have a VM: a new install
     /// starts with Get Started instead.

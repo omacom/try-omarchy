@@ -77,7 +77,7 @@ struct LauncherView: View {
             .background(Color(nsColor: .windowBackgroundColor))
             .disabled(state.permissionRequestInFlight)
             .sheet(isPresented: $state.whatsNewPresented) {
-                WhatsNewSheet(state: state, actions: actions)
+                WhatsNewSheet(actions: actions)
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -561,7 +561,6 @@ private struct PermissionPromptSheet: View {
 /// What changed in this release, once after an update; an item that is a
 /// setting has its switch here.
 private struct WhatsNewSheet: View {
-    let state: LauncherState
     let actions: LauncherActions
 
     var body: some View {
@@ -572,10 +571,12 @@ private struct WhatsNewSheet: View {
                 Text("What’s New in Try Omarchy \(WhatsNew.version.major).\(WhatsNew.version.minor)")
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("You can change these anytime in Settings.")
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if WhatsNew.hasSettings {
+                    Text("You can change these anytime in Settings.")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.horizontal, 32)
             .padding(.top, 28)
@@ -585,14 +586,7 @@ private struct WhatsNewSheet: View {
                     ForEach(WhatsNew.items) { item in
                         SettingRow(icon: SettingIcon(item.symbol, item.color), title: item.title,
                                    badge: item.badge, detail: [item.detail], detailLineLimit: nil) {
-                            if item.setting == .videoAcceleration {
-                                LauncherSwitch(
-                                    "Video Acceleration",
-                                    isOn: state.videoAcceleration,
-                                    set: actions.setVideoAcceleration
-                                )
-                                .disabled(!state.settingsEnabled)
-                            }
+                            EmptyView()
                         }
                     }
                 }
