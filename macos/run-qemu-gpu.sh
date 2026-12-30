@@ -682,7 +682,7 @@ waiter_pid=''
 bridge_pids=()
 
 child_state() { # pid -> prints live | zombie | absent | unknown
-  local attempt line ppid state ps_rc
+  local attempt line ppid state ps_rc children child
   for ((attempt = 0; attempt < 5; attempt++)); do
     ps_rc=0
     line=$(ps -p "$1" -o ppid=,state= 2>/dev/null) || ps_rc=$?
@@ -701,6 +701,19 @@ child_state() { # pid -> prints live | zombie | absent | unknown
       printf 'absent\n'
       return 0
     fi
+    if children=$(/usr/bin/pgrep -P "$$" 2>/dev/null); then
+      while read -r child; do
+        if [[ $child == "$1" ]]; then
+          printf 'live\n'
+          return 0
+        fi
+      done <<<"$children"
+      printf 'absent\n'
+      return 0
+    elif (($? == 1)); then
+      printf 'absent\n'
+      return 0
+    fi
     sleep 0.05
   done
   printf 'unknown\n'
@@ -716,14 +729,7 @@ terminate() { # pid attempts
   local pid=$1 attempt state killed=0
   [[ $pid =~ ^[0-9]+$ ]] || return 0
   state=$(child_state "$pid")
-  if [[ $state == unknown ]]; then
-    for ((attempt = 0; attempt < $2; attempt++)); do
-      sleep 0.05
-      state=$(child_state "$pid")
-      [[ $state != unknown ]] && break
-    done
-  fi
-  [[ $state == live || $state == zombie ]] || return 0
+  [[ $state != unknown ]] || return 1
   if [[ $state == live ]]; then
     kill -TERM "$pid" 2>/dev/null || true
     for ((attempt = 0; attempt < $2; attempt++)); do
@@ -733,7 +739,9 @@ terminate() { # pid attempts
     done
     if [[ $state == live || $state == unknown ]]; then
       state=$(child_state "$pid")
-      if [[ $state == live ]] && kill -KILL "$pid" 2>/dev/null; then
+      [[ $state != unknown ]] || return 1
+      if [[ $state == live ]]; then
+        kill -KILL "$pid" 2>/dev/null || return 1
         killed=1
       fi
     fi
@@ -744,11 +752,11 @@ terminate() { # pid attempts
 }
 
 cleanup() {
-  local status=$? pid
+  local status=$? pid keep_work_dir=0
   trap - EXIT HUP INT TERM
   set +e
   [[ -z $waiter_pid ]] || terminate "$waiter_pid" 20
-  [[ -z $qemu_pid ]] || terminate "$qemu_pid" 40
+  [[ -z $qemu_pid ]] || terminate "$qemu_pid" 40 || keep_work_dir=1
   [[ -z $decompress_pid ]] || terminate "$decompress_pid" 20
   for pid in ${bridge_pids[@]+"${bridge_pids[@]}"}; do
     terminate "$pid" 20
@@ -756,7 +764,12 @@ cleanup() {
   if declare -F qemu_network_stop >/dev/null && ! qemu_network_stop; then
     ((status != 0)) || status=1
   fi
-  case $work_dir in /private/tmp/omarchy-qemu-gpu.??????) rm -rf "$work_dir" ;; esac
+  if ((keep_work_dir)); then
+    echo "[qemu-gpu] Could not confirm QEMU stopped. Keeping $work_dir" >&2
+    ((status != 0)) || status=1
+  else
+    case $work_dir in /private/tmp/omarchy-qemu-gpu.??????) rm -rf "$work_dir" ;; esac
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -1073,7 +1086,20 @@ wait_for_session_event() { # args...
   return "$status"
 }
 
+wait_for_child_exit() {
+  local wait_status=0 attempt
+  is_running "$1" || return 0
+  wait_for_session_event --timeout-ms 2000 "$1" || wait_status=$?
+  if ((wait_status != 0 && wait_status != 2)); then
+    for ((attempt = 0; attempt < 40; attempt++)); do
+      is_running "$1" || break
+      sleep 0.05
+    done
+  fi
+}
+
 last_wait_was_event=0
+polls_before_retry=0
 while is_running "$qemu_pid"; do
   if [[ $QEMU_NETWORK_MODE == bridged ]]; then
     if [[ -f $QEMU_NETWORK_DIRECTORY/failed ]]; then
@@ -1099,16 +1125,7 @@ while is_running "$qemu_pid"; do
     bridge_pids[$index]=""
     name=${bridge_names[$index]}
     # QEMU closes its channels before it finishes exiting.
-    if is_running "$qemu_pid"; then
-      wait_status=0
-      wait_for_session_event --timeout-ms 2000 "$qemu_pid" || wait_status=$?
-      if ((wait_status != 0 && wait_status != 2)); then
-        for ((attempt = 0; attempt < 40; attempt++)); do
-          is_running "$qemu_pid" || break
-          sleep 0.05
-        done
-      fi
-    fi
+    wait_for_child_exit "$qemu_pid"
     is_running "$qemu_pid" || break 2
     [[ $name != audio ]] || fail "the native audio bridge exited while QEMU was running (status $bridge_status)"
     if ((bridge_restarts[index] < 5)); then
@@ -1121,6 +1138,11 @@ while is_running "$qemu_pid"; do
   done
   if ((bridge_changed)); then
     last_wait_was_event=0
+    continue
+  fi
+  if ((polls_before_retry > 0)); then
+    polls_before_retry=$((polls_before_retry - 1))
+    sleep 0.1
     continue
   fi
   ((last_wait_was_event)) && sleep 0.1
@@ -1140,21 +1162,14 @@ while is_running "$qemu_pid"; do
     last_wait_was_event=1
   else
     last_wait_was_event=0
-    sleep 0.1
+    polls_before_retry=20
   fi
 done
 
 if wait "$qemu_pid"; then qemu_status=0; else qemu_status=$?; fi
 qemu_pid=""
 # Let the audio bridge drain after QEMU closes its channel.
-if [[ ${bridge_pids[0]:-} =~ ^[0-9]+$ ]] && is_running "${bridge_pids[0]}"; then
-  wait_status=0
-  wait_for_session_event --timeout-ms 2000 "${bridge_pids[0]}" || wait_status=$?
-  if ((wait_status != 0 && wait_status != 2)); then
-    for ((attempt = 0; attempt < 40; attempt++)); do
-      is_running "${bridge_pids[0]}" || break
-      sleep 0.05
-    done
-  fi
+if [[ ${bridge_pids[0]:-} =~ ^[0-9]+$ ]]; then
+  wait_for_child_exit "${bridge_pids[0]}"
 fi
 exit "$qemu_status"

@@ -733,6 +733,10 @@ ps_count_file="$live_root/ps-calls"
 cat >"$live_shims/ps" <<SH
 #!/bin/bash
 printf 'x\\n' >>"$ps_count_file"
+if [[ -f "$live_root/ps-unavailable" ]]; then
+  printf '%s\\n' "\$*" >>"$live_root/failed-ps-calls"
+  exit 2
+fi
 if [[ -n \${FAKE_PS_FAIL_ONCE_FILE:-} && -f \$FAKE_PS_FAIL_ONCE_FILE ]]; then
   target_pid=\$(cat "\$FAKE_PS_FAIL_ONCE_FILE" 2>/dev/null || true)
   if [[ -z \$target_pid || \$* == *"-p \$target_pid "* ]]; then
@@ -904,6 +908,31 @@ assert_dead "$audio_bridge_pid" "audio bridge"
 assert_dead "$restarted_guest_pid" "restarted guest-status bridge"
 assert_dead "$active_waiter_pid" "session waiter"
 
+rm -f "$live_pids"/*.pids "$live_pids/qemu.pid"
+env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
+  OMARCHY_QEMU_GPU_CPUS=4 OMARCHY_QEMU_GPU_MEMORY_MIB=2048 OMARCHY_QEMU_GPU_DISK_GIB=1 \
+  OMARCHY_QEMU_GPU_BRIDGES='' \
+  "$live_res/scripts/run-qemu-gpu.sh" >"$live_log" 2>&1 &
+live_launcher=$!
+wait_for_file_lines "$live_pids/waiter.pids" 1 || { kill -TERM "$live_launcher" 2>/dev/null || true; fail "shutdown test did not start"; }
+fake_qemu_pid=$(cat "$live_pids/qemu.pid")
+: >"$live_root/ps-unavailable"
+kill -TERM "$live_launcher"
+if ! wait_for_exit "$live_launcher" 80; then
+  kill -KILL "$live_launcher" 2>/dev/null || true
+  wait "$live_launcher" 2>/dev/null || true
+  fail "launcher hung during shutdown with ps unavailable"
+fi
+live_rc=0
+wait "$live_launcher" || live_rc=$?
+rm "$live_root/ps-unavailable"
+((live_rc == 143)) || fail "expected exit 143 with ps unavailable, got $live_rc"
+assert_contains "$(cat "$live_root/failed-ps-calls")" "-p $fake_qemu_pid "
+assert_dead "$fake_qemu_pid" "fake QEMU with ps unavailable"
+assert_dead "$(cat "$live_pids/native-audio.pids")" "audio bridge with ps unavailable"
+assert_dead "$(cat "$live_pids/guest-status.pids")" "guest-status bridge with ps unavailable"
+assert_dead "$(cat "$live_pids/waiter.pids")" "session waiter with ps unavailable"
+
 # 2) Killing the audio bridge while QEMU keeps running observes the 2 s grace period before failing.
 rm -f "$live_pids"/*.pids "$live_pids/qemu.pid"
 live_audio_log="$live_root/audio-fail.log"
@@ -982,6 +1011,9 @@ env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
   "$live_res/scripts/run-qemu-gpu.sh" >"$fallback_log" 2>&1 &
 live_launcher=$!
 wait_for_file_lines "$live_pids/waiter.pids" 2 || { kill -KILL "$live_launcher" 2>/dev/null || true; fail "waiter failure fallback did not continue running"; }
+: >"$ps_count_file"
+wait_for_file_lines "$ps_count_file" 12 || { kill -TERM "$live_launcher" 2>/dev/null || true; fail "launcher stopped checking children during waiter backoff"; }
+waiter_count=$(wc -l <"$live_pids/waiter.pids")
 kill -USR1 "$(cat "$live_pids/qemu.pid")"
 if ! wait_for_exit "$live_launcher" 60; then
   kill -KILL "$live_launcher" 2>/dev/null || true
@@ -991,5 +1023,6 @@ fi
 live_rc=0
 wait "$live_launcher" || live_rc=$?
 ((live_rc == 0)) || fail "expected exit 0 under waiter fallback, got $live_rc: $(cat "$fallback_log")"
+((waiter_count == 2)) || fail "expected two waiter attempts before QEMU exit, got $waiter_count"
 
 echo "run-qemu-gpu.test: ok"

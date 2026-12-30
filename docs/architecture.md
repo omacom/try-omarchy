@@ -167,7 +167,11 @@ The guest feeds those frames into an exclusive-capabilities `v4l2loopback` devic
 driver's client-usage events and requests capture only while a Linux application
 is reading the camera. Camera permission, capture failure, or device removal is
 non-fatal to the VM; the launcher can restart the optional bridge without
-restarting Omarchy. While the VM runs, the launcher waits on QEMU, its active bridges, and any bridged networking session through `omarchy-vm-helper --wait-for-session-event`, falling back to bounded polling only if directory notifications or the waiter itself are unavailable.
+restarting Omarchy.
+
+While the VM runs, the launcher waits on QEMU, its active bridges, and any bridged networking session through `omarchy-vm-helper --wait-for-session-event`. If directory notifications are unavailable, the helper polls the session directory. If the helper fails, the launcher checks the session every 100 ms and retries the helper after 20 checks.
+
+During shutdown the launcher verifies child ownership before sending signals, falling back to `pgrep` if `ps` fails. If it cannot confirm that QEMU stopped, it leaves the run directory for a later launch to clean up.
 
 An opt-in [FIDO bridge](fido.md) temporarily assigns one explicitly selected USB FIDO interface to the guest through `dev.tryomarchy.fido.v2`. It uses a private host socket and a temporary guest UHID device, and releases the interface when the lease ends. It is disabled by default and does not promise simultaneous Mac FIDO use.
 
