@@ -18,100 +18,126 @@ DARWIN_KQ_HARNESS = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 #include <sys/event.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
-#define POLL_IN  1
-#define POLL_OUT 2
+#define SLIRP_POLL_IN  1
+#define SLIRP_POLL_OUT 2
 
-typedef struct { int fd; int events; int idx; } KqReg;
+#define TRUE true
+#define FALSE false
+typedef unsigned int guint;
+typedef struct {
+    void *data;
+    guint len;
+    size_t stride;
+} GArray;
 
-static void sync_with_receipts(int kq, KqReg *desired, int ndes,
-                               KqReg *installed, int *ninst) {
-    struct kevent changes[16];
-    struct kevent receipts[16];
-    int nch = 0;
+#define g_array_new(z, c, size) g_array_sized_new(z, c, size, 0)
+#define g_array_index(a, type, i) (((type *)(a)->data)[i])
+#define g_array_append_val(a, v) do { \
+    g_array_set_size(a, (a)->len + 1); \
+    g_array_index(a, __typeof__(v), (a)->len - 1) = (v); \
+} while (0)
 
-    for (int i = 0; i < ndes; i++) {
-        int prev = 0;
-        for (int j = 0; j < *ninst; j++) {
-            if (installed[j].fd == desired[i].fd) {
-                prev = installed[j].events;
-                break;
-            }
-        }
-        if ((desired[i].events & POLL_IN) && !(prev & POLL_IN)) {
-            EV_SET(&changes[nch++], desired[i].fd, EVFILT_READ,
-                   EV_ADD | EV_RECEIPT, 0, 0, (void *)(intptr_t)i);
-        }
-        if ((desired[i].events & POLL_OUT) && !(prev & POLL_OUT)) {
-            EV_SET(&changes[nch++], desired[i].fd, EVFILT_WRITE,
-                   EV_ADD | EV_RECEIPT, 0, 0, (void *)(intptr_t)i);
-        }
-    }
-
-    KqReg next[16];
-    memcpy(next, desired, (size_t)ndes * sizeof(KqReg));
-    if (nch > 0) {
-        int nr = kevent(kq, changes, nch, receipts, nch, NULL);
-        if (nr != nch) {
-            return;
-        }
-        for (int i = 0; i < nr; i++) {
-            if ((receipts[i].flags & EV_ERROR) && receipts[i].data != 0 &&
-                (changes[i].flags & EV_ADD)) {
-                int bit = (changes[i].filter == EVFILT_READ) ? POLL_IN :
-                          (changes[i].filter == EVFILT_WRITE) ? POLL_OUT : 0;
-                for (int k = 0; k < ndes; k++) {
-                    if (next[k].fd == (int)changes[i].ident) {
-                        next[k].events &= ~bit;
-                    }
-                }
-            }
-        }
-    }
-    memcpy(installed, next, (size_t)ndes * sizeof(KqReg));
-    *ninst = ndes;
+static GArray *g_array_sized_new(bool zero, bool clear, size_t stride, guint capacity)
+{
+    assert(!zero && !clear);
+    GArray *a = calloc(1, sizeof(*a));
+    a->stride = stride;
+    a->data = malloc(capacity * stride);
+    return a;
 }
 
-int main(void) {
-    int kq = kqueue();
-    assert(kq >= 0);
+static void g_array_set_size(GArray *a, guint len)
+{
+    a->data = realloc(a->data, a->stride * len);
+    a->len = len;
+}
 
-    int fds[2];
-    assert(pipe(fds) == 0);
-    int closed_fd = dup(fds[0]);
-    assert(closed_fd >= 0);
-    close(closed_fd);
+static void g_array_free(GArray *a, bool free_data)
+{
+    assert(free_data);
+    free(a->data);
+    free(a);
+}
 
-    KqReg desired[2] = {
-        { .fd = closed_fd, .events = POLL_IN, .idx = 0 },
-        { .fd = fds[0], .events = POLL_IN, .idx = 1 },
+typedef struct {
+    int kq;
+    GArray *poll_entries;
+    GArray *kq_regs;
+} SlirpState;
+
+@@KQUEUE_SOURCE@@
+
+int main(void)
+{
+    SlirpState s = {
+        .kq = kqueue(),
+        .poll_entries = g_array_new(false, false, sizeof(SlirpPollEntry)),
+        .kq_regs = g_array_new(false, false, sizeof(SlirpKqReg)),
     };
-    KqReg installed[16];
-    int ninst = 0;
-    sync_with_receipts(kq, desired, 2, installed, &ninst);
-    assert(ninst == 2);
-    /* Failed registration for closed_fd must NOT be recorded as installed. */
-    assert(installed[0].events == 0);
-    assert(installed[1].events == POLL_IN);
+    assert(s.kq >= 0);
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int first = dup(pair[0]);
+    assert(first >= 0);
 
-    /* Valid fd still receives readable events despite sibling EV_ERROR. */
-    assert(write(fds[1], "x", 1) == 1);
-    struct kevent ev;
-    struct timespec ts = { 0, 100 * 1000 * 1000 };
-    assert(kevent(kq, NULL, 0, &ev, 1, &ts) == 1);
-    assert((int)ev.ident == fds[0]);
-    assert(ev.filter == EVFILT_READ);
+    SlirpPollEntry removed = { .fd = first, .events = SLIRP_POLL_IN };
+    SlirpPollEntry reader = { .fd = pair[0], .events = SLIRP_POLL_IN };
+    SlirpPollEntry writer = { .fd = pair[1], .events = SLIRP_POLL_OUT };
+    g_array_append_val(s.poll_entries, removed);
+    g_array_append_val(s.poll_entries, reader);
+    g_array_append_val(s.poll_entries, writer);
+    net_slirp_kq_sync(&s);
+    assert(s.kq_regs->len == 3);
+    assert(g_array_index(s.kq_regs, SlirpKqReg, 0).events == SLIRP_POLL_IN);
 
-    close(fds[0]);
-    close(fds[1]);
-    close(kq);
+    assert(close(first) == 0);
+    SlirpPollEntry stale = { .fd = first, .events = SLIRP_POLL_OUT };
+    s.poll_entries->len = 0;
+    g_array_append_val(s.poll_entries, reader);
+    g_array_append_val(s.poll_entries, writer);
+    g_array_append_val(s.poll_entries, stale);
+    net_slirp_kq_sync(&s);
+    assert(s.kq_regs->len == 3);
+    assert(g_array_index(s.kq_regs, SlirpKqReg, 0).events == SLIRP_POLL_IN);
+    assert(g_array_index(s.kq_regs, SlirpKqReg, 1).events == SLIRP_POLL_OUT);
+    assert(g_array_index(s.kq_regs, SlirpKqReg, 2).events == 0);
+
+    assert(write(pair[1], "x", 1) == 1);
+
+    struct kevent events[2];
+    struct timespec timeout = { 0, 100 * 1000 * 1000 };
+    assert(kevent(s.kq, NULL, 0, events, 2, &timeout) == 2);
+    for (int i = 0; i < 2; i++) {
+        int idx = (int)(intptr_t)events[i].udata;
+        assert(idx == 0 || idx == 1);
+        assert(events[i].ident == (uintptr_t)pair[idx]);
+        assert(events[i].filter == (idx == 0 ? EVFILT_READ : EVFILT_WRITE));
+    }
+    assert(events[0].udata != events[1].udata);
+
+    close(pair[0]);
+    close(pair[1]);
+    close(s.kq);
+    g_array_free(s.kq_regs, true);
+    g_array_free(s.poll_entries, true);
     return 0;
 }
 """
+
+
+def patched_kqueue_source():
+    source = "\n".join(line[1:] for line in QEMU_PATCH.read_text().splitlines()
+                       if line.startswith("+"))
+    types = source.index("typedef struct SlirpPollEntry {")
+    end_types = source.index("#endif", types)
+    sync = source.index("static void net_slirp_kq_sync(")
+    end_sync = source.index("\n}\n", sync) + 2
+    return source[types:end_types] + source[sync:end_sync]
 
 
 class SlirpFastTcpPatchTests(unittest.TestCase):
@@ -180,12 +206,12 @@ class SlirpFastTcpPatchTests(unittest.TestCase):
         self.assertNotIn("kq_idle_forever", patch)
 
     @unittest.skipUnless(sys.platform == "darwin", "kqueue EV_RECEIPT harness requires Darwin")
-    def test_darwin_kqueue_receipt_error_does_not_strand_registration(self):
+    def test_darwin_kqueue_reindexes_live_sockets_despite_failed_registration(self):
         with tempfile.TemporaryDirectory(prefix="omarchy-kq-test-") as temporary:
             root = Path(temporary)
             source = root / "kq-test.c"
             binary = root / "kq-test"
-            source.write_text(DARWIN_KQ_HARNESS)
+            source.write_text(DARWIN_KQ_HARNESS.replace("@@KQUEUE_SOURCE@@", patched_kqueue_source()))
             subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
                             str(source), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
