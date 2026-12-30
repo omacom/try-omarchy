@@ -989,7 +989,8 @@ int main(int argc, char **argv)
             assert(err == 0);
         }
 
-        /* 14e. Subdirectory moved outside the shared folder becomes unreachable (-ESTALE). */
+        /* 14e. Subdirectory moved outside the shared folder becomes unreachable (-ESTALE),
+         * including for already-open directory handles. */
         {
             struct fuse_mkdir_in md = { .mode = 0755 };
             send_op_two(core, FUSE_MKDIR, FUSE_ROOT_ID, &md, sizeof(md), "movable", 8, resp, sizeof(resp), &err);
@@ -1006,19 +1007,108 @@ int main(int argc, char **argv)
             send_op(core, FUSE_RELEASE, mv.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
             assert(err == 0);
 
+            send_op(core, FUSE_OPENDIR, mv.nodeid, &oi, sizeof(oi), resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_open_out mv_dh;
+            memcpy(&mv_dh, resp + sizeof(struct fuse_out_header), sizeof(mv_dh));
+
             char src_mv[PATH_MAX], dst_mv[PATH_MAX];
             snprintf(src_mv, sizeof(src_mv), "%s/movable", share_dir);
             snprintf(dst_mv, sizeof(dst_mv), "%s.moved_outside", outside_file);
             assert(rename(src_mv, dst_mv) == 0);
 
-            /* Cached dirfd for movable must now be rejected with -ESTALE. */
+            /* Cached dirfd and open directory handle must both reject with -ESTALE. */
             send_op(core, FUSE_LOOKUP, mv.nodeid, "inside", 7, resp, sizeof(resp), &err);
             assert(err == -116); /* -ESTALE */
+
+            struct fuse_read_in rdi = { .fh = mv_dh.fh, .offset = 0, .size = 4096 };
+            send_op(core, FUSE_READDIR, mv.nodeid, &rdi, sizeof(rdi), resp, sizeof(resp), &err);
+            assert(err == -116);
+            send_op(core, FUSE_READDIRPLUS, mv.nodeid, &rdi, sizeof(rdi), resp, sizeof(resp), &err);
+            assert(err == -116);
+
+            struct fuse_fsync_in fsi = { .fh = mv_dh.fh, .fsync_flags = 0 };
+            send_op(core, FUSE_FSYNCDIR, mv.nodeid, &fsi, sizeof(fsi), resp, sizeof(resp), &err);
+            assert(err == -116);
+
+            gin.getattr_flags = 0;
+            send_op(core, FUSE_GETATTR, mv.nodeid, &gin, sizeof(gin), resp, sizeof(resp), &err);
+            assert(err == -116);
+
+            struct fuse_getxattr_in gxi = { .size = 0 };
+            send_op(core, FUSE_LISTXATTR, mv.nodeid, &gxi, sizeof(gxi), resp, sizeof(resp), &err);
+            assert(err == -116);
+
+            rel.fh = mv_dh.fh;
+            send_op(core, FUSE_RELEASEDIR, mv.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
 
             char dst_in[PATH_MAX];
             snprintf(dst_in, sizeof(dst_in), "%s/inside", dst_mv);
             unlink(dst_in);
             rmdir(dst_mv);
+        }
+
+        /* 14g. Same-size host overwrite with restored mtime clears FOPEN_KEEP_CACHE. */
+        {
+            char hp[PATH_MAX];
+            snprintf(hp, sizeof(hp), "%s/same_size_mtime", share_dir);
+            int fd = open(hp, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            assert(fd >= 0);
+            assert(write(fd, "AAAA", 4) == 4);
+            close(fd);
+
+            struct stat st1;
+            assert(stat(hp, &st1) == 0);
+
+            send_op(core, FUSE_LOOKUP, FUSE_ROOT_ID, "same_size_mtime", 16, resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_entry_out se;
+            memcpy(&se, resp + sizeof(struct fuse_out_header), sizeof(se));
+
+            struct fuse_open_in ro = { .flags = 0 };
+            send_op(core, FUSE_OPEN, se.nodeid, &ro, sizeof(ro), resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_open_out o1;
+            memcpy(&o1, resp + sizeof(struct fuse_out_header), sizeof(o1));
+            rel.fh = o1.fh;
+            send_op(core, FUSE_RELEASE, se.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            /* Unmodified reopen keeps FOPEN_KEEP_CACHE. */
+            send_op(core, FUSE_OPEN, se.nodeid, &ro, sizeof(ro), resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_open_out o2;
+            memcpy(&o2, resp + sizeof(struct fuse_out_header), sizeof(o2));
+            assert((o2.open_flags & FOPEN_KEEP_CACHE) != 0);
+            rel.fh = o2.fh;
+            send_op(core, FUSE_RELEASE, se.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
+
+            /* Host overwrites same size and restores exact original mtime. */
+            fd = open(hp, O_WRONLY);
+            assert(fd >= 0);
+            assert(pwrite(fd, "BBBB", 4, 0) == 4);
+            close(fd);
+            struct timespec ts[2];
+#ifdef __APPLE__
+            ts[0] = st1.st_atimespec;
+            ts[1] = st1.st_mtimespec;
+#else
+            ts[0] = st1.st_atim;
+            ts[1] = st1.st_mtim;
+#endif
+            assert(utimensat(AT_FDCWD, hp, ts, 0) == 0);
+
+            /* Next OPEN must omit FOPEN_KEEP_CACHE because ctime advanced. */
+            send_op(core, FUSE_OPEN, se.nodeid, &ro, sizeof(ro), resp, sizeof(resp), &err);
+            assert(err == 0);
+            struct fuse_open_out o3;
+            memcpy(&o3, resp + sizeof(struct fuse_out_header), sizeof(o3));
+            assert((o3.open_flags & FOPEN_KEEP_CACHE) == 0);
+            rel.fh = o3.fh;
+            send_op(core, FUSE_RELEASE, se.nodeid, &rel, sizeof(rel), resp, sizeof(resp), &err);
+            assert(err == 0);
         }
 
         /* 14f. Repeated case-variant lookups stay bounded and succeed cleanly. */
@@ -1082,6 +1172,279 @@ int main(int argc, char **argv)
 '''
 
 
+C_SYNCFS_HOOK_HARNESS = r'''
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+static _Atomic uint64_t g_watch_ino = 0;
+static _Atomic int g_fsync_hits = 0;
+static _Atomic int g_inject_open_eio = 0;
+static char g_inject_name[64] = {0};
+
+static int test_hook_fsync(int fd)
+{
+    struct stat st;
+    uint64_t watch = atomic_load(&g_watch_ino);
+    if (watch != 0 && fstat(fd, &st) == 0 && (uint64_t)st.st_ino == watch) {
+        atomic_fetch_add(&g_fsync_hits, 1);
+    }
+    return fsync(fd);
+}
+
+static int test_hook_openat(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (atomic_load(&g_inject_open_eio) && path && g_inject_name[0] &&
+        strcmp(path, g_inject_name) == 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (flags & O_CREAT) {
+        return openat(dirfd, path, flags, mode);
+    }
+    return openat(dirfd, path, flags);
+}
+
+#define fsync test_hook_fsync
+#define openat test_hook_openat
+#include "hw/virtio/virtio-fs-local-core.c"
+#undef fsync
+#undef openat
+
+static _Atomic uint64_t g_unique = 1;
+
+static size_t send_op(VirtIOFSLocalCore *core, uint32_t opcode, uint64_t nodeid,
+                      const void *req_body, size_t req_len,
+                      void *resp_buf, size_t resp_cap, int32_t *err_out)
+{
+    struct fuse_in_header hdr = {
+        .len = (uint32_t)(sizeof(hdr) + req_len),
+        .opcode = opcode,
+        .unique = atomic_fetch_add(&g_unique, 1),
+        .nodeid = nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 42,
+    };
+    struct iovec in_iov[2] = {
+        { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+        { .iov_base = (void *)req_body, .iov_len = req_len },
+    };
+    struct iovec out_iov[1] = {
+        { .iov_base = resp_buf, .iov_len = resp_cap },
+    };
+    size_t n = virtio_fs_local_core_handle(core, in_iov, req_len ? 2 : 1,
+                                           out_iov, resp_cap ? 1 : 0);
+    if (err_out) {
+        if (n >= sizeof(struct fuse_out_header)) {
+            struct fuse_out_header oh;
+            memcpy(&oh, resp_buf, sizeof(oh));
+            assert(oh.unique == hdr.unique);
+            *err_out = oh.error;
+        } else {
+            *err_out = 0;
+        }
+    }
+    return n;
+}
+
+static size_t send_op_two(VirtIOFSLocalCore *core, uint32_t opcode,
+                          uint64_t nodeid,
+                          const void *a, size_t alen,
+                          const void *b, size_t blen,
+                          void *resp_buf, size_t resp_cap, int32_t *err_out)
+{
+    struct fuse_in_header hdr = {
+        .len = (uint32_t)(sizeof(hdr) + alen + blen),
+        .opcode = opcode,
+        .unique = atomic_fetch_add(&g_unique, 1),
+        .nodeid = nodeid,
+    };
+    struct iovec in_iov[3] = {
+        { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+        { .iov_base = (void *)a, .iov_len = alen },
+        { .iov_base = (void *)b, .iov_len = blen },
+    };
+    struct iovec out_iov[1] = {
+        { .iov_base = resp_buf, .iov_len = resp_cap },
+    };
+    size_t n = virtio_fs_local_core_handle(core, in_iov, 3, out_iov, 1);
+    assert(n >= sizeof(struct fuse_out_header));
+    struct fuse_out_header oh;
+    memcpy(&oh, resp_buf, sizeof(oh));
+    assert(oh.unique == hdr.unique);
+    *err_out = oh.error;
+    return n;
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    const char *share_dir = argv[1];
+    VirtIOFSLocalConfig cfg = {
+        .root_path = share_dir,
+        .cache_timeout_ms = 1000,
+        .writeback = false,
+        .guest_owner_uid = 1000,
+        .guest_owner_gid = 1000,
+    };
+    int init_err = 0;
+    VirtIOFSLocalCore *core = virtio_fs_local_core_new(&cfg, &init_err);
+    assert(core && init_err == 0);
+
+    uint8_t resp[4096];
+    int32_t err = 0;
+    struct fuse_init_in init_in = { .major = 7, .minor = 39, .max_readahead = 131072, .flags = FUSE_ATOMIC_O_TRUNC };
+    send_op(core, FUSE_INIT, 0, &init_in, sizeof(init_in), resp, sizeof(resp), &err);
+    assert(err == 0);
+
+    /* 1. Write + RELEASE + FORGET -> SYNCFS still fsyncs the file once. */
+    {
+        struct fuse_create_in ci = { .flags = 2U | (1U << 6) | (1U << 7), .mode = 0100644 };
+        send_op_two(core, FUSE_CREATE, FUSE_ROOT_ID, &ci, sizeof(ci), "forgotten.txt", 14, resp, sizeof(resp), &err);
+        assert(err == 0);
+        struct fuse_entry_out fe;
+        struct fuse_open_out fo;
+        memcpy(&fe, resp + sizeof(struct fuse_out_header), sizeof(fe));
+        memcpy(&fo, resp + sizeof(struct fuse_out_header) + sizeof(fe), sizeof(fo));
+
+        struct fuse_write_in wi = { .fh = fo.fh, .offset = 0, .size = 5 };
+        send_op_two(core, FUSE_WRITE, fe.nodeid, &wi, sizeof(wi), "hello", 5, resp, sizeof(resp), &err);
+        assert(err == 0);
+
+        struct fuse_release_in ri = { .fh = fo.fh };
+        send_op(core, FUSE_RELEASE, fe.nodeid, &ri, sizeof(ri), resp, sizeof(resp), &err);
+        assert(err == 0);
+        drain_deferred_closes(core);
+
+        struct fuse_forget_in fi = { .nlookup = 1 };
+        send_op(core, FUSE_FORGET, fe.nodeid, &fi, sizeof(fi), NULL, 0, NULL);
+
+        atomic_store(&g_watch_ino, fe.attr.ino);
+        atomic_store(&g_fsync_hits, 0);
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == 0);
+        assert(atomic_load(&g_fsync_hits) == 1);
+    }
+
+    /* 2. EIO on reopen returns -EIO and keeps the dirty entry for retry. */
+    {
+        struct fuse_create_in ci = { .flags = 2U | (1U << 6) | (1U << 7), .mode = 0100644 };
+        send_op_two(core, FUSE_CREATE, FUSE_ROOT_ID, &ci, sizeof(ci), "retry_eio.txt", 14, resp, sizeof(resp), &err);
+        assert(err == 0);
+        struct fuse_entry_out fe;
+        struct fuse_open_out fo;
+        memcpy(&fe, resp + sizeof(struct fuse_out_header), sizeof(fe));
+        memcpy(&fo, resp + sizeof(struct fuse_out_header) + sizeof(fe), sizeof(fo));
+
+        struct fuse_write_in wi = { .fh = fo.fh, .offset = 0, .size = 4 };
+        send_op_two(core, FUSE_WRITE, fe.nodeid, &wi, sizeof(wi), "sync", 4, resp, sizeof(resp), &err);
+        assert(err == 0);
+
+        struct fuse_release_in ri = { .fh = fo.fh };
+        send_op(core, FUSE_RELEASE, fe.nodeid, &ri, sizeof(ri), resp, sizeof(resp), &err);
+        assert(err == 0);
+        drain_deferred_closes(core);
+
+        struct fuse_forget_in fi = { .nlookup = 1 };
+        send_op(core, FUSE_FORGET, fe.nodeid, &fi, sizeof(fi), NULL, 0, NULL);
+
+        snprintf(g_inject_name, sizeof(g_inject_name), "retry_eio.txt");
+        atomic_store(&g_watch_ino, fe.attr.ino);
+        atomic_store(&g_fsync_hits, 0);
+        atomic_store(&g_inject_open_eio, 1);
+
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == -5); /* -EIO */
+        assert(atomic_load(&g_fsync_hits) == 0);
+
+        atomic_store(&g_inject_open_eio, 0);
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == 0);
+        assert(atomic_load(&g_fsync_hits) == 1);
+    }
+
+    /* 3. Truncate-only, attribute-only, and O_RDONLY|O_TRUNC changes mark dirty for SYNCFS. */
+    {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/meta_dirty.txt", share_dir);
+        int fd = open(p, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        assert(fd >= 0);
+        assert(write(fd, "0123456789", 10) == 10);
+        close(fd);
+
+        send_op(core, FUSE_LOOKUP, FUSE_ROOT_ID, "meta_dirty.txt", 15, resp, sizeof(resp), &err);
+        assert(err == 0);
+        struct fuse_entry_out fe;
+        memcpy(&fe, resp + sizeof(struct fuse_out_header), sizeof(fe));
+        atomic_store(&g_watch_ino, fe.attr.ino);
+
+        /* 3a. SETATTR truncate-only (FATTR_SIZE) -> SYNCFS fsyncs once. */
+        struct fuse_setattr_in si = { .valid = FATTR_SIZE, .size = 4 };
+        send_op(core, FUSE_SETATTR, fe.nodeid, &si, sizeof(si), resp, sizeof(resp), &err);
+        assert(err == 0);
+        atomic_store(&g_fsync_hits, 0);
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == 0);
+        assert(atomic_load(&g_fsync_hits) == 1);
+
+        /* 3b. SETATTR attribute-only (FATTR_MODE) -> SYNCFS fsyncs once. */
+        struct fuse_setattr_in sm = { .valid = FATTR_MODE, .mode = 0640 };
+        send_op(core, FUSE_SETATTR, fe.nodeid, &sm, sizeof(sm), resp, sizeof(resp), &err);
+        assert(err == 0);
+        atomic_store(&g_fsync_hits, 0);
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == 0);
+        assert(atomic_load(&g_fsync_hits) == 1);
+
+        /* 3c. OPEN(O_RDONLY | O_TRUNC) + RELEASE + FORGET -> SYNCFS fsyncs once. */
+        struct fuse_open_in oi = { .flags = 0U | (1U << 9) };
+        send_op(core, FUSE_OPEN, fe.nodeid, &oi, sizeof(oi), resp, sizeof(resp), &err);
+        assert(err == 0);
+        struct fuse_open_out oo;
+        memcpy(&oo, resp + sizeof(struct fuse_out_header), sizeof(oo));
+        struct fuse_release_in ri = { .fh = oo.fh };
+        send_op(core, FUSE_RELEASE, fe.nodeid, &ri, sizeof(ri), resp, sizeof(resp), &err);
+        assert(err == 0);
+        drain_deferred_closes(core);
+        struct fuse_forget_in fi = { .nlookup = 1 };
+        send_op(core, FUSE_FORGET, fe.nodeid, &fi, sizeof(fi), NULL, 0, NULL);
+
+        atomic_store(&g_fsync_hits, 0);
+        send_op(core, FUSE_SYNCFS, FUSE_ROOT_ID, NULL, 0, resp, sizeof(resp), &err);
+        assert(err == 0);
+        assert(atomic_load(&g_fsync_hits) == 1);
+    }
+
+    virtio_fs_local_core_free(core);
+    return 0;
+}
+'''
+
+
 class VirtIOFSLocalTests(unittest.TestCase):
     def test_pinned_patch(self):
         builder = BUILDER.read_text()
@@ -1132,6 +1495,47 @@ class VirtIOFSLocalTests(unittest.TestCase):
                 check=True,
             )
             subprocess.run([str(binary), str(share), str(outside)], check=True, timeout=30)
+
+    def test_syncfs_durability_and_error_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "include/hw/virtio").mkdir(parents=True)
+            (work / "hw/virtio").mkdir(parents=True)
+            (work / "include/hw/virtio/virtio-fs-local-core.h").write_text(
+                added_file("include/hw/virtio/virtio-fs-local-core.h")
+            )
+            (work / "hw/virtio/virtio-fs-local-core.c").write_text(
+                added_file("hw/virtio/virtio-fs-local-core.c")
+            )
+            (work / "test-syncfs.c").write_text(C_SYNCFS_HOOK_HARNESS)
+
+            share = work / "share"
+            share.mkdir()
+
+            binary = work / "test-virtio-fs-syncfs"
+            subprocess.run(
+                [
+                    "cc",
+                    "-std=gnu11",
+                    "-O2",
+                    "-mmacosx-version-min=15.0",
+                    "-Werror=unguarded-availability-new",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pthread",
+                    "-DVIRTIO_FS_LOCAL_STANDALONE",
+                    "-I",
+                    str(work),
+                    "-I",
+                    str(work / "include"),
+                    str(work / "test-syncfs.c"),
+                    "-o",
+                    str(binary),
+                ],
+                check=True,
+            )
+            subprocess.run([str(binary), str(share)], check=True, timeout=30)
 
 
 if __name__ == "__main__":

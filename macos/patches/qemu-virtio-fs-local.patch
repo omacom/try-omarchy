@@ -23,7 +23,7 @@ new file mode 100644
 index 0000000..116a195
 --- /dev/null
 +++ b/hw/virtio/virtio-fs-local-core.c
-@@ -0,0 +1,5030 @@
+@@ -0,0 +1,5195 @@
 +/*
 + * Local POSIX/Darwin FUSE core for QEMU's in-process virtio-fs-pci device.
 + *
@@ -163,6 +163,8 @@ index 0000000..116a195
 +    FsDirHandle *open_dirs;
 +
 +    bool dirty_for_sync;
++    uint64_t dirty_gen;
++    uint64_t last_sync_epoch;
 +    struct FsInode *dirty_prev;
 +    struct FsInode *dirty_next;
 +
@@ -170,6 +172,8 @@ index 0000000..116a195
 +    int64_t cached_size;
 +    int64_t cached_mtime_sec;
 +    uint32_t cached_mtime_nsec;
++    int64_t cached_ctime_sec;
++    uint32_t cached_ctime_nsec;
 +
 +    struct FsInode *node_next;
 +    struct FsInode *host_next;
@@ -239,6 +243,7 @@ index 0000000..116a195
 +
 +    FsInode *dirty_head;
 +    FsInode *dirty_tail;
++    uint64_t sync_epoch;
 +
 +    FsInode *lru_head;
 +    FsInode *lru_tail;
@@ -670,6 +675,8 @@ index 0000000..116a195
 +    inode->cached_size = (int64_t)st->st_size;
 +    inode->cached_mtime_sec = ms;
 +    inode->cached_mtime_nsec = mns;
++    inode->cached_ctime_sec = cs;
++    inode->cached_ctime_nsec = cns;
 +}
 +
 +static bool inode_attr_matches_locked(const FsInode *inode,
@@ -683,7 +690,9 @@ index 0000000..116a195
 +    stat_times(st, &as, &ans, &ms, &mns, &cs, &cns);
 +    return inode->cached_size == (int64_t)st->st_size &&
 +           inode->cached_mtime_sec == ms &&
-+           inode->cached_mtime_nsec == mns;
++           inode->cached_mtime_nsec == mns &&
++           inode->cached_ctime_sec == cs &&
++           inode->cached_ctime_nsec == cns;
 +}
 +
 +static void fill_timeouts(const VirtIOFSLocalCore *core,
@@ -858,7 +867,7 @@ index 0000000..116a195
 +    }
 +}
 +
-+static void mark_inode_dirty_locked(VirtIOFSLocalCore *core, FsInode *inode)
++static void requeue_inode_dirty_locked(VirtIOFSLocalCore *core, FsInode *inode)
 +{
 +    if (!inode || inode->nodeid == FUSE_ROOT_ID || inode->dirty_for_sync) {
 +        return;
@@ -872,6 +881,16 @@ index 0000000..116a195
 +        core->dirty_tail = inode;
 +    }
 +    core->dirty_head = inode;
++}
++
++static void mark_inode_dirty_locked(VirtIOFSLocalCore *core, FsInode *inode)
++{
++    if (!inode || inode->nodeid == FUSE_ROOT_ID) {
++        return;
++    }
++    inode->dirty_gen++;
++    inode->last_sync_epoch = 0;
++    requeue_inode_dirty_locked(core, inode);
 +}
 +
 +static void clear_inode_dirty_locked(VirtIOFSLocalCore *core, FsInode *inode)
@@ -1103,7 +1122,8 @@ index 0000000..116a195
 +        return;
 +    }
 +    if (inode->nlookup > 0 || inode->open_refs > 0 || inode->refcnt > 0 ||
-+        inode->dir_fd_users > 0 || inode->child_count > 0) {
++        inode->dir_fd_users > 0 || inode->child_count > 0 ||
++        (inode->dirty_for_sync && inode->names != NULL)) {
 +        return;
 +    }
 +
@@ -1751,6 +1771,30 @@ index 0000000..116a195
 +    return NULL;
 +}
 +
++static bool dir_handle_inside_root(VirtIOFSLocalCore *core, FsDirHandle *dh)
++{
++    uint64_t nodeid = dh->inode ? dh->inode->nodeid : 0;
++    if (nodeid == FUSE_ROOT_ID) {
++        return true;
++    }
++    if (dirfd_inside_root(core, dh->fd)) {
++        return true;
++    }
++    pthread_mutex_lock(&core->lock);
++    if (dh->inode) {
++        dh->inode->stale = true;
++        host_table_remove_locked(core, dh->inode);
++        if (dh->inode->dir_fd_users == 0 && dh->inode->dir_fd >= 0) {
++            int stale_fd = dh->inode->dir_fd;
++            dh->inode->dir_fd = -1;
++            lru_remove_locked(core, dh->inode);
++            close(stale_fd);
++        }
++    }
++    pthread_mutex_unlock(&core->lock);
++    return false;
++}
++
 +static FsDirHandle *acquire_dh(VirtIOFSLocalCore *core, uint64_t dh_id)
 +{
 +    pthread_mutex_lock(&core->lock);
@@ -2135,6 +2179,10 @@ index 0000000..116a195
 +
 +    FsDirHandle *open_dh = acquire_any_inode_dh(core, nodeid);
 +    if (open_dh) {
++        if (!dir_handle_inside_root(core, open_dh)) {
++            release_dh_ref(core, open_dh);
++            return ESTALE;
++        }
 +        int rc = fstat(open_dh->fd, st);
 +        int err = rc < 0 ? errno : 0;
 +        release_dh_ref(core, open_dh);
@@ -2443,11 +2491,14 @@ index 0000000..116a195
 +                                 virtio_fs_local_errno_to_linux(err));
 +    }
 +
-+    if (in.valid & (FATTR_SIZE | FATTR_MTIME | FATTR_MTIME_NOW)) {
++    if (in.valid & (FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_SIZE |
++                    FATTR_ATIME | FATTR_MTIME |
++                    FATTR_ATIME_NOW | FATTR_MTIME_NOW)) {
 +        pthread_mutex_lock(&core->lock);
 +        FsInode *inode = find_inode_by_id_locked(core, hdr->nodeid);
 +        if (inode) {
 +            inode->attr_cached = false;
++            mark_inode_dirty_locked(core, inode);
 +        }
 +        pthread_mutex_unlock(&core->lock);
 +    }
@@ -3255,6 +3306,7 @@ index 0000000..116a195
 +        break;
 +    }
 +
++    bool mutated = (in.flags & LINUX_O_TRUNC) != 0;
 +    if (fd >= 0 && (in.flags & LINUX_O_TRUNC) && !rdonly_trunc) {
 +        if (ftruncate(fd, 0) < 0 || fstat(fd, &st) < 0) {
 +            err = errno;
@@ -3264,7 +3316,9 @@ index 0000000..116a195
 +    }
 +    if (fd >= 0 && (in.open_flags & FUSE_OPEN_KILL_SUIDGID) &&
 +        (st.st_mode & (S_ISUID | S_ISGID))) {
-+        fchmod(fd, st.st_mode & 0777);
++        if (fchmod(fd, st.st_mode & 0777) == 0) {
++            mutated = true;
++        }
 +        fstat(fd, &st);
 +    }
 +
@@ -3286,6 +3340,9 @@ index 0000000..116a195
 +                      !(in.flags & LINUX_O_TRUNC) &&
 +                      inode_attr_matches_locked(pinned_inode, &st);
 +    record_inode_attr_locked(pinned_inode, &st);
++    if (mutated) {
++        mark_inode_dirty_locked(core, pinned_inode);
++    }
 +
 +    bool writable = (in.flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY;
 +    bool append = ((in.flags & LINUX_O_APPEND) != 0) && !core->writeback_active;
@@ -3374,6 +3431,7 @@ index 0000000..116a195
 +    }
 +    int err = fd < 0 ? errno : 0;
 +    struct stat st;
++    bool create_mutated = created || ((in.flags & LINUX_O_TRUNC) != 0);
 +    if (fd >= 0) {
 +        if (fstat(fd, &st) < 0) {
 +            err = errno;
@@ -3405,7 +3463,9 @@ index 0000000..116a195
 +                    }
 +                } else if ((in.open_flags & FUSE_OPEN_KILL_SUIDGID) &&
 +                           (st.st_mode & (S_ISUID | S_ISGID))) {
-+                    fchmod(fd, st.st_mode & 0777);
++                    if (fchmod(fd, st.st_mode & 0777) == 0) {
++                        create_mutated = true;
++                    }
 +                    fstat(fd, &st);
 +                }
 +            }
@@ -3440,6 +3500,9 @@ index 0000000..116a195
 +        core, hdr->nodeid, name, &st, true,
 +        &pre.inode, &pre.link, &pre.name, &alloc_err);
 +    record_inode_attr_locked(child, &st);
++    if (create_mutated) {
++        mark_inode_dirty_locked(core, child);
++    }
 +    bool writable = (in.flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY;
 +    bool append = ((in.flags & LINUX_O_APPEND) != 0) &&
 +                  !core->writeback_active;
@@ -3725,6 +3788,11 @@ index 0000000..116a195
 +        if (!dh) {
 +            return write_reply_error(out_iov, out_niov, hdr->unique, EBADF);
 +        }
++        if (!dir_handle_inside_root(core, dh)) {
++            release_dh_ref(core, dh);
++            return write_reply_error(out_iov, out_niov, hdr->unique,
++                                     virtio_fs_local_errno_to_linux(ESTALE));
++        }
 +        rc = host_fsync_durable(dh->fd);
 +        err = rc < 0 ? errno : 0;
 +        release_dh_ref(core, dh);
@@ -3733,11 +3801,19 @@ index 0000000..116a195
 +        if (!h) {
 +            return write_reply_error(out_iov, out_niov, hdr->unique, EBADF);
 +        }
++        uint64_t dirty_gen = 0;
++        if (h->inode) {
++            pthread_mutex_lock(&core->lock);
++            dirty_gen = h->inode->dirty_gen;
++            pthread_mutex_unlock(&core->lock);
++        }
 +        rc = host_fsync_durable(h->fd);
 +        err = rc < 0 ? errno : 0;
 +        if (!err && h->inode) {
 +            pthread_mutex_lock(&core->lock);
-+            clear_inode_dirty_locked(core, h->inode);
++            if (h->inode->dirty_gen == dirty_gen) {
++                clear_inode_dirty_locked(core, h->inode);
++            }
 +            pthread_mutex_unlock(&core->lock);
 +        }
 +        release_fh_ref(core, h);
@@ -3828,6 +3904,11 @@ index 0000000..116a195
 +    FsDirHandle *dh = acquire_dh(core, in.fh);
 +    if (!dh) {
 +        return write_reply_error(out_iov, out_niov, hdr->unique, EBADF);
++    }
++    if (!dir_handle_inside_root(core, dh)) {
++        release_dh_ref(core, dh);
++        return write_reply_error(out_iov, out_niov, hdr->unique,
++                                 virtio_fs_local_errno_to_linux(ESTALE));
 +    }
 +
 +    size_t max_out = iov_total_bytes(out_iov, out_niov);
@@ -4054,6 +4135,10 @@ index 0000000..116a195
 +{
 +    int first_err = 0;
 +
++    pthread_mutex_lock(&core->lock);
++    uint64_t sync_epoch = ++core->sync_epoch;
++    pthread_mutex_unlock(&core->lock);
++
 +    /* Enable fsync on deferred closes before scanning open handles. */
 +    begin_deferred_close_sync(core);
 +
@@ -4062,6 +4147,7 @@ index 0000000..116a195
 +        uint64_t min_fh = 0;
 +        for (;;) {
 +            FsFileHandle *batch[64];
++            uint64_t batch_gens[64];
 +            size_t n = 0;
 +            uint64_t batch_max = 0;
 +
@@ -4093,6 +4179,7 @@ index 0000000..116a195
 +            }
 +            for (size_t i = 0; i < n; i++) {
 +                batch[i]->refcnt++;
++                batch_gens[i] = batch[i]->inode ? batch[i]->inode->dirty_gen : 0;
 +            }
 +            pthread_mutex_unlock(&core->lock);
 +
@@ -4101,12 +4188,23 @@ index 0000000..116a195
 +            }
 +            for (size_t i = 0; i < n; i++) {
 +                if (batch[i]->writable) {
-+                    if (fsync(batch[i]->fd) < 0 && first_err == 0 &&
++                    if (fsync(batch[i]->fd) < 0 &&
 +                        errno != EINVAL && errno != EROFS) {
-+                        first_err = errno;
++                        int err = errno;
++                        if (first_err == 0) {
++                            first_err = err;
++                        }
++                        if (batch[i]->inode) {
++                            pthread_mutex_lock(&core->lock);
++                            batch[i]->inode->last_sync_epoch = sync_epoch;
++                            requeue_inode_dirty_locked(core, batch[i]->inode);
++                            pthread_mutex_unlock(&core->lock);
++                        }
 +                    } else if (batch[i]->inode) {
 +                        pthread_mutex_lock(&core->lock);
-+                        clear_inode_dirty_locked(core, batch[i]->inode);
++                        if (batch[i]->inode->dirty_gen == batch_gens[i]) {
++                            clear_inode_dirty_locked(core, batch[i]->inode);
++                        }
 +                        pthread_mutex_unlock(&core->lock);
 +                    }
 +                }
@@ -4124,20 +4222,24 @@ index 0000000..116a195
 +        first_err = close_err;
 +    }
 +
-+    /* Flush previously-closed dirty files that were written without fsync(). */
++    /* Flush previously-closed dirty files that were modified without fsync(). */
 +    for (;;) {
 +        FsInode *dirty_batch[64];
 +        uint64_t dirty_ids[64];
 +        size_t dn = 0;
 +
 +        pthread_mutex_lock(&core->lock);
-+        while (core->dirty_head && dn < 64) {
-+            FsInode *in = core->dirty_head;
-+            clear_inode_dirty_locked(core, in);
-+            in->refcnt++;
-+            dirty_batch[dn] = in;
-+            dirty_ids[dn] = in->nodeid;
-+            dn++;
++        for (FsInode *cur = core->dirty_head; cur && dn < 64; ) {
++            FsInode *next = cur->dirty_next;
++            if (cur->last_sync_epoch != sync_epoch) {
++                cur->last_sync_epoch = sync_epoch;
++                clear_inode_dirty_locked(core, cur);
++                cur->refcnt++;
++                dirty_batch[dn] = cur;
++                dirty_ids[dn] = cur->nodeid;
++                dn++;
++            }
++            cur = next;
 +        }
 +        pthread_mutex_unlock(&core->lock);
 +
@@ -4145,6 +4247,7 @@ index 0000000..116a195
 +            break;
 +        }
 +        for (size_t i = 0; i < dn; i++) {
++            bool retry = false;
 +            for (int attempt = 0; attempt < 32; attempt++) {
 +                uint64_t parent_id = 0;
 +                char name[VIRTIO_FS_NAME_MAX + 1];
@@ -4160,35 +4263,71 @@ index 0000000..116a195
 +                int pfd = acquire_dirfd(core, parent_id, &parent);
 +                if (pfd < 0) {
 +                    int e = errno;
-+                    if ((e == ENOENT || e == ENOTDIR || e == ESTALE) &&
-+                        drop_stale_alias_has_more(core, dirty_ids[i], parent_id,
-+                                                  name, e == ESTALE)) {
-+                        continue;
++                    if (e == ENOENT || e == ENOTDIR || e == ESTALE) {
++                        if (drop_stale_alias_has_more(core, dirty_ids[i],
++                                                      parent_id, name,
++                                                      e == ESTALE)) {
++                            continue;
++                        }
++                        break;
 +                    }
++                    if (first_err == 0) {
++                        first_err = e;
++                    }
++                    retry = true;
 +                    break;
 +                }
 +                struct stat st;
 +                int fd = open_verified_inode_fd(pfd, name, file_type, false,
 +                                                want_dev, want_ino, &st);
 +                int open_err = fd < 0 ? errno : 0;
-+                release_dirfd(core, parent);
 +                if (fd >= 0) {
-+                    if (fsync(fd) < 0 && first_err == 0 &&
++                    release_dirfd(core, parent);
++                    if (fsync(fd) < 0 &&
 +                        errno != EINVAL && errno != EROFS) {
-+                        first_err = errno;
++                        int err = errno;
++                        if (first_err == 0) {
++                            first_err = err;
++                        }
++                        retry = true;
 +                    }
 +                    close(fd);
 +                    break;
 +                }
-+                if ((open_err == ENOENT || open_err == ENOTDIR ||
-+                     open_err == ESTALE) &&
-+                    drop_stale_alias_has_more(core, dirty_ids[i], parent_id,
-+                                              name, open_err == ESTALE)) {
-+                    continue;
++                if (open_err == ENOENT || open_err == ENOTDIR ||
++                    open_err == ESTALE) {
++                    release_dirfd(core, parent);
++                    if (drop_stale_alias_has_more(core, dirty_ids[i],
++                                                  parent_id, name,
++                                                  open_err == ESTALE)) {
++                        continue;
++                    }
++                    break;
 +                }
++                if ((S_ISLNK(file_type) && open_err == EOPNOTSUPP) ||
++                    open_err == EACCES) {
++                    if (fsync(pfd) < 0 &&
++                        errno != EINVAL && errno != EROFS) {
++                        int err = errno;
++                        if (first_err == 0) {
++                            first_err = err;
++                        }
++                        retry = true;
++                    }
++                    release_dirfd(core, parent);
++                    break;
++                }
++                release_dirfd(core, parent);
++                if (first_err == 0) {
++                    first_err = open_err;
++                }
++                retry = true;
 +                break;
 +            }
 +            pthread_mutex_lock(&core->lock);
++            if (retry) {
++                requeue_inode_dirty_locked(core, dirty_batch[i]);
++            }
 +            dirty_batch[i]->refcnt--;
 +            maybe_free_inode_locked(core, dirty_batch[i]);
 +            pthread_mutex_unlock(&core->lock);
@@ -4236,6 +4375,11 @@ index 0000000..116a195
 +
 +    FsDirHandle *dh = acquire_any_inode_dh(core, nodeid);
 +    if (dh) {
++        if (!dir_handle_inside_root(core, dh)) {
++            release_dh_ref(core, dh);
++            errno = ESTALE;
++            return -1;
++        }
 +        *dh_out = dh;
 +        return dh->fd;
 +    }
@@ -4539,6 +4683,16 @@ index 0000000..116a195
 +    int err = rc < 0 ? errno : 0;
 +    release_xattr_fd(core, fh, dh, mfd);
 +
++    if (!err) {
++        pthread_mutex_lock(&core->lock);
++        FsInode *inode = find_inode_by_id_locked(core, hdr->nodeid);
++        if (inode) {
++            inode->attr_cached = false;
++            mark_inode_dirty_locked(core, inode);
++        }
++        pthread_mutex_unlock(&core->lock);
++    }
++
 +    return write_reply_error(out_iov, out_niov, hdr->unique,
 +                             err ? virtio_fs_local_errno_to_linux(err) : 0);
 +}
@@ -4574,6 +4728,16 @@ index 0000000..116a195
 +#endif
 +    int err = rc < 0 ? errno : 0;
 +    release_xattr_fd(core, fh, dh, mfd);
++
++    if (!err) {
++        pthread_mutex_lock(&core->lock);
++        FsInode *inode = find_inode_by_id_locked(core, hdr->nodeid);
++        if (inode) {
++            inode->attr_cached = false;
++            mark_inode_dirty_locked(core, inode);
++        }
++        pthread_mutex_unlock(&core->lock);
++    }
 +
 +    return write_reply_error(out_iov, out_niov, hdr->unique,
 +                             err ? virtio_fs_local_errno_to_linux(err) : 0);
@@ -4935,6 +5099,7 @@ index 0000000..116a195
 +    core->lru_tail = NULL;
 +    core->dirty_head = NULL;
 +    core->dirty_tail = NULL;
++    core->sync_epoch = 0;
 +    core->dirfd_count = 0;
 +    core->inode_count = 0;
 +    core->reserved_inode_slots = 0;
