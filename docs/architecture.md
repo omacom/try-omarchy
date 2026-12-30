@@ -340,11 +340,9 @@ guest updates itself. Disks from earlier direct-boot versions of the app
 attached read-only so `try-omarchy-import-previous` in the guest can copy the
 user's files.
 
-Resources set the virtual disk capacity, 64 GiB by default. The launcher
-grows the disk file sparsely and never shrinks it;
-`try-omarchy-grow-root.service` grows the root partition and btrfs to fill
-the disk at boot. APFS allocates blocks as guest writes arrive, so the
-capacity does not reserve host space.
+Resources set the virtual disk capacity, 64 GiB by default. The launcher grows the disk file sparsely and never shrinks it; `try-omarchy-grow-root.service` grows the root partition and btrfs to fill the disk at boot. APFS allocates blocks as guest writes arrive, so the capacity does not reserve host space.
+
+The root `virtio-blk-pci` device runs on a dedicated QEMU `iothread` (`omarchy-blk-io`) with adaptive polling and four queues, and `qemu-darwin-blk-iothread.patch` executes buffered regular-file writes (up to 4 MiB), flushes, and small reads (up to 64 KiB) directly inside that `iothread` on macOS while keeping larger transfers, direct or misaligned I/O, and maintenance commands on the thread pool. Inside the guest, `/usr/lib/sysctl.d/99-try-omarchy-disk.conf` sorts after Omarchy's `99-omarchy-sysctl.conf` to set `vm.dirty_background_bytes` to 8 MiB system-wide (which clears `vm.dirty_background_ratio`; override with `/etc/sysctl.d/99-try-omarchy-disk.conf` or a `zz-*.conf` drop-in, or mask by symlinking `/etc/sysctl.d/99-try-omarchy-disk.conf` to `/dev/null`), and `try-omarchy-disk-tuning.service` converts single-device btrfs `DUP` metadata and system chunks to `single` once (trading away Btrfs's duplicate copy for localized metadata corruption recovery within the image file, recording `/var/lib/try-omarchy/btrfs-metadata-single-applied` so an administrator's later `sudo btrfs balance start -mconvert=dup /` is kept; mask `try-omarchy-disk-tuning.service` to prevent future runs) and remounts unmodified bare factory `compress=zstd` mounts to `compress=zstd:1` while preserving live VFS mount flags.
 
 The workspace does not have to live in Application Support. The start menu can
 put it in any folder the user picks, including one on an external drive, and the

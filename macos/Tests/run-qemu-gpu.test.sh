@@ -372,6 +372,12 @@ output=$(launch)
 assert_not_contains "$output" "tryomarchy.package"
 assert_not_contains "$output" "tryomarchy.ssh_access"
 assert_not_contains "$output" "Launch phase: preparing"
+assert_contains "$output" "-object iothread,id=omarchy-blk-io,poll-max-ns=32768"
+assert_contains "$output" "virtio-blk-pci,drive=omarchy-root,serial=omarchy-root,bootindex=0,iothread=omarchy-blk-io,num-queues=4"
+launch_env=(OMARCHY_QEMU_GPU_CPUS=6)
+output=$(launch)
+assert_contains "$output" "virtio-blk-pci,drive=omarchy-root,serial=omarchy-root,bootindex=0,iothread=omarchy-blk-io,num-queues=4"
+launch_env=()
 
 # --- a VM from an earlier direct-boot version is attached read-only ----------------
 assert_not_contains "$output" "omarchy-previous"

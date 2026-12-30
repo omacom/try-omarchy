@@ -54,7 +54,7 @@ The VM's drive must be APFS. Don't unplug an external drive while Omarchy is run
 Set CPU cores, memory and the maximum disk size in **Resources → Configure…**. Changes apply at the next launch.
 
 - **Memory** defaults to 8 GiB on Macs with 16 GiB or more, and 4 GiB otherwise. At least 4 GiB always stays with macOS. Memory Omarchy isn't using goes back to macOS.
-- **Disk** defaults to 64 GiB. It takes space on the Mac only as Omarchy fills it. You can make it bigger later, but not smaller.
+- **Disk** defaults to 64 GiB. It takes space on the Mac only as Omarchy fills it. You can make it bigger later, but not smaller. Because the virtual disk is one file on the Mac's APFS SSD, `try-omarchy` tunes the guest btrfs root once to store single-copy metadata (trading away Btrfs's second copy that could otherwise recover from localized metadata corruption within the image file, in exchange for much faster writes and database commits), uses faster `compress=zstd:1` when `/etc/fstab` keeps the default bare `compress=zstd`, and lowers Linux's background writeback threshold to 8 MiB via `/usr/lib/sysctl.d/99-try-omarchy-disk.conf`. To prevent future runs of the disk-tuning service (for example before upgrading, or to disable the compression remount and any conversion retries), run `sudo systemctl mask try-omarchy-disk-tuning.service`; masking does not undo a conversion that has already completed. To restore duplicate btrfs metadata afterward, run `sudo btrfs balance start -mconvert=dup /` (the one-time stamp preserves that choice on later boots). To override or disable the writeback threshold, create `/etc/sysctl.d/99-try-omarchy-disk.conf` (or a `zz-*.conf` drop-in), or symlink `/etc/sysctl.d/99-try-omarchy-disk.conf` to `/dev/null`.
 
 ## Video acceleration
 

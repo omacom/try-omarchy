@@ -856,7 +856,8 @@ qemu_args=(
   -monitor none
   -qmp "unix:$qmp_socket,server=on,wait=off"
   -drive "if=none,id=omarchy-root,file=${working_disk//,/,,},format=raw,media=disk,cache=writeback"
-  -device 'virtio-blk-pci,drive=omarchy-root,serial=omarchy-root,bootindex=0'
+  -object 'iothread,id=omarchy-blk-io,poll-max-ns=32768'
+  -device 'virtio-blk-pci,drive=omarchy-root,serial=omarchy-root,bootindex=0,iothread=omarchy-blk-io,num-queues=4'
   -device "virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=$display_count,xres=$gpu_xres,yres=$gpu_yres,${gpu_video}romfile="
   -display "cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$full_screen,full-grab=on,immersive=$immersive,swap-opt-cmd=off$cocoa_host_keys$cocoa_media_keys$cocoa_release_key"
   -device 'virtio-keyboard-pci,romfile='

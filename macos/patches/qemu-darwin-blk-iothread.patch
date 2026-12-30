@@ -1,0 +1,80 @@
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -35,4 +35,5 @@
+ #include "trace.h"
+ #include "block/thread-pool.h"
++#include "qemu/main-loop.h"
+ #include "qemu/iov.h"
+ #include "block/raw-aio.h"
+@@ -178,4 +179,5 @@
+     bool use_linux_io_uring:1;
+     bool use_mpath:1;
++    bool is_regular_file:1;
+     int page_cache_inconsistent; /* errno from fdatasync failure */
+     bool has_fallocate;
+@@ -828,5 +830,6 @@
+ 
+     bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP | BDRV_REQ_NO_FALLBACK;
+-    if (S_ISREG(st.st_mode)) {
++    s->is_regular_file = S_ISREG(st.st_mode);
++    if (s->is_regular_file) {
+         /* When extending regular files, we get zeros from the OS */
+         bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
+@@ -2497,8 +2500,57 @@
+     g_free(buf);
+     return result;
++}
++
++#ifdef __APPLE__
++#define RAW_DARWIN_INLINE_READ_MAX (64 * 1024)
++#define RAW_DARWIN_INLINE_WRITE_MAX (4 * 1024 * 1024)
++
++static bool raw_darwin_should_run_inline(ThreadPoolFunc func, const void *arg)
++{
++    AioContext *ctx = qemu_get_current_aio_context();
++    const RawPosixAIOData *aiocb = arg;
++    const BDRVRawState *s;
++    int req_type;
++
++    if (!ctx || ctx == qemu_get_aio_context() || bql_locked() || !aiocb ||
++        !aiocb->bs || !aiocb->bs->opaque) {
++        return false;
++    }
++
++    s = aiocb->bs->opaque;
++    if (s->type != FTYPE_FILE || !s->is_regular_file ||
++        (s->open_flags & O_DIRECT)) {
++        return false;
++    }
++
++    req_type = aiocb->aio_type & QEMU_AIO_TYPE_MASK;
++
++    if (func == handle_aiocb_flush) {
++        return req_type == QEMU_AIO_FLUSH;
++    }
++
++    if (func == handle_aiocb_rw) {
++        if (aiocb->aio_type & QEMU_AIO_MISALIGNED) {
++            return false;
++        }
++        if (req_type == QEMU_AIO_WRITE || req_type == QEMU_AIO_ZONE_APPEND) {
++            return aiocb->aio_nbytes <= RAW_DARWIN_INLINE_WRITE_MAX;
++        }
++        if (req_type == QEMU_AIO_READ) {
++            return aiocb->aio_nbytes <= RAW_DARWIN_INLINE_READ_MAX;
++        }
++    }
++
++    return false;
+ }
++#endif
+ 
+ static int coroutine_fn raw_thread_pool_submit(ThreadPoolFunc func, void *arg)
+ {
++#ifdef __APPLE__
++    if (raw_darwin_should_run_inline(func, arg)) {
++        return func(arg);
++    }
++#endif
+     return thread_pool_submit_co(func, arg);
+ }

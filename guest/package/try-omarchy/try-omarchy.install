@@ -1,6 +1,6 @@
 # Units are enabled through presets on first install; later upgrades keep the
 # administrator's choices. systemd and udev reload through their own pacman hooks.
-_units='try-omarchy-host-config.service try-omarchy-grow-root.service try-omarchy-ssh-access.service try-omarchy-guest-status.service
+_units='try-omarchy-host-config.service try-omarchy-grow-root.service try-omarchy-disk-tuning.service try-omarchy-ssh-access.service try-omarchy-guest-status.service
 try-omarchy-package-install.service omarchy-native-battery-bridge.service omarchy-native-fido-bridge.service omarchy-native-mac-share.service
 try-omarchy-locale.service try-omarchy-timezone.service try-omarchy-clock-recovery.timer'
 _user_units='omarchy-native-audio-bridge.service omarchy-native-camera-bridge.service
@@ -101,6 +101,13 @@ post_upgrade() {
   if [ "$(vercmp "$1" 0.1.0-59)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-59)" -lt 0 ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl try-restart --no-block 'try-omarchy-onepassword-touch-id@*.service' 'try-omarchy-bitwarden-touch-id@*.service' >/dev/null 2>&1 || true
+  fi
+  if [ "$(vercmp "$1" 0.1.0-60)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-60)" -lt 0 ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl preset try-omarchy-disk-tuning.service >/dev/null 2>&1 || true
+    if [ "$(systemctl is-enabled try-omarchy-disk-tuning.service 2>/dev/null)" = enabled ]; then
+      systemctl start --no-block try-omarchy-disk-tuning.service >/dev/null 2>&1 || true
+    fi
   fi
   _reload_logind
 }
