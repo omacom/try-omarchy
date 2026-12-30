@@ -58,7 +58,7 @@ Set CPU cores, memory and the maximum disk size in **Resources → Configure…*
 
 ## Video acceleration
 
-Turn on **Virtual Machine → Video Acceleration** (Beta) to use macOS VideoToolbox for H.264 and HEVC decoding and encoding in apps that use VA-API instead of the CPU. Changes apply at the next launch.
+Turn on **Virtual Machine → Video Acceleration** (Beta) to use macOS VideoToolbox for H.264 and HEVC decoding and encoding in apps that use VA-API instead of the CPU. On Apple Silicon M3 and newer Macs, this also enables AV1 hardware decoding. M1 and M2 Macs stay on H.264 and HEVC, and AV1 hardware encoding is not supported. Changes apply at the next launch.
 
 ## Starting over
 

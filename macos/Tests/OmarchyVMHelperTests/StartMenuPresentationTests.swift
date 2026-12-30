@@ -255,7 +255,7 @@ struct StartMenuPresentationTests {
     @Test("video acceleration guidance distinguishes VideoToolbox and CPU codecs")
     func videoAccelerationGuidance() {
         #expect(StartMenuPresentation.videoAccelerationDetail(isEnabled: true)
-            == "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding.")
+            == "Uses macOS VideoToolbox for H.264 and HEVC decoding and encoding, and AV1 decoding on M3 and newer.")
         #expect(StartMenuPresentation.videoAccelerationDetail(isEnabled: false)
             == "Video decoding and encoding use the CPU.")
     }

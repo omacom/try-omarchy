@@ -345,7 +345,18 @@ if [[ -n $qmp ]] && hypr; then
 fi
 
 log "Mac integrations on upgraded VM"
-guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "${OMARCHY_QEMU_GPU_VIDEO:-0}" 2>&1 | record
+video_accel=${OMARCHY_QEMU_GPU_VIDEO:-0}
+expect_av1=0
+if [[ $video_accel == 1 ]]; then
+  expect_av1=$(/usr/bin/python3 -c '
+import ctypes
+vt = ctypes.CDLL("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox")
+vt.VTIsHardwareDecodeSupported.argtypes = [ctypes.c_uint32]
+vt.VTIsHardwareDecodeSupported.restype = ctypes.c_bool
+print(1 if vt.VTIsHardwareDecodeSupported(0x61763031) else 0)
+')
+fi
+guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "$video_accel" "$expect_av1" 2>&1 | record
 [[ $(cat "$share/e2e-from-guest.txt" 2>/dev/null) == "$share_token" ]] &&
   pass "the Mac reads what the upgraded guest wrote to the share" ||
   miss "the Mac does not see the upgraded guest's file in the shared folder"

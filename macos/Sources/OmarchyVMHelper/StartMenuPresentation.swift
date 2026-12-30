@@ -418,7 +418,7 @@ enum StartMenuPresentation {
 
     static func videoAccelerationDetail(isEnabled: Bool) -> String {
         isEnabled
-            ? "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding."
+            ? "Uses macOS VideoToolbox for H.264 and HEVC decoding and encoding, and AV1 decoding on M3 and newer."
             : "Video decoding and encoding use the CPU."
     }
 }
