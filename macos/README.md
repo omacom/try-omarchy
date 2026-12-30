@@ -5,7 +5,7 @@ This directory contains the Apple Silicon application layer:
 - a Swift/AppKit lifecycle and permission helper;
 - a pinned, patched QEMU ARM64 runtime using HVF and Cocoa/VirGL, plus the edk2
   UEFI firmware from the same QEMU source;
-- the VM launcher (`run-qemu-gpu.sh`) and the input, audio-device, camera,
+- the VM launcher (`run-qemu-gpu.sh`), which waits on QEMU, its active bridges, and bridged network sessions through `omarchy-vm-helper --wait-for-session-event` (with bounded fallback polling when directory notifications or the waiter are unavailable), plus the input, audio-device, camera,
   clipboard, shared-folder, signing, and DMG tooling.
 
 Use the root Makefile for normal development:

@@ -708,4 +708,288 @@ grep -q '^  echo "run-qemu-gpu: \$\*" >&2$' "$resources/scripts/run-qemu-gpu.sh"
   fail "errors must keep the run-qemu-gpu: prefix the app maps"
 qemu_ran && fail "QEMU was started outside the real-launch case"
 
+# --- live session monitoring uses kqueue instead of polling ps ------------------------------
+real_helper="$macos_dir/.build/debug/omarchy-vm-helper"
+[[ -x $real_helper ]] || fail "native helper missing at $real_helper; build with swift build first"
+
+live_root="$test_root/live-session"
+live_app="$live_root/Try Omarchy.app"
+live_res="$live_app/Contents/Resources"
+live_shims="$live_root/bin"
+live_state="$live_root/state"
+live_pids="$live_root/pids"
+mkdir -p "$live_app/Contents/MacOS" "$live_res/guest" "$live_res/guest-packages" "$live_res/firmware" \
+  "$live_res/runtime/bin" "$live_res/scripts" "$live_shims" "$live_pids"
+cp "$macos_dir/run-qemu-gpu.sh" "$macos_dir/qemu-port-forwarding.sh" "$macos_dir/qemu-networking.sh" \
+  "$macos_dir/network-identity.py" "$live_res/scripts/"
+chmod 755 "$live_res/scripts/run-qemu-gpu.sh"
+cp "$resources/guest/factory.json" "$resources/guest/omarchy-aarch64-edge.img.zst" "$live_res/guest/"
+cp "$resources/firmware/edk2-aarch64-code.fd" "$live_res/firmware/"
+cp "$resources/guest-packages/try-omarchy-0.2.0-1-aarch64.pkg.tar.zst" "$live_res/guest-packages/"
+cp "$resources/runtime/bin/zstd" "$live_res/runtime/bin/"
+cp "$shims/codesign" "$shims/sysctl" "$shims/stat" "$shims/cp" "$live_shims/"
+
+ps_count_file="$live_root/ps-calls"
+cat >"$live_shims/ps" <<SH
+#!/bin/bash
+printf 'x\\n' >>"$ps_count_file"
+if [[ -n \${FAKE_PS_FAIL_ONCE_FILE:-} && -f \$FAKE_PS_FAIL_ONCE_FILE ]]; then
+  target_pid=\$(cat "\$FAKE_PS_FAIL_ONCE_FILE" 2>/dev/null || true)
+  if [[ -z \$target_pid || \$* == *"-p \$target_pid "* ]]; then
+    rm -f "\$FAKE_PS_FAIL_ONCE_FILE"
+    exit 2
+  fi
+fi
+exec /bin/ps "\$@"
+SH
+chmod 755 "$live_shims/ps"
+
+cat >"$live_app/Contents/MacOS/omarchy-vm-helper" <<SH
+#!/bin/bash
+case \$1 in
+  --host-keyboard-geometry) echo ansi ;;
+  --host-caps-lock-input) echo '' ;;
+  --host-display-cutouts) echo '' ;;
+  --host-display-layout) echo Virtual-1:0x0 ;;
+  --host-display-panel) echo Virtual-1 ;;
+  --host-display-pixels) echo 1920x1080 ;;
+  --host-timezone) echo UTC ;;
+  --sparsify) exit 0 ;;
+  --wait-for-qmp) exit 0 ;;
+  --wait-for-session-event)
+    if { : >&9; } 2>/dev/null; then
+      echo "run-qemu-gpu.test: waiter inherited persistent lock fd 9" >&2
+      exit 99
+    fi
+    printf '%s\\n' "\$\$" >>"$live_pids/waiter.pids"
+    [[ -z \${FAKE_WAITER_FAIL:-} ]] || exit 1
+    exec "$real_helper" "\$@"
+    ;;
+  --bridge-*)
+    name=\${1#--bridge-}
+    printf '%s\\n' "\$\$" >>"$live_pids/\$name.pids"
+    if [[ \$name == native-audio && -n \${FAKE_AUDIO_DRAIN_FILE:-} ]]; then
+      exec python3 -c '
+import os, signal, sys, time
+marker, qemu_pid = sys.argv[1], int(sys.argv[2])
+while True:
+    try:
+        os.kill(qemu_pid, 0)
+    except OSError:
+        break
+    time.sleep(0.02)
+time.sleep(0.25)
+open(marker, "w").write("drained\n")
+' "\$FAKE_AUDIO_DRAIN_FILE" "\$2"
+    fi
+    exec /bin/sleep 30
+    ;;
+  *) exit 1 ;;
+esac
+SH
+cat >"$live_res/runtime/bin/Try Omarchy" <<SH
+#!/bin/bash
+# TryOmarchy.icns OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY guest_owner_uid exact bus 0 matching host-keys must be keycodes media-keys=on|off optional +ctrl, +opt, +shift or +cmd
+if [[ "\$*" == "-device help" ]]; then
+  for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \\
+    virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
+    virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host; do
+    printf 'name "%s", bus PCI\\n' "\$device"
+  done
+  exit 0
+fi
+[[ "\$*" == *"-qmp stdio"* ]] && exit 1
+printf '%s\\n' "\$\$" >"$live_pids/qemu.pid"
+sock_dir=''
+for arg in "\$@"; do
+  if [[ \$arg == unix:/tmp/omarchy-qemu-gpu.*/qmp.sock,* ]]; then
+    sock_dir=\${arg#unix:}
+    sock_dir=\${sock_dir%/qmp.sock,*}
+    break
+  fi
+done
+exec python3 - "\$sock_dir" <<'PY'
+import os, signal, socket, sys, time
+sock_dir = sys.argv[1]
+sockets = []
+for name in ("qmp.sock", "guest.sock", "settings.sock"):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(os.path.join(sock_dir, name))
+    s.listen(1)
+    sockets.append(s)
+signal.signal(signal.SIGUSR1, lambda *_: sys.exit(0))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+time.sleep(30)
+PY
+SH
+chmod 755 "$live_app/Contents/MacOS/omarchy-vm-helper" "$live_res/runtime/bin/Try Omarchy"
+
+now_ms() {
+  python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+wait_for_file_lines() { # file count
+  local attempt
+  for ((attempt = 0; attempt < 120; attempt++)); do
+    if [[ -f $1 ]] && (($(wc -l <"$1" | tr -d ' ') >= $2)); then
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+wait_for_exit() { # pid max-attempts
+  local attempt
+  for ((attempt = 0; attempt < $2; attempt++)); do
+    kill -0 "$1" 2>/dev/null || return 0
+    sleep 0.05
+  done
+  return 1
+}
+assert_dead() { # pid label
+  if [[ $1 =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; then
+    kill -KILL "$1" 2>/dev/null || true
+    fail "$2 (pid $1) survived launcher cleanup"
+  fi
+}
+
+# 1) Zero idle ps polling, fd 9 closed, non-audio bridge restart, and immediate SIGTERM cleanup.
+live_log="$live_root/session.log"
+: >"$ps_count_file"
+rm -f "$live_pids"/*.pids "$live_pids/qemu.pid"
+ps_fail_once="$live_root/ps-fail-once"
+rm -f "$ps_fail_once"
+env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
+  OMARCHY_QEMU_GPU_CPUS=4 OMARCHY_QEMU_GPU_MEMORY_MIB=2048 OMARCHY_QEMU_GPU_DISK_GIB=1 \
+  OMARCHY_QEMU_GPU_BRIDGES= FAKE_PS_FAIL_ONCE_FILE="$ps_fail_once" \
+  "$live_res/scripts/run-qemu-gpu.sh" >"$live_log" 2>&1 &
+live_launcher=$!
+wait_for_file_lines "$live_pids/waiter.pids" 1 || { kill -KILL "$live_launcher" 2>/dev/null || true; fail "live session did not enter kqueue waiter: $(cat "$live_log")"; }
+sleep 0.1
+ps_before=$(wc -l <"$ps_count_file" | tr -d ' ')
+sleep 0.6
+ps_after=$(wc -l <"$ps_count_file" | tr -d ' ')
+((ps_after == ps_before)) || { kill -TERM "$live_launcher" 2>/dev/null || true; wait "$live_launcher" 2>/dev/null || true; fail "launcher kept polling ps while idle ($ps_before -> $ps_after)"; }
+
+guest_bridge_pid=$(head -n 1 "$live_pids/guest-status.pids")
+kill -KILL "$guest_bridge_pid"
+wait_for_file_lines "$live_pids/guest-status.pids" 2 || { kill -TERM "$live_launcher" 2>/dev/null || true; wait "$live_launcher" 2>/dev/null || true; fail "guest-status bridge did not restart: $(cat "$live_log")"; }
+# Wait for the post-restart idle waiter (1: initial, 2: 2 s grace, 3: post-restart idle).
+wait_for_file_lines "$live_pids/waiter.pids" 3 || { kill -TERM "$live_launcher" 2>/dev/null || true; wait "$live_launcher" 2>/dev/null || true; fail "post-restart waiter did not start"; }
+sleep 0.1
+assert_contains "$(cat "$live_log")" "guest-status bridge exited"
+assert_contains "$(cat "$live_log")" "restarting (1/5)"
+
+fake_qemu_pid=$(cat "$live_pids/qemu.pid")
+audio_bridge_pid=$(head -n 1 "$live_pids/native-audio.pids")
+restarted_guest_pid=$(tail -n 1 "$live_pids/guest-status.pids")
+active_waiter_pid=$(tail -n 1 "$live_pids/waiter.pids")
+kill -0 "$active_waiter_pid" 2>/dev/null || fail "post-restart waiter was not running before SIGTERM"
+
+printf '%s\n' "$fake_qemu_pid" >"$ps_fail_once"
+term_start=$(now_ms)
+kill -TERM "$live_launcher"
+if ! wait_for_exit "$live_launcher" 40; then
+  kill -KILL "$live_launcher" 2>/dev/null || true
+  wait "$live_launcher" 2>/dev/null || true
+  fail "SIGTERM did not interrupt the kqueue session waiter promptly"
+fi
+live_rc=0
+wait "$live_launcher" || live_rc=$?
+term_elapsed=$(($(now_ms) - term_start))
+((live_rc == 143)) || fail "expected launcher exit 143 on SIGTERM, got $live_rc"
+((term_elapsed < 1500)) || fail "SIGTERM cleanup took ${term_elapsed}ms"
+[[ ! -f $ps_fail_once ]] || fail "transient ps failure probe did not fire"
+assert_dead "$fake_qemu_pid" "fake QEMU"
+assert_dead "$audio_bridge_pid" "audio bridge"
+assert_dead "$restarted_guest_pid" "restarted guest-status bridge"
+assert_dead "$active_waiter_pid" "session waiter"
+
+# 2) Killing the audio bridge while QEMU keeps running observes the 2 s grace period before failing.
+rm -f "$live_pids"/*.pids "$live_pids/qemu.pid"
+live_audio_log="$live_root/audio-fail.log"
+env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
+  OMARCHY_QEMU_GPU_CPUS=4 OMARCHY_QEMU_GPU_MEMORY_MIB=2048 OMARCHY_QEMU_GPU_DISK_GIB=1 \
+  OMARCHY_QEMU_GPU_BRIDGES= \
+  "$live_res/scripts/run-qemu-gpu.sh" >"$live_audio_log" 2>&1 &
+live_launcher=$!
+wait_for_file_lines "$live_pids/waiter.pids" 1 || { kill -KILL "$live_launcher" 2>/dev/null || true; fail "audio failure test did not start"; }
+grace_start=$(now_ms)
+kill -KILL "$(head -n 1 "$live_pids/native-audio.pids")"
+if ! wait_for_exit "$live_launcher" 100; then
+  kill -KILL "$live_launcher" 2>/dev/null || true
+  wait "$live_launcher" 2>/dev/null || true
+  fail "launcher did not fail after audio bridge exited"
+fi
+live_rc=0
+wait "$live_launcher" || live_rc=$?
+grace_elapsed=$(($(now_ms) - grace_start))
+((live_rc == 1)) || fail "expected launcher exit 1 on audio bridge failure, got $live_rc"
+((grace_elapsed >= 1800)) || fail "audio bridge failure skipped the 2 s QEMU grace wait (${grace_elapsed}ms)"
+assert_contains "$(cat "$live_audio_log")" "the native audio bridge exited while QEMU was running"
+assert_dead "$(cat "$live_pids/qemu.pid")" "fake QEMU after audio failure"
+
+# 3) If QEMU exits during the audio-bridge grace window, the launcher exits cleanly with QEMU's status.
+rm -f "$live_pids"/*.pids "$live_pids/qemu.pid"
+grace_ok_log="$live_root/audio-grace-ok.log"
+env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
+  OMARCHY_QEMU_GPU_CPUS=4 OMARCHY_QEMU_GPU_MEMORY_MIB=2048 OMARCHY_QEMU_GPU_DISK_GIB=1 \
+  OMARCHY_QEMU_GPU_BRIDGES= \
+  "$live_res/scripts/run-qemu-gpu.sh" >"$grace_ok_log" 2>&1 &
+live_launcher=$!
+wait_for_file_lines "$live_pids/waiter.pids" 1 || { kill -KILL "$live_launcher" 2>/dev/null || true; fail "audio grace ok test did not start"; }
+grace_ok_start=$(now_ms)
+kill -KILL "$(head -n 1 "$live_pids/native-audio.pids")"
+sleep 0.2
+kill -USR1 "$(cat "$live_pids/qemu.pid")"
+if ! wait_for_exit "$live_launcher" 60; then
+  kill -KILL "$live_launcher" 2>/dev/null || true
+  wait "$live_launcher" 2>/dev/null || true
+  fail "launcher did not exit after QEMU finished during audio grace window"
+fi
+live_rc=0
+wait "$live_launcher" || live_rc=$?
+grace_ok_elapsed=$(($(now_ms) - grace_ok_start))
+((live_rc == 0)) || fail "expected clean exit 0 when QEMU exits during audio grace, got $live_rc: $(cat "$grace_ok_log")"
+((grace_ok_elapsed < 1500)) || fail "QEMU exit during audio grace took ${grace_ok_elapsed}ms"
+assert_not_contains "$(cat "$grace_ok_log")" "native audio bridge exited"
+
+# 4) After QEMU exits cleanly, the launcher waits for the audio bridge to drain.
+rm -f "$live_pids"/*.pids "$live_pids/qemu.pid" "$live_root/audio-drained"
+drain_log="$live_root/audio-drain.log"
+env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
+  OMARCHY_QEMU_GPU_CPUS=4 OMARCHY_QEMU_GPU_MEMORY_MIB=2048 OMARCHY_QEMU_GPU_DISK_GIB=1 \
+  OMARCHY_QEMU_GPU_BRIDGES= FAKE_AUDIO_DRAIN_FILE="$live_root/audio-drained" \
+  "$live_res/scripts/run-qemu-gpu.sh" >"$drain_log" 2>&1 &
+live_launcher=$!
+wait_for_file_lines "$live_pids/waiter.pids" 1 || { kill -KILL "$live_launcher" 2>/dev/null || true; fail "audio drain test did not start"; }
+kill -USR1 "$(cat "$live_pids/qemu.pid")"
+if ! wait_for_exit "$live_launcher" 60; then
+  kill -KILL "$live_launcher" 2>/dev/null || true
+  wait "$live_launcher" 2>/dev/null || true
+  fail "launcher did not finish audio drain"
+fi
+live_rc=0
+wait "$live_launcher" || live_rc=$?
+((live_rc == 0)) || fail "expected exit 0 after audio drain, got $live_rc"
+[[ -f $live_root/audio-drained ]] || fail "launcher did not wait for the audio bridge to drain"
+
+# 5) If the kqueue waiter fails unexpectedly, the launcher falls back cleanly and still tracks QEMU exit.
+rm -f "$live_pids"/*.pids "$live_pids/qemu.pid"
+fallback_log="$live_root/waiter-fallback.log"
+env PATH="$live_shims:$PATH" OMARCHY_QEMU_GPU_STATE_ROOT="$live_state" \
+  OMARCHY_QEMU_GPU_CPUS=4 OMARCHY_QEMU_GPU_MEMORY_MIB=2048 OMARCHY_QEMU_GPU_DISK_GIB=1 \
+  OMARCHY_QEMU_GPU_BRIDGES= FAKE_WAITER_FAIL=1 \
+  "$live_res/scripts/run-qemu-gpu.sh" >"$fallback_log" 2>&1 &
+live_launcher=$!
+wait_for_file_lines "$live_pids/waiter.pids" 2 || { kill -KILL "$live_launcher" 2>/dev/null || true; fail "waiter failure fallback did not continue running"; }
+kill -USR1 "$(cat "$live_pids/qemu.pid")"
+if ! wait_for_exit "$live_launcher" 60; then
+  kill -KILL "$live_launcher" 2>/dev/null || true
+  wait "$live_launcher" 2>/dev/null || true
+  fail "launcher did not exit after QEMU exited under waiter fallback"
+fi
+live_rc=0
+wait "$live_launcher" || live_rc=$?
+((live_rc == 0)) || fail "expected exit 0 under waiter fallback, got $live_rc: $(cat "$fallback_log")"
+
 echo "run-qemu-gpu.test: ok"
