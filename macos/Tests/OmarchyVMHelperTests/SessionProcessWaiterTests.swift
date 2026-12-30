@@ -400,11 +400,11 @@ struct SessionProcessWaiterTests {
         printf '%s %s\\n' "$child" "$waiter" >"\(pidsFile.path)"
         exec /bin/sleep 30
         """
-        let shell = try Self.spawnChild("/bin/bash", arguments: ["-c", script])
+        var shell = try Self.spawnChild("/bin/bash", arguments: ["-c", script])
         var childPID: pid_t = 0
         var waiterPID: pid_t = 0
         defer {
-            Self.reap(shell, terminateFirst: true)
+            if shell > 1 { Self.reap(shell, terminateFirst: true) }
             if childPID > 1 { kill(childPID, SIGKILL) }
             if waiterPID > 1 { kill(waiterPID, SIGKILL) }
         }
@@ -425,18 +425,17 @@ struct SessionProcessWaiterTests {
         try #require(childPID > 1 && waiterPID > 1)
         Thread.sleep(forTimeInterval: 0.1)
         #expect(kill(waiterPID, 0) == 0)
-        kill(shell, SIGKILL)
-        Self.reap(shell)
+        Self.reap(shell, terminateFirst: true)
+        shell = 0
 
         let exitDeadline = ContinuousClock.now + .seconds(15)
-        var exited = false
         while ContinuousClock.now < exitDeadline {
             if kill(waiterPID, 0) != 0 && errno == ESRCH {
-                exited = true
+                waiterPID = 0
                 break
             }
             Thread.sleep(forTimeInterval: 0.02)
         }
-        #expect(exited)
+        #expect(waiterPID == 0)
     }
 }
