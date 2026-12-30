@@ -11,6 +11,16 @@ struct SessionProcessWaiterTests {
 
     private static func spawnChild(_ path: String, arguments: [String] = []) throws -> pid_t {
         var pid: pid_t = 0
+        var fileActions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&fileActions) == 0 else {
+            throw HelperError.io("posix_spawn_file_actions_init failed")
+        }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        guard posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 else {
+            throw HelperError.io("posix_spawn_file_actions_addopen failed")
+        }
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else {
             throw HelperError.io("posix_spawnattr_init failed")
@@ -20,15 +30,18 @@ struct SessionProcessWaiterTests {
         var defaultSignals = sigset_t()
         sigemptyset(&emptyMask)
         sigfillset(&defaultSignals)
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
-        posix_spawnattr_setsigmask(&attributes, &emptyMask)
-        posix_spawnattr_setsigdefault(&attributes, &defaultSignals)
+        let flags = Int16(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        guard posix_spawnattr_setflags(&attributes, flags) == 0,
+              posix_spawnattr_setsigmask(&attributes, &emptyMask) == 0,
+              posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0 else {
+            throw HelperError.io("posix_spawnattr setup failed")
+        }
 
         let argvStrings = [path] + arguments
         let cStrings = argvStrings.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }
         var argv: [UnsafeMutablePointer<CChar>?] = cStrings + [nil]
-        let status = posix_spawn(&pid, path, nil, &attributes, &argv, environ)
+        let status = posix_spawn(&pid, path, &fileActions, &attributes, &argv, environ)
         guard status == 0 else {
             throw HelperError.io("posix_spawn failed: \(String(cString: strerror(status)))")
         }
