@@ -222,17 +222,8 @@ login or screen-unlock flows, cannot bind approval to the exact sudo command
 because PAM does not expose it, and is not a general guest-to-host approval
 service.
 
-When a folder is chosen on the start menu, QEMU exports it over virtio-9p with
-`security_model=none`, so every host file operation runs as the Mac user and
-the Mac keeps real modes and ownership. A small QEMU patch adds
-`guest_owner_uid`/`guest_owner_gid` fsdev options that report the Mac user's
-files as the first Omarchy account (uid/gid 1000), which makes the guest
-kernel's permission checks agree with what the host will actually allow. The
-guest mounts the tag at `/mnt/mac` before the display manager starts, and a
-user unit links `~/<folder name>` to it at login; the name travels in the
-host credential as `omarchy.shared_folder_name=<base64url>`.
+When a folder is chosen on the start menu, QEMU exports it over an in-process `virtio-fs-pci` device tagged `mac` (with one request queue per vCPU up to 16, an inode-backed directory descriptor cache, and guest-owner uid/gid 1000 remapping) and also keeps the `virtio-9p-pci` fallback (`security_model=none`, `guest_owner_uid`/`guest_owner_gid`) so older guest packages still mount `/mnt/mac` before upgrading. Every host file operation runs as the Mac user, uses `O_NOFOLLOW` relative to the exported root descriptor, and preserves real macOS modes and ownership. The guest mounts the tag at `/mnt/mac` over `virtiofs` before the display manager starts (falling back to 9p `cache=readahead` on older apps), and a user unit links `~/<folder name>` to it at login; the name travels in the host credential as `omarchy.shared_folder_name=<base64url>`.
 
-The personal share uses `cache=readahead`, which omits 9p writeback caching.
 See [shared-folder safety](shared-folder-safety.md).
 
 Optional port mappings are stored as a versioned launcher setting, validated

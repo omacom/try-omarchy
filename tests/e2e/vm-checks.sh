@@ -110,10 +110,53 @@ fi
 
 # --- shared folder ---------------------------------------------------------------------
 if [[ -n $share_token ]]; then
+  pkg_ver=$(pacman -Q try-omarchy 2>/dev/null | awk '{print $2}')
+  expect_virtiofs=1
+  if [[ -n $pkg_ver ]] && command -v vercmp >/dev/null 2>&1 && [[ $(vercmp "$pkg_ver" 0.1.0-62) -lt 0 ]]; then
+    expect_virtiofs=0
+  fi
+  share_fs=$(findmnt -n -o FSTYPE /mnt/mac 2>/dev/null || true)
+  if [[ $expect_virtiofs -eq 1 ]]; then
+    if [[ $share_fs == virtiofs ]]; then ok "the shared folder mounts over virtiofs"
+    else bad "expected /mnt/mac to mount as virtiofs, got '${share_fs:-unmounted}'"; fi
+  else
+    share_opts=$(findmnt -n -o OPTIONS /mnt/mac 2>/dev/null || true)
+    if [[ $share_fs == 9p && (,$share_opts, == *,cache=readahead,* || ,$share_opts, == *,cache=0x1,*) ]]; then
+      ok "the pre-60 shared folder mounts over 9p cache=readahead"
+    else
+      bad "expected /mnt/mac on pre-60 package to mount as 9p cache=readahead, got '${share_fs:-unmounted}' (${share_opts:-none})"
+    fi
+  fi
   if [[ $(cat /mnt/mac/e2e-from-mac.txt 2>/dev/null) == "$share_token" ]]; then ok "the guest reads the Mac's shared folder"
   else bad "the guest cannot read the Mac's file in /mnt/mac"; fi
   if as_user sh -c "printf '%s' '$share_token' >/mnt/mac/e2e-from-guest.txt"; then ok "the user writes to the shared folder"
   else bad "the user cannot write to /mnt/mac"; fi
+  if [[ $(stat -c '%u:%g' /mnt/mac/e2e-from-guest.txt 2>/dev/null) == "1000:1000" ]]; then ok "shared folder files report guest owner 1000:1000"
+  else bad "unexpected shared folder ownership: $(stat -c '%u:%g' /mnt/mac/e2e-from-guest.txt 2>/dev/null || true)"; fi
+  if [[ $expect_virtiofs -eq 1 ]]; then
+    if as_user python3 - <<'PY'
+import mmap, os, sqlite3, tempfile
+with tempfile.TemporaryDirectory(dir="/mnt/mac") as d:
+    p = os.path.join(d, "map.bin")
+    with open(p, "w+b") as f:
+        f.write(b"a" * 4096)
+        f.flush()
+        with mmap.mmap(f.fileno(), 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE) as m:
+            m[0:4] = b"virt"
+            m.flush()
+    assert open(p, "rb").read(4) == b"virt"
+    db = sqlite3.connect(os.path.join(d, "test.db"))
+    mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+    assert mode.lower() == "wal", f"expected wal journal mode, got {mode!r}"
+    db.execute("CREATE TABLE t(x INT)")
+    db.execute("INSERT INTO t VALUES (42)")
+    db.commit()
+    assert db.execute("SELECT x FROM t").fetchone() == (42,)
+    db.close()
+PY
+    then ok "shared folder supports writable MAP_SHARED and SQLite WAL"
+    else bad "shared folder MAP_SHARED or SQLite WAL check failed"; fi
+  fi
   link=$(find "/home/$user" -maxdepth 1 -type l -lname '/mnt/mac*' 2>/dev/null | head -1)
   [[ -n $link ]] && ok "the home folder links the share (${link##*/})" || bad "no link to /mnt/mac in the home folder"
 fi

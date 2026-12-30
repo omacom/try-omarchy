@@ -1,20 +1,23 @@
 #!/bin/bash
 
-# Mount the Mac folder that Try Omarchy exports over virtio-9p. The host
-# publishes the share with mount tag "mac" only when the user enabled one, so
-# a missing tag simply means nothing to do. QEMU already reports the Mac
-# user's files as the Omarchy owner account (uid/gid 1000), which is why no
-# uid remapping happens here. At login, --link places ~/<name> in the user's
-# home, where <name> is the Mac folder's own name carried on the kernel
-# command line, so a shared ~/Work shows up as ~/Work. When nothing is shared,
-# --link removes links left behind by an earlier share and restores any xdg
-# folder (Documents, Downloads, ...) that such a link had displaced.
+# Mount the Mac folder that Try Omarchy exports over virtio-fs (with virtio-9p
+# fallback for older app releases). The host publishes the share with tag "mac"
+# only when the user enabled one, so a missing tag simply means nothing to do.
+# QEMU already reports the Mac user's files as the Omarchy owner account
+# (uid/gid 1000), which is why no uid remapping happens here. At login, --link
+# places ~/<name> in the user's home, where <name> is the Mac folder's own name
+# carried on the kernel command line, so a shared ~/Work shows up as ~/Work.
+# When nothing is shared, --link removes links left behind by an earlier share
+# and restores any xdg folder (Documents, Downloads, ...) that such a link had
+# displaced.
 
 set -euo pipefail
 
 mount_tag=${OMARCHY_MAC_SHARE_TAG:-mac}
 mount_point=${OMARCHY_MAC_SHARE_MOUNT_POINT:-/mnt/mac}
 virtio_root=${OMARCHY_MAC_SHARE_VIRTIO_ROOT:-/sys/bus/virtio/drivers/9pnet_virtio}
+virtiofs_root=${OMARCHY_MAC_SHARE_VIRTIOFS_ROOT:-/sys/fs/virtiofs}
+virtio_devices_root=${OMARCHY_MAC_SHARE_VIRTIO_DEVICES_ROOT:-/sys/bus/virtio/devices}
 kernel_cmdline=${OMARCHY_MAC_SHARE_CMDLINE:-/run/try-omarchy/cmdline}
 name_parameter=omarchy.shared_folder_name
 fallback_name=Mac
@@ -23,7 +26,38 @@ log() {
   echo "omarchy-native-mac-share: $*" >&2
 }
 
-find_share_device() {
+find_virtiofs_device() {
+  local device tag
+  shopt -s nullglob
+  for device in "$virtiofs_root"/*; do
+    [[ -r $device/tag ]] || continue
+    tag=$(tr -d '\0\r\n' <"$device/tag")
+    if [[ $tag == "$mount_tag" ]]; then
+      echo "${device##*/}"
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+has_virtiofs_pci_device() {
+  local device id
+  shopt -s nullglob
+  for device in "$virtio_devices_root"/virtio*; do
+    [[ -r $device/device ]] || continue
+    id=$(tr -d ' \t\r\n' <"$device/device")
+    if [[ $id == "0x001a" || $id == "0x1a" || $id == "26" ]]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+find_9p_device() {
   local device
   shopt -s nullglob
   for device in "$virtio_root"/virtio*; do
@@ -36,6 +70,10 @@ find_share_device() {
   done
   shopt -u nullglob
   return 1
+}
+
+find_share_device() {
+  find_virtiofs_device || find_9p_device
 }
 
 # The launcher puts the folder name on the kernel command line only when a
@@ -58,25 +96,40 @@ share_mounted() {
 
 mount_share() {
   local attempt
+  local expect_virtiofs=0
   if ! share_enabled; then
     log "sharing is off; nothing to mount"
     return 0
   fi
+  modprobe virtiofs 2>/dev/null || true
   modprobe 9pnet_virtio 2>/dev/null || true
   modprobe 9p 2>/dev/null || true
+  if has_virtiofs_pci_device; then
+    expect_virtiofs=1
+  fi
   for ((attempt = 0; attempt < 10; attempt++)); do
-    if find_share_device >/dev/null; then
+    if find_virtiofs_device >/dev/null; then
+      break
+    fi
+    if ((!expect_virtiofs)) && find_9p_device >/dev/null; then
       break
     fi
     sleep 0.5
   done
-  if ! find_share_device >/dev/null; then
-    log "no Mac folder is shared with this session"
-    return 0
-  fi
   install -d -m 0755 "$mount_point"
   if mountpoint -q "$mount_point"; then
     log "$mount_point is already mounted"
+    return 0
+  fi
+  if find_virtiofs_device >/dev/null; then
+    if mount -t virtiofs "$mount_tag" "$mount_point"; then
+      log "mounted the shared Mac folder at $mount_point over virtiofs"
+      return 0
+    fi
+    log "virtiofs mount failed; falling back to virtio-9p"
+  fi
+  if ! find_9p_device >/dev/null; then
+    log "no Mac folder is shared with this session"
     return 0
   fi
   # readahead avoids CACHE_WRITEBACK and the 9p/netfs corruption path (#281),

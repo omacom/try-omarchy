@@ -63,7 +63,7 @@ write_qemu() { # extra-markers...
 # TryOmarchy.icns OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY guest_owner_uid $*
 if [[ "\$*" == "-device help" ]]; then
   for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \\
-    virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
+    virtio-fs-pci virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
     virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host; do
     printf 'name "%s", bus PCI\n' "\$device"
   done
@@ -611,12 +611,16 @@ for selection in 0x0 42 '0x2a --anything' 0x10000000000000000; do
 done
 
 # --- shared folder --------------------------------------------------------------------
-mkdir -p "$test_root/My Work"
-launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/My Work")
+mkdir -p "$test_root/My Work" "$test_root/Work, 2026"
+launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/My Work" OMARCHY_QEMU_GPU_CPUS=4)
 output=$(launch)
+assert_contains "$output" "virtio-fs-pci,tag=mac,path=$test_root/My Work,guest-owner-uid=1000,guest-owner-gid=1000,num-request-queues=4,romfile="
 assert_contains "$output" "path=$test_root/My Work,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
 assert_contains "$output" "mount_tag=mac"
 assert_contains "$output" "omarchy.shared_folder_name=TXkgV29yaw"
+launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/Work, 2026")
+output=$(launch) && fail "sharing a path with a comma was accepted"
+assert_contains "$output" "unsupported character"
 for refused in "$HOME" "$HOME/Library" /Applications; do
   launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$refused")
   output=$(launch) && fail "sharing $refused was accepted"
@@ -802,7 +806,7 @@ cat >"$live_res/runtime/bin/Try Omarchy" <<SH
 # TryOmarchy.icns OMARCHY_SDL_AUDIO_CONTROL_DIRECTORY guest_owner_uid exact bus 0 matching host-keys must be keycodes media-keys=on|off optional +ctrl, +opt, +shift or +cmd
 if [[ "\$*" == "-device help" ]]; then
   for device in hda-micro intel-hda virtconsole virtserialport virtio-balloon-pci virtio-9p-pci \\
-    virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
+    virtio-fs-pci virtio-blk-pci virtio-gpu-gl-pci virtio-keyboard-pci virtio-net-pci virtio-rng-pci \\
     virtio-serial-pci virtio-tablet-pci virtio-pinch-pci qemu-xhci usb-kbd usb-host; do
     printf 'name "%s", bus PCI\\n' "\$device"
   done

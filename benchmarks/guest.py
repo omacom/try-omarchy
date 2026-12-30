@@ -20,7 +20,7 @@ if (monitor["disabled"] or not monitor["dpmsStatus"] or
         '"omarchy-bar"' not in layers or '"omarchy-background"' not in layers or
         Path("/var/lib/omarchy/provisioning/pending").exists()):
     raise SystemExit("Expected a provisioned, empty desktop with the display on")
-if output("findmnt", "-rn", "-o", "FSTYPE", "--mountpoint", "/mnt/mac") != "9p":
+if output("findmnt", "-rn", "-o", "FSTYPE", "--mountpoint", "/mnt/mac") not in ("virtiofs", "9p"):
     raise SystemExit("Expected a Mac share on /mnt/mac")
 memory = {line.split(":")[0]: int(line.split()[1])
           for line in Path("/proc/meminfo").read_text().splitlines()}

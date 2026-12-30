@@ -76,6 +76,7 @@ pointer_modifiers_patch="$native_dir/patches/qemu-cocoa-pointer-keeps-modifiers.
 audio_device_patch="$native_dir/patches/qemu-sdl-audio-device-selection.patch"
 audio_recovery_patch="$native_dir/patches/qemu-hda-full-ring-recovery.patch"
 shared_folder_patch="$native_dir/patches/qemu-9p-guest-owner.patch"
+virtio_fs_patch="$native_dir/patches/qemu-virtio-fs-local.patch"
 memory_reclaim_patch="$native_dir/patches/qemu-hvf-free-page-reclaim.patch"
 mapped_sections_patch="$native_dir/patches/qemu-hvf-mapped-sections.patch"
 strchrnul_patch="$native_dir/patches/qemu-darwin-strchrnul-compat.patch"
@@ -141,6 +142,7 @@ pointer_modifiers_patch_sha256=26da2f6937cd36f79cb2b94ef273009cce95140a1fd825917
 audio_device_patch_sha256=03aca71c26163c337338cc3b2013c35430690fc0e8b66c5ce92a42f59a9b3334
 audio_recovery_patch_sha256=d1e93fd303777f424d7b11522fcf44bf726058901e85de3920c33e9083f301ea
 shared_folder_patch_sha256=41247692501655393ae3a40f56915472ab29b6e89c5173e33db1f62cca56632f
+virtio_fs_patch_sha256=8b3f8c7b3fabc330c545787e9eede8972f43c3d7db24fac39d0f01e95766fdde
 memory_reclaim_patch_sha256=5d422130996b99145d017d4429df660a07c757388ef7d52cba389766c18b0acf
 mapped_sections_patch_sha256=2991378d565faeaf114bb5948bfa9ad05c39b078e4e1f4c2a674c3283800fab0
 fence_poll_patch_sha256=9b80ce5ec8b787274304703bee27aee846e36ffe21bdbdb6beafd061ea83dfd1
@@ -314,6 +316,8 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing texture-borrowing patch: $texture_patch"
 [[ -f $shared_folder_patch && ! -L $shared_folder_patch ]] || \
   die "missing 9p shared-folder patch: $shared_folder_patch"
+[[ -f $virtio_fs_patch && ! -L $virtio_fs_patch ]] || \
+  die "missing virtio-fs shared-folder patch: $virtio_fs_patch"
 [[ -f $memory_reclaim_patch && ! -L $memory_reclaim_patch ]] || \
   die "missing HVF free-page reclaim patch: $memory_reclaim_patch"
 [[ -f $mapped_sections_patch && ! -L $mapped_sections_patch ]] || \
@@ -643,6 +647,8 @@ verify_file_sha "Try Omarchy SDL audio-device patch" \
   "$audio_device_patch" "$audio_device_patch_sha256"
 verify_file_sha "Try Omarchy 9p shared-folder patch" \
   "$shared_folder_patch" "$shared_folder_patch_sha256"
+verify_file_sha "Try Omarchy virtio-fs shared-folder patch" \
+  "$virtio_fs_patch" "$virtio_fs_patch_sha256"
 verify_file_sha "Try Omarchy HVF free-page reclaim patch" \
   "$memory_reclaim_patch" "$memory_reclaim_patch_sha256"
 verify_file_sha "Try Omarchy HVF mapped-sections patch" \
@@ -705,6 +711,7 @@ patch -d "$source_dir" -p1 -f -i "$hda_no_catch_up_patch"
 patch -d "$source_dir" -p1 -f -i "$audio_capture_thread_patch"
 patch -d "$source_dir" -p1 -f -i "$audio_playback_thread_patch"
 patch -d "$source_dir" -p1 -f -i "$shared_folder_patch"
+patch -d "$source_dir" -p1 -f -i "$virtio_fs_patch"
 patch -d "$source_dir" -p1 -f -i "$strchrnul_patch"
 patch -d "$source_dir" -p1 -f -i "$memory_reclaim_patch"
 patch -d "$source_dir" -p1 -f -i "$mapped_sections_patch"

@@ -436,8 +436,15 @@ verify_runtime_tree() {
     'name "hda-micro"' \
     'name "virtio-net-pci"' \
     'name "virtio-9p-pci"' \
+    'name "virtio-fs-pci"' \
     'name "virtio-pinch-pci"'; do
     [[ $device_help == *"$device"* ]] || die "relocated QEMU is missing device $device"
+  done
+  virtio_fs_help=$("$qemu" -device virtio-fs-pci,help 2>&1) || \
+    die "relocated QEMU could not inspect virtio-fs-pci: $virtio_fs_help"
+  for prop in 'tag=<str>' 'path=<str>' 'guest-owner-uid=<uint32>' 'guest-owner-gid=<uint32>' 'num-request-queues=<uint16>'; do
+    [[ $virtio_fs_help == *"$prop"* ]] || \
+      die "relocated QEMU virtio-fs-pci is missing property $prop"
   done
   virgl_gpu_help=$("$qemu" -device virtio-gpu-gl-pci,help 2>&1) || \
     die "relocated QEMU could not inspect virtio-gpu-gl-pci: $virgl_gpu_help"
