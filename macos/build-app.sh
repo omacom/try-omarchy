@@ -243,17 +243,23 @@ mkdir -p \
   "$contents/Resources/runtime/bin" \
   "$contents/Resources/scripts"
 bash "$macos_dir/network-helper/build.sh" "$contents/Resources/network"
+bash "$macos_dir/usb-helper/build-client.sh" "$contents/Resources/usb"
 mkdir -p "$contents/Library/LaunchDaemons"
 install -m 0644 "$macos_dir/network-helper/dev.tryomarchy.network.plist" "$contents/Library/LaunchDaemons/dev.tryomarchy.network.plist"
-python3 - "$contents/Library/LaunchDaemons/dev.tryomarchy.network.plist" <<'PYTHON'
+install -m 0644 "$macos_dir/usb-helper/dev.tryomarchy.usb.plist" "$contents/Library/LaunchDaemons/dev.tryomarchy.usb.plist"
+python3 - "$contents/Library/LaunchDaemons/dev.tryomarchy.network.plist" "$contents/Library/LaunchDaemons/dev.tryomarchy.usb.plist" <<'PYTHON'
 import os, plistlib, sys
 from pathlib import Path
-path = Path(sys.argv[1])
-service = os.environ.get("OMARCHY_NETWORK_SERVICE_NAME", "dev.tryomarchy.network")
-value = plistlib.loads(path.read_bytes())
-value["Label"] = service
-value["MachServices"] = {service: True}
-path.write_bytes(plistlib.dumps(value))
+for path_arg, env_name, default_service in (
+    (sys.argv[1], "OMARCHY_NETWORK_SERVICE_NAME", "dev.tryomarchy.network"),
+    (sys.argv[2], "OMARCHY_USB_SERVICE_NAME", "dev.tryomarchy.usb"),
+):
+    path = Path(path_arg)
+    service = os.environ.get(env_name, default_service)
+    value = plistlib.loads(path.read_bytes())
+    value["Label"] = service
+    value["MachServices"] = {service: True}
+    path.write_bytes(plistlib.dumps(value))
 PYTHON
 install -m 0644 "$macos_dir/network-helper/vendor/LICENSE" "$contents/Resources/network/LICENSE.socket_vmnet"
 install -m 0755 "$helper" "$contents/MacOS/omarchy-vm-helper"
@@ -319,6 +325,7 @@ install -m 0644 "$firmware_source/edk2-aarch64-code.fd" "$firmware_source/edk2-l
   "$contents/Resources/firmware/"
 
 mv "$contents/Resources/runtime/bin/qemu-system-aarch64" "$bundled_qemu"
+mv "$contents/Resources/runtime/bin/omarchy-usb-server" "$contents/Resources/usb/omarchy-usb-server"
 "$dependency_bundler" --verify-only "$contents/Resources/runtime"
 
 sign_options=(--force --sign "$sign_identity")
@@ -342,6 +349,9 @@ codesign "${sign_options[@]}" "$contents/Resources/runtime/bin/zstd"
 for network_binary in socket_vmnet omarchy-network-supervisor omarchy-network-client; do
   codesign "${sign_options[@]}" "$contents/Resources/network/$network_binary"
 done
+for usb_binary in omarchy-usb-server omarchy-usb-client; do
+  codesign "${sign_options[@]}" "$contents/Resources/usb/$usb_binary"
+done
 codesign "${qemu_sign_options[@]}" \
   --entitlements "$macos_dir/qemu-hvf.entitlements" \
   "$bundled_qemu"
@@ -353,6 +363,8 @@ codesign "${sign_options[@]}" "$sparkle"
 
 bash "$macos_dir/network-helper/build-daemon.sh" "$contents/MacOS/omarchy-network-daemon" "$contents/Resources"
 codesign "${sign_options[@]}" "$contents/MacOS/omarchy-network-daemon"
+bash "$macos_dir/usb-helper/build-daemon.sh" "$contents/MacOS/omarchy-usb-daemon" "$contents/Resources"
+codesign "${sign_options[@]}" "$contents/MacOS/omarchy-usb-daemon"
 codesign "${app_sign_options[@]}" \
   --entitlements "$macos_dir/omarchy-vm-helper.entitlements" \
   "$contents/MacOS/omarchy-vm-helper"

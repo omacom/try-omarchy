@@ -17,7 +17,7 @@ PACKAGE_NOTARY_PROFILE ?= $(RELEASE_NOTARY_PROFILE)
 FORCE ?= 0
 TEST_JOBS ?= 4
 
-SHELL_TESTS := network-helper qemu-networking qemu-port-forwarding run-qemu-gpu \
+SHELL_TESTS := network-helper usb-helper qemu-networking qemu-port-forwarding run-qemu-gpu \
   qemu-usb-passthrough qemu-monitor-ready run-mode
 SHELL_TEST_TARGETS := $(addprefix test-shell-,$(SHELL_TESTS))
 
@@ -144,6 +144,7 @@ test-guest:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/guest/package/tests/test_package.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/guest/package/tests/test_fido.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/guest/package/tests/test_fido_simulated.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/guest/package/tests/test_usb_eject.py"
 
 test-fido-simulated:
 	@mkdir -p "$(ROOT)/macos/.build/module-cache/swift" "$(ROOT)/macos/.build/module-cache/clang"

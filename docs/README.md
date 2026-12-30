@@ -13,6 +13,7 @@ How Try Omarchy works, for contributors. User guides are in the [manual](../manu
   - [multiple displays](multi-display.md)
   - [host battery](host-battery.md)
   - [USB FIDO keys](fido.md)
+  - [USB device passthrough](usb-passthrough.md)
   - [time zone](host-timezone.md)
   - [clock recovery](guest-clock-recovery.md)
   - [Mac keyboard](mac-keyboard.md)

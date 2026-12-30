@@ -150,6 +150,9 @@ def component_files(root: Path, component: str) -> list[Path]:
             root / "macos/runtime-files.txt",
             root / "macos/verify-macos-compatibility.sh",
             root / "macos/verify-tar-tree.py",
+            root / "macos/usb-helper/build-server.sh",
+            root / "macos/usb-helper/server.c",
+            root / "macos/usb-helper/usb-safety.h",
         ]
         paths.extend(regular_files(root / "macos/patches"))
         paths.extend(regular_files(root / "macos/Tests/virgl"))

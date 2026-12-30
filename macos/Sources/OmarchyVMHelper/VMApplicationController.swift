@@ -51,7 +51,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let preferenceStore: AudioRoutingPreferenceStore
     private let vmSettings: LauncherSettingsFile
     private let sharedFolderStore: SharedFolderPreferenceStore
-    private let usbDeviceStore: USBDevicePreferenceStore
+    private let usbDeviceStore: USBDeviceSessionStore
     private let portForwardingStore: PortForwardingPreferenceStore
     private let networkStore: VMNetworkPreferenceStore
     private let fullscreenPreferenceStore: FullscreenPreferenceStore
@@ -67,6 +67,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private let bundledMetrics: BundledGuestMetrics?
     private var startMenuWindow: StartMenuWindow?
     private var settingsBridge: NativeSettingsBridge?
+    private var activeSocketDirectory: URL?
     private let disposableWorkspace = DisposableVMWorkspace()
     private var isDisposable: Bool { initialArguments.first == QEMUGPUStorageOption.ephemeral.rawValue }
     private var settingsReturnApplication: NSRunningApplication?
@@ -124,7 +125,10 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         }
         self.vmSettings = vmSettings
         self.sharedFolderStore = SharedFolderPreferenceStore(storage: vmSettings)
-        self.usbDeviceStore = USBDevicePreferenceStore(storage: vmSettings)
+        self.usbDeviceStore = USBDeviceSessionStore(
+            persistent: USBDevicePreferenceStore(storage: vmSettings),
+            isDisposable: initialArguments.first == QEMUGPUStorageOption.ephemeral.rawValue
+        )
         self.portForwardingStore = PortForwardingPreferenceStore(storage: vmSettings)
         self.networkStore = VMNetworkPreferenceStore(storage: vmSettings)
         self.fullscreenPreferenceStore = FullscreenPreferenceStore(storage: vmSettings)
@@ -289,9 +293,19 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             usbDeviceStatus: { [weak self] in
                 self?.usbDeviceMenuState() ?? .disabled
             },
-            connectedUSBDevices: { HostUSBDevices.connected() },
+            connectedUSBDevices: { [weak self] in
+                HostUSBDevices.connected(vmStoragePath: self?.currentVMStoragePath())
+            },
             saveUSBDevice: { [weak self] preference in
-                self?.usbDeviceStore.save(preference)
+                self?.saveUSBDevice(preference)
+            },
+            usbService: .thisApp(canMutateService: { [weak self] in
+                guard let self, self.session.isRunning else { return nil }
+                return USBServiceControls.liveSessionMutationBlocker(socketDirectory: self.activeSocketDirectory)
+            }),
+            startUSBDeviceWatcher: { onChange in
+                let watcher = HostUSBDeviceWatcher(onChange: onChange)
+                return { watcher.stop() }
             },
             portForwardingStatus: { [weak self] in
                 self?.portForwardingStore.load() ?? []
@@ -519,7 +533,14 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     private func resetSettings() {
         preferenceStore.save(.systemDefaults)
         sharedFolderStore.save(.disabled)
-        usbDeviceStore.save(.disabled)
+        do {
+            if let socketDirectory = activeSocketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
+                try publishLiveUSBControl(.disabled)
+            }
+            try? usbDeviceStore.reset()
+        } catch {
+            fputs("[usb] Could not publish USB reset to running VM: \(error.localizedDescription)\n", stderr)
+        }
         try? portForwardingStore.save([])
         try? networkStore.save(VMNetworkPreferences())
         fullscreenPreferenceStore.save(.defaults)
@@ -633,10 +654,11 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             preference: sharedFolderStore.load(),
             homeDirectory: Self.homeDirectory
         )
+        let connectedUSB = HostUSBDevices.connected(vmStoragePath: currentVMStoragePath())
         let usb = USBPassthroughLaunchConfiguration.make(
             baseEnvironment: sharing.environment,
-            preference: usbDeviceStore.load(),
-            connected: HostUSBDevices.connected()
+            preference: usbDeviceStore.loadAndRecordAmbiguity(connected: connectedUSB),
+            connected: connectedUSB
         )
         let forwarding = PortForwardLaunchConfiguration.make(
             baseEnvironment: usb.environment,
@@ -700,8 +722,9 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
             requestSettingsAction: { [weak self] action in self?.shutDownForSettings(action) },
             closeSettings: { [weak self] in self?.closeRunningSettings() }
         )
-        let settingsSocket = URL(fileURLWithPath: qmpSocketPath)
-            .deletingLastPathComponent().appendingPathComponent("settings.sock").path
+        let socketDirectory = URL(fileURLWithPath: qmpSocketPath).deletingLastPathComponent()
+        activeSocketDirectory = socketDirectory
+        let settingsSocket = socketDirectory.appendingPathComponent("settings.sock").path
         do {
             settingsBridge = try NativeSettingsBridge(socketPath: settingsSocket) { [weak self] in
                 self?.showRunningSettings() ?? false
@@ -780,12 +803,63 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func currentVMStoragePath() -> String? {
+        if let dir = disposableWorkspace.directory { return dir.path }
+        return QEMUGPUStorageSpaceEstimate.storageRootURL(
+            environment: baseEnvironment,
+            preference: storageLocationStore.load()
+        )?.path
+    }
+
     private func usbDeviceMenuState() -> USBDeviceMenuState {
-        USBDeviceMenuState.make(
-            preference: usbDeviceStore.load(),
-            connected: HostUSBDevices.connected(),
-            environment: baseEnvironment
+        let connected = HostUSBDevices.connected(vmStoragePath: currentVMStoragePath())
+        if let socketDirectory = activeSocketDirectory,
+           let marker = USBPrivateJSONFile.read(
+               USBAmbiguityMarker.self,
+               from: socketDirectory.appendingPathComponent("usb-ambiguous.json")
+           ) {
+            usbDeviceStore.syncRuntimeAmbiguity(marker)
+        }
+        let liveStatus: USBLiveStatus? = activeSocketDirectory.flatMap {
+            USBPrivateJSONFile.read(USBLiveStatus.self, from: $0.appendingPathComponent("usb-status.json"))
+        }
+        return USBDeviceMenuState.make(
+            preference: usbDeviceStore.loadAndRecordAmbiguity(connected: connected),
+            connected: connected,
+            environment: baseEnvironment,
+            liveStatus: liveStatus
         )
+    }
+
+    private func saveUSBDevice(_ preference: USBDevicePreference) -> String? {
+        let previous = usbDeviceStore.load()
+        do {
+            if let socketDirectory = activeSocketDirectory {
+                if !USBControlPayload.isBridgeActive(in: socketDirectory) {
+                    if preference.isEnabled {
+                        return "USB device passthrough is disabled for this session while Security Key or OMARCHY_QEMU_GPU_USB_HOST is active. Restart Omarchy without it to share a USB device."
+                    }
+                } else {
+                    try publishLiveUSBControl(preference)
+                }
+            }
+            do {
+                try usbDeviceStore.save(preference)
+            } catch {
+                if let socketDirectory = activeSocketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
+                    try? publishLiveUSBControl(previous)
+                }
+                throw error
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func publishLiveUSBControl(_ preference: USBDevicePreference) throws {
+        guard let socketDirectory = activeSocketDirectory else { return }
+        try USBControlPayload.publish(preference: preference, in: socketDirectory)
     }
 
     private func setSharedFolderEnabled(_ enabled: Bool) {
@@ -1095,6 +1169,7 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     }
 
     private func childDidExit(_ exit: VMRunSession.Exit) {
+        activeSocketDirectory = nil
         settingsBridge?.stop()
         settingsBridge = nil
         settingsReturnApplication = nil

@@ -488,15 +488,17 @@ struct StartMenuLauncherTests {
         #expect(result.actionTitle == (allowed ? nil : "Open Settings"))
     }
 
-    @Test("the USB device names the chosen device and asks for attention when unplugged")
+    @Test("the USB device names the chosen device and asks for attention when helper setup or reselection is needed")
     func usbDevice() {
         _ = NSApplication.shared
         var connected = true
+        var liveStatus: USBLiveStatus?
         let menu = makeMenu(usbState: {
             USBDeviceMenuState(
-                device: USBDeviceIdentity(vendorId: 0x05AC, productId: 0x12A8, name: "iPhone"),
+                device: USBDeviceIdentity(vendorId: 0x05AC, productId: 0x12A8, name: "iPhone", locationId: 0x0110_0000),
                 isEnabled: true,
                 isConnected: connected,
+                liveStatus: liveStatus,
                 environmentOverride: nil
             )
         })
@@ -506,7 +508,14 @@ struct StartMenuLauncherTests {
         #expect(menu.state.usbDevice.toggleActionTitle == "Turn Off")
         #expect(menu.state.attentionCount(for: .sharing) == 0)
 
+        // Simply unplugged is normal with hotplug; no nag badge.
         connected = false
+        menu.prepareForPresentation(visibleFrame: nil)
+        #expect(menu.state.attentionCount(for: .sharing) == 0)
+
+        // A real problem (helper approval needed, volume busy, etc.) raises an attention item.
+        connected = true
+        liveStatus = USBLiveStatus(state: .needsHelper, detail: "Approve the USB helper.", deviceName: "iPhone")
         menu.prepareForPresentation(visibleFrame: nil)
         #expect(menu.state.attentionItems.map(\.kind) == [.usb])
         #expect(menu.state.attentionCount(for: .sharing) == 1)
@@ -713,7 +722,7 @@ struct StartMenuLauncherTests {
             setSharedFolderEnabled: { _ in },
             usbDeviceStatus: usbState,
             connectedUSBDevices: { [] },
-            saveUSBDevice: { _ in },
+            saveUSBDevice: { _ in nil },
             portForwardingStatus: { [] },
             videoAcceleration: videoAcceleration,
             setVideoAcceleration: setVideoAcceleration,

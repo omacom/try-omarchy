@@ -87,6 +87,7 @@ not ignore, so caches and other local files never reach the package.
 | `dev.tryomarchy.awake` | guest → host | Omarchy's Stay Awake state, `on` or `off`, on each change and every 10 s; the Mac drops an `on` after 30 s of silence |
 | `dev.tryomarchy.{audio,clipboard,camera,battery,timezone,authentication,settings}` | both | The host bridges, one port per integration |
 | `dev.tryomarchy.fido.v2` | both | Optional protocol-2 FIDO bridge |
+| `dev.tryomarchy.usb` | both | Root-only USB storage safe-eject channel (`try-omarchy-usb-eject.service`) |
 
 A status report looks like this:
 

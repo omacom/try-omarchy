@@ -17,6 +17,8 @@ struct VMRunLaunchSettings {
     static let environmentOverrides = [
         PortForwardPolicy.environmentKey,
         SharedFolderPolicy.environmentKey,
+        USBPassthroughPolicy.environmentKey,
+        USBPassthroughPolicy.deviceEnvironmentKey,
         FullscreenLaunchConfiguration.immersiveEnvironmentKey,
         FullscreenLaunchConfiguration.notchEnvironmentKey,
         FullscreenLaunchConfiguration.displaysEnvironmentKey,
@@ -102,10 +104,11 @@ struct VMRunLaunchSettings {
             preference: SharedFolderPreferenceStore(storage: stored).load(),
             homeDirectory: homeDirectory
         )
+        let connectedUSB = connectedUSBDevices()
         let usb = USBPassthroughLaunchConfiguration.make(
             baseEnvironment: sharing.environment,
-            preference: USBDevicePreferenceStore(storage: stored).load(),
-            connected: connectedUSBDevices()
+            preference: USBDevicePreferenceStore(storage: stored).loadAndRecordAmbiguity(connected: connectedUSB),
+            connected: connectedUSB
         )
         let forwarding = PortForwardLaunchConfiguration.make(
             baseEnvironment: usb.environment,
@@ -175,18 +178,23 @@ final class VMRunSettingsWindow {
     private let settings: LauncherSettingsFile
     private let bundle: Bundle
     private let networkService: NetworkServiceControls
+    private let usbService: USBServiceControls
+    private let socketDirectory: URL?
     private let activationController = ApplicationActivationController()
     private var startMenuWindow: StartMenuWindow?
     private var returnApplication: NSRunningApplication?
 
     init(configuration: VMRunConfiguration, stateRoot: URL, storageLocationStore: StorageLocationPreferenceStore,
-         settings: LauncherSettingsFile, bundle: Bundle, networkService: NetworkServiceControls) {
+         settings: LauncherSettingsFile, bundle: Bundle, networkService: NetworkServiceControls,
+         usbService: USBServiceControls = .thisApp, socketDirectory: URL? = nil) {
         self.configuration = configuration
         self.stateRoot = stateRoot
         self.storageLocationStore = storageLocationStore
         self.settings = settings
         self.bundle = bundle
         self.networkService = networkService
+        self.usbService = usbService
+        self.socketDirectory = socketDirectory
         activationController.setDesiredPolicy(.prohibited)
     }
 
@@ -256,7 +264,14 @@ final class VMRunSettingsWindow {
             useDefaultStorageLocation: {},
             resetSettings: { [settings] in
                 SharedFolderPreferenceStore(storage: settings).save(.disabled)
-                USBDevicePreferenceStore(storage: settings).save(.disabled)
+                do {
+                    if let socketDirectory = self.socketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
+                        try USBControlPayload.publish(preference: .disabled, in: socketDirectory)
+                    }
+                    try? USBDevicePreferenceStore(storage: settings).save(.disabled)
+                } catch {
+                    fputs("[usb] Could not publish USB reset to running VM: \(error.localizedDescription)\n", stderr)
+                }
                 try? PortForwardingPreferenceStore(storage: settings).save([])
                 try? VMNetworkPreferenceStore(storage: settings).save(VMNetworkPreferences())
                 FullscreenPreferenceStore(storage: settings).save(.defaults)
@@ -282,12 +297,49 @@ final class VMRunSettingsWindow {
                 preference.isEnabled = enabled
                 sharedFolderStore.save(preference)
             },
-            usbDeviceStatus: {
-                USBDeviceMenuState.make(preference: usbDeviceStore.load(), connected: HostUSBDevices.connected(),
-                                        environment: [:])
+            usbDeviceStatus: { [weak self] in
+                let connected = HostUSBDevices.connected(vmStoragePath: stateRoot.path)
+                let liveStatus: USBLiveStatus? = self?.socketDirectory.flatMap {
+                    USBPrivateJSONFile.read(USBLiveStatus.self, from: $0.appendingPathComponent("usb-status.json"))
+                }
+                return USBDeviceMenuState.make(
+                    preference: usbDeviceStore.loadAndRecordAmbiguity(connected: connected),
+                    connected: connected,
+                    environment: ProcessInfo.processInfo.environment,
+                    liveStatus: liveStatus
+                )
             },
-            connectedUSBDevices: { HostUSBDevices.connected() },
-            saveUSBDevice: { usbDeviceStore.save($0) },
+            connectedUSBDevices: { HostUSBDevices.connected(vmStoragePath: stateRoot.path) },
+            saveUSBDevice: { [weak self] preference in
+                let previous = usbDeviceStore.load()
+                do {
+                    if let socketDirectory = self?.socketDirectory {
+                        if !USBControlPayload.isBridgeActive(in: socketDirectory) {
+                            if preference.isEnabled {
+                                return "USB device passthrough is disabled for this session while Security Key or OMARCHY_QEMU_GPU_USB_HOST is active. Restart Omarchy without it to share a USB device."
+                            }
+                        } else {
+                            try USBControlPayload.publish(preference: preference, in: socketDirectory)
+                        }
+                    }
+                    do {
+                        try usbDeviceStore.save(preference)
+                    } catch {
+                        if let socketDirectory = self?.socketDirectory, USBControlPayload.isBridgeActive(in: socketDirectory) {
+                            try? USBControlPayload.publish(preference: previous, in: socketDirectory)
+                        }
+                        throw error
+                    }
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            },
+            usbService: usbService,
+            startUSBDeviceWatcher: { onChange in
+                let watcher = HostUSBDeviceWatcher(onChange: onChange)
+                return { watcher.stop() }
+            },
             portForwardingStatus: { portForwardingStore.load() },
             savePortForwarding: { mappings in
                 do { try portForwardingStore.save(mappings); return nil } catch { return error.localizedDescription }

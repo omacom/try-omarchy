@@ -44,6 +44,7 @@ TEAM = "RZC79MPD34"
 QEMU_ENTITLEMENTS = ROOT / "macos/qemu-hvf.entitlements"
 HELPER_ENTITLEMENTS = ROOT / "macos/omarchy-vm-helper.entitlements"
 NETWORK_SERVICE = "dev.tryomarchy.kit.network"
+USB_SERVICE = "dev.tryomarchy.kit.usb"
 THIN = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"}
 FAT = {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
 LIBRARY_TYPES = {6, 8}
@@ -56,22 +57,30 @@ class Layout:
     qemu: Path
     helper: Path
     daemon: Path
+    usb_daemon: Path
     pinned: tuple[Path, ...]
     bundle: Path
 
     def notarized_code(self) -> list[Path]:
-        return [self.helper, self.qemu, self.daemon]
+        return [self.helper, self.qemu, self.daemon, self.usb_daemon]
 
 
 def layout(kit: Path) -> Layout:
     """Where the kit's code is: the one place that knows the kit's layout."""
     contents = kit / "Contents"
     network = contents / "Resources/network"
-    return Layout(code=kit, qemu=contents / "Resources/runtime/bin/Try Omarchy",
-                  helper=contents / "MacOS/omarchy-vm-helper", daemon=contents / "MacOS/omarchy-network-daemon",
-                  pinned=tuple(network / name for name in
-                               ("socket_vmnet", "omarchy-network-supervisor", "omarchy-network-client")),
-                  bundle=kit)
+    usb = contents / "Resources/usb"
+    return Layout(
+        code=kit,
+        qemu=contents / "Resources/runtime/bin/Try Omarchy",
+        helper=contents / "MacOS/omarchy-vm-helper",
+        daemon=contents / "MacOS/omarchy-network-daemon",
+        usb_daemon=contents / "MacOS/omarchy-usb-daemon",
+        pinned=tuple(network / name for name in
+                     ("socket_vmnet", "omarchy-network-supervisor", "omarchy-network-client"))
+        + tuple(usb / name for name in ("omarchy-usb-server", "omarchy-usb-client")),
+        bundle=kit,
+    )
 
 
 def macho_type(path: Path) -> int | None:
@@ -136,7 +145,7 @@ def sign(path: Path, identity: str, pinned: bool = False) -> None:
         result = run("codesign", *options, *extra, code)
         if result.returncode != 0:
             raise ValueError(f"cannot sign {code.relative_to(kit.code)}: {result.stderr.strip()}")
-    what = "the networking runtime the daemon pins" if pinned else "the kit's code"
+    what = "the networking and USB runtimes the daemons pin" if pinned else "the kit's code"
     print(f"[kit] Signed {what} as {IDENTIFIER} ({'ad hoc' if identity == '-' else identity})")
 
 
@@ -155,7 +164,7 @@ def verify(path: Path, team: str, notarized: bool, require_team: bool = False) -
     kit = layout(path)
     findings: list[str] = []
     files = code_files(kit)
-    for required in (kit.helper, kit.qemu, kit.daemon, *kit.pinned):
+    for required in (kit.helper, kit.qemu, kit.daemon, kit.usb_daemon, *kit.pinned):
         if required not in files:
             findings.append(f"the kit has no {required.relative_to(kit.code)}")
     if findings:
@@ -202,10 +211,11 @@ def verify(path: Path, team: str, notarized: bool, require_team: bool = False) -
             findings.append(f"{kit.bundle.name} has no valid stapled ticket "
                             f"({(stapled.stderr or stapled.stdout).strip()})")
     if not findings:
-        daemon = run(kit.daemon, "check")
-        if daemon.returncode != 0 or daemon.stdout.strip() != NETWORK_SERVICE:
-            findings.append(f"{kit.daemon.relative_to(kit.code)} check does not accept its runtime "
-                            f"({(daemon.stderr or daemon.stdout).strip() or daemon.returncode})")
+        for daemon_path, expected_service in ((kit.daemon, NETWORK_SERVICE), (kit.usb_daemon, USB_SERVICE)):
+            daemon = run(daemon_path, "check")
+            if daemon.returncode != 0 or daemon.stdout.strip() != expected_service:
+                findings.append(f"{daemon_path.relative_to(kit.code)} check does not accept its runtime "
+                                f"({(daemon.stderr or daemon.stdout).strip() or daemon.returncode})")
     if not findings:
         mode = "ad hoc" if adhoc else f"team {team}" + ("" if notarized else ", notarization not checked")
         print(f"kit-signature: {len(files)} Mach-O files signed as {IDENTIFIER} ({mode})")

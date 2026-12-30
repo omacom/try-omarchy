@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: macos/prepare-qemu-gpu-runtime.sh --source-qemu PATH --source-slirp PATH --source-virgl PATH [--archive-dir DIR]
+Usage: macos/prepare-qemu-gpu-runtime.sh --source-qemu PATH --source-slirp PATH --source-virgl PATH --source-usbredir-parser PATH --source-usb-server PATH [--archive-dir DIR]
 
 Stage, relocate, validate, and ad-hoc sign the source-built QEMU runtime at:
   macos/.build/qemu-gpu-runtime
@@ -19,6 +19,8 @@ EOF
 source_qemu=
 source_slirp=
 source_virgl=
+source_usbredir_parser=
+source_usb_server=
 archive_cache=
 while (($#)); do
   case "$1" in
@@ -38,6 +40,18 @@ while (($#)); do
       (($# >= 2)) || { usage >&2; exit 64; }
       [[ -z $source_virgl ]] || { usage >&2; exit 64; }
       source_virgl=$2
+      shift 2
+      ;;
+    --source-usbredir-parser)
+      (($# >= 2)) || { usage >&2; exit 64; }
+      [[ -z $source_usbredir_parser ]] || { usage >&2; exit 64; }
+      source_usbredir_parser=$2
+      shift 2
+      ;;
+    --source-usb-server)
+      (($# >= 2)) || { usage >&2; exit 64; }
+      [[ -z $source_usb_server ]] || { usage >&2; exit 64; }
+      source_usb_server=$2
       shift 2
       ;;
     --archive-dir)
@@ -106,6 +120,12 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
 [[ -n $source_slirp ]] || die "--source-slirp is required"
 [[ $source_slirp == /* && -f $source_slirp && ! -L $source_slirp ]] || \
   die "--source-slirp must name an absolute regular library path"
+[[ -n $source_usbredir_parser ]] || die "--source-usbredir-parser is required"
+[[ $source_usbredir_parser == /* && -f $source_usbredir_parser && ! -L $source_usbredir_parser ]] || \
+  die "--source-usbredir-parser must name an absolute regular library path"
+[[ -n $source_usb_server ]] || die "--source-usb-server is required"
+[[ $source_usb_server == /* && -f $source_usb_server && ! -L $source_usb_server && -x $source_usb_server ]] || \
+  die "--source-usb-server must name an absolute regular executable"
 [[ -n $source_qemu ]] || die "--source-qemu is required"
 [[ $source_qemu == /* ]] || die "--source-qemu must be an absolute path"
 [[ -f $source_qemu && ! -L $source_qemu && -x $source_qemu ]] || \
@@ -235,8 +255,11 @@ tar -xzf "$epoxy_archive" -C "$extract_dir" "$epoxy_member"
 tar -xzf "$angle_archive" -C "$extract_dir" "$egl_member" "$gles_member"
 
 install -m 0755 "$source_qemu" "$staged_runtime/bin/qemu-system-aarch64"
+install -m 0755 "$source_usb_server" "$staged_runtime/bin/omarchy-usb-server"
 install -m 0755 "$source_virgl" \
   "$staged_runtime/lib/libvirglrenderer.1.dylib"
+install -m 0755 "$source_usbredir_parser" \
+  "$staged_runtime/lib/libusbredirparser.1.dylib"
 install -m 0755 "$extract_dir/$epoxy_member" "$staged_runtime/lib/libepoxy.0.dylib"
 install -m 0755 "$extract_dir/$egl_member" "$staged_runtime/lib/libEGL.dylib"
 install -m 0755 "$extract_dir/$gles_member" "$staged_runtime/lib/libGLESv2.dylib"
@@ -285,6 +308,7 @@ for library in "$staged_runtime/lib"/*.dylib; do
   codesign --force --sign - "$library"
 done
 codesign --force --sign - "$staged_runtime/bin/zstd"
+codesign --force --sign - "$staged_runtime/bin/omarchy-usb-server"
 codesign --force --sign - --entitlements "$entitlements" \
   "$staged_runtime/bin/qemu-system-aarch64"
 
@@ -319,6 +343,7 @@ verify_runtime_tree() {
   local root=$1
   local qemu="$root/bin/qemu-system-aarch64"
   local zstd="$root/bin/zstd"
+  local usb_server="$root/bin/omarchy-usb-server"
   local path
   local relative
   local actual_count=0
@@ -367,7 +392,7 @@ verify_runtime_tree() {
     codesign --verify --strict --verbose=2 "$path" >/dev/null 2>&1 || \
       die "invalid code signature: $relative"
   done
-  [[ -x $qemu && -x $zstd ]] || die "runtime executables are not executable"
+  [[ -x $qemu && -x $zstd && -x $usb_server ]] || die "runtime executables are not executable"
 
   "$dependency_bundler" --verify-only "$root"
   "$compatibility_verifier" "$root"
@@ -403,6 +428,13 @@ verify_runtime_tree() {
   [[ $zstd_version == *'v1.5.7'* ]] || \
     die "relocated zstd returned an unexpected version string: $zstd_version"
 
+  usb_server_version=$(
+    unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+    "$usb_server" --check-protocol 2>&1
+  ) || die "relocated omarchy-usb-server failed protocol check: $usb_server_version"
+  [[ $usb_server_version == 'usbredir 0.15.0' ]] || \
+    die "relocated omarchy-usb-server returned an unexpected version: $usb_server_version"
+
   accel_help=$("$qemu" -accel help 2>&1) || \
     die "relocated QEMU could not enumerate accelerators: $accel_help"
   printf '%s\n' "$accel_help" | awk '$1 == "hvf" { found = 1 } END { exit !found }' || \
@@ -437,7 +469,8 @@ verify_runtime_tree() {
     'name "virtio-net-pci"' \
     'name "virtio-9p-pci"' \
     'name "virtio-fs-pci"' \
-    'name "virtio-pinch-pci"'; do
+    'name "virtio-pinch-pci"' \
+    'name "usb-redir"'; do
     [[ $device_help == *"$device"* ]] || die "relocated QEMU is missing device $device"
   done
   virtio_fs_help=$("$qemu" -device virtio-fs-pci,help 2>&1) || \

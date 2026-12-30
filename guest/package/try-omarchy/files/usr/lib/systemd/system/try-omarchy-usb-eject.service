@@ -1,0 +1,12 @@
+[Unit]
+Description=Cleanly flush and unmount passed-through Mac USB drives before detach
+ConditionPathExists=/dev/virtio-ports/dev.tryomarchy.usb
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/lib/try-omarchy/usb-eject-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -4,10 +4,19 @@ import Foundation
 protocol LauncherSettingsStorage: AnyObject {
     func settingData(forKey key: String) -> Data?
     func setSettingData(_ data: Data, forKey key: String) throws
+    func updateSettingData(forKey key: String, _ transform: (Data?) -> Data?) throws
     func removeSetting(forKey key: String) throws
     /// Set when values are stored but cannot be trusted, so their absence
     /// must not be read as the default.
     var untrustedReason: String? { get }
+}
+
+extension LauncherSettingsStorage {
+    func updateSettingData(forKey key: String, _ transform: (Data?) -> Data?) throws {
+        if let updated = transform(settingData(forKey: key)) {
+            try setSettingData(updated, forKey: key)
+        }
+    }
 }
 
 extension UserDefaults: LauncherSettingsStorage {
@@ -127,6 +136,32 @@ final class LauncherSettingsFile: LauncherSettingsStorage {
 
     func setSettingData(_ data: Data, forKey key: String) throws {
         try update(key: key, value: JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]))
+    }
+
+    func updateSettingData(forKey key: String, _ transform: (Data?) -> Data?) throws {
+        guard let folder = readyFolder(creating: true) else {
+            guard let legacy, legacyIsWritable, adoptsLegacy() else {
+                throw HelperError.io("The settings folder is unavailable.")
+            }
+            if let updated = transform(legacy.data(forKey: key)) {
+                legacy.set(updated, forKey: key)
+            }
+            return
+        }
+        try withLock(folder) {
+            if movesLegacySettings { try adoptLegacySettings(in: folder) }
+            var (object, settings) = try storedObject(in: folder)
+            let existing: Data?
+            if let value = settings[key] {
+                existing = (value is NSNull) ? nil : (try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]))
+            } else {
+                existing = legacyData(forKey: key)
+            }
+            guard let updated = transform(existing) else { return }
+            settings[key] = try JSONSerialization.jsonObject(with: updated, options: [.fragmentsAllowed])
+            object["settings"] = settings
+            try write(object, in: folder)
+        }
     }
 
     /// Kept as null rather than dropped, so a legacy value never comes back.

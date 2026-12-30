@@ -381,14 +381,24 @@ fido_device=${OMARCHY_QEMU_GPU_FIDO_DEVICE:-}
 if [[ -n $fido_device ]]; then
   [[ $fido_device =~ ^0x[0-9A-Fa-f]{1,16}$ && ! $fido_device =~ ^0x0+$ ]] ||
     fail "OMARCHY_QEMU_GPU_FIDO_DEVICE must be one ID from --list-fido-devices"
-  [[ -z ${OMARCHY_QEMU_GPU_USB_HOST:-} ]] ||
-    fail "choose FIDO forwarding or experimental whole-device USB passthrough"
+  [[ -z ${OMARCHY_QEMU_GPU_USB_HOST:-} && -z ${OMARCHY_QEMU_GPU_USB_DEVICE:-} ]] ||
+    fail "choose FIDO forwarding or whole-device USB passthrough"
 fi
 
-# Experimental host USB passthrough: usb-host properties, either a device
-# class (vendorid=0x05ac) or exact host ports. Anything else is refused rather
-# than reinterpreted as further QEMU options.
+# Host USB passthrough: either the out-of-process usbredir selector written by
+# the launcher (OMARCHY_QEMU_GPU_USB_DEVICE, supporting live hotplug and
+# macOS-managed devices) or the legacy usb-host developer override
+# (OMARCHY_QEMU_GPU_USB_HOST). Anything else is refused rather than
+# reinterpreted as further QEMU options.
 usb_host_properties=${OMARCHY_QEMU_GPU_USB_HOST:-}
+usb_device=${OMARCHY_QEMU_GPU_USB_DEVICE:-}
+usb_selection_id=${OMARCHY_QEMU_GPU_USB_SELECTION_ID:-}
+if [[ -n $usb_host_properties && -n $usb_device ]]; then
+  fail "choose either OMARCHY_QEMU_GPU_USB_HOST or OMARCHY_QEMU_GPU_USB_DEVICE"
+fi
+if [[ -n $usb_selection_id && ! $usb_selection_id =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
+  fail "OMARCHY_QEMU_GPU_USB_SELECTION_ID is invalid"
+fi
 if [[ -n $usb_host_properties ]]; then
   [[ $usb_host_properties =~ ^[a-z]+=[0-9A-Fa-fx.]+(,[a-z]+=[0-9A-Fa-fx.]+)*$ ]] ||
     fail "OMARCHY_QEMU_GPU_USB_HOST must be usb-host properties, for example vendorid=0x05ac"
@@ -396,6 +406,12 @@ if [[ -n $usb_host_properties ]]; then
   # Unpatched QEMU reads hostbus=0 as "any bus" and could take a twin.
   LC_ALL=C grep -aFq 'exact bus 0 matching' "$qemu_bin" ||
     fail "the bundled QEMU lacks exact USB bus matching; run make runtime"
+elif [[ -z $fido_device ]]; then
+  if [[ -n $usb_device ]]; then
+    "$native_bridge" --validate-usb-device "$usb_device" >/dev/null ||
+      fail "OMARCHY_QEMU_GPU_USB_DEVICE is not a valid USB device selector"
+  fi
+  require_qemu_device usb-redir
 fi
 
 # Diagnostics for HVF memory-mapping crashes.
@@ -872,6 +888,10 @@ display_socket="$socket_dir/display.sock"
 settings_socket="$socket_dir/settings.sock"
 guest_socket="$socket_dir/guest.sock"
 stay_awake_socket="$socket_dir/stay-awake.sock"
+usb_redir_socket="$socket_dir/usb-redir.sock"
+usb_eject_socket="$socket_dir/usb-eject.sock"
+usb_control_file="$socket_dir/usb-control.json"
+usb_status_file="$socket_dir/usb-status.json"
 audio_routes="$socket_dir/audio-routes"
 mkdir -m 700 "$work_dir/audio-routes"
 
@@ -1005,6 +1025,13 @@ if [[ -n $usb_host_properties ]]; then
   qemu_args+=(
     -device "usb-host,bus=omarchy-usb.0,id=omarchy-usb-host,$usb_host_properties"
   )
+elif [[ -z $fido_device ]]; then
+  qemu_args+=(
+    -chardev "socket,id=omarchy-usb-redir,path=$usb_redir_socket,server=on,wait=off"
+    -device 'usb-redir,chardev=omarchy-usb-redir,bus=omarchy-usb.0,id=omarchy-usb-redir-dev'
+    -chardev "socket,id=omarchy-usb-eject,path=$usb_eject_socket,server=on,wait=off"
+    -device 'virtserialport,bus=omarchy-serial.0,nr=12,chardev=omarchy-usb-eject,name=dev.tryomarchy.usb'
+  )
 fi
 if [[ -n $hvf_trace_log ]]; then
   qemu_args+=(-trace hvf_vm_map -trace hvf_vm_unmap -trace hvf_vm_protect -D "$hvf_trace_log")
@@ -1034,12 +1061,28 @@ echo "[qemu-gpu] Port forwarding: $port_forwarding_summary" >&2
 [[ -z $shared_folder ]] || echo "[qemu-gpu] Shared folder: $shared_folder (guest ~/$shared_folder_name)" >&2
 [[ -z $previous_disk ]] || echo "[qemu-gpu] Previous VM attached read-only: $previous_disk" >&2
 echo '[qemu-gpu] Launch phase: starting' >&2
+# Write the initial live USB control file before QEMU reports Ready. QMP so a
+# runtime settings save right after readiness is never overwritten.
+if [[ -z $usb_host_properties && -z $fido_device ]]; then
+  if [[ -n $usb_device ]]; then
+    if [[ -n $usb_selection_id ]]; then
+      printf '{"isEnabled":true,"selector":"%s","selectionId":"%s","generation":1}\n' "$usb_device" "$usb_selection_id" >"$usb_control_file"
+    else
+      printf '{"isEnabled":true,"selector":"%s","generation":1}\n' "$usb_device" >"$usb_control_file"
+    fi
+  else
+    printf '{"isEnabled":false,"generation":0}\n' >"$usb_control_file"
+  fi
+  chmod 600 "$usb_control_file"
+fi
 "$qemu_exec" "${qemu_args[@]}" &
 qemu_pid=$!
 printf '%s\n' "$qemu_pid" >"$work_dir/.qemu.pid"
 
 for ((attempt = 0; attempt < 200; attempt++)); do
-  [[ -S $qmp_socket && -S $guest_socket ]] && { ! bridge_enabled settings || [[ -S $settings_socket ]]; } && break
+  [[ -S $qmp_socket && -S $guest_socket ]] &&
+    { ! bridge_enabled settings || [[ -S $settings_socket ]]; } &&
+    { [[ -n $usb_host_properties || -n $fido_device ]] || [[ -S $usb_redir_socket && -S $usb_eject_socket ]]; } && break
   kill -0 "$qemu_pid" 2>/dev/null || fail "QEMU exited before it was ready"
   sleep 0.05
 done
@@ -1060,6 +1103,9 @@ done
 bridge_names+=(guest-status)
 [[ -z $fido_device ]] || bridge_names+=(fido)
 [[ $QEMU_NETWORK_MODE != bridged ]] || bridge_names+=(network-link)
+if [[ -z $usb_host_properties && -z $fido_device ]]; then
+  bridge_names+=(usb)
+fi
 bridge_restarts=()
 for _ in "${bridge_names[@]}"; do bridge_restarts+=(0); done
 start_bridge() { # index
@@ -1069,6 +1115,14 @@ start_bridge() { # index
     authentication) "$native_bridge" --bridge-native-authentication "$qemu_pid" "$authentication_socket" 9>&- & ;;
     camera) "$native_bridge" --bridge-native-camera "$qemu_pid" "$camera_socket" 9>&- & ;;
     fido) "$native_bridge" --bridge-native-fido "$qemu_pid" "$fido_socket" "$fido_device" 9>&- & ;;
+    usb)
+      local usb_app_pid=${OMARCHY_NETWORK_OWNER_PID:-$PPID}
+      if [[ $storage_mode == persistent ]]; then
+        "$native_bridge" --bridge-native-usb "$qemu_pid" "$usb_redir_socket" "$usb_eject_socket" "$usb_control_file" "$usb_status_file" "$usb_app_pid" "$state_root" 9>&- &
+      else
+        "$native_bridge" --bridge-native-usb "$qemu_pid" "$usb_redir_socket" "$usb_eject_socket" "$usb_control_file" "$usb_status_file" "$usb_app_pid" 9>&- &
+      fi
+      ;;
     battery) "$native_bridge" --bridge-native-battery "$qemu_pid" "$battery_socket" 9>&- & ;;
     timezone) "$native_bridge" --bridge-native-timezone "$qemu_pid" "$timezone_socket" 9>&- & ;;
     guest-status) "$native_bridge" --bridge-guest-status "$qemu_pid" "$guest_socket" "$status_file" 9>&- & ;;
