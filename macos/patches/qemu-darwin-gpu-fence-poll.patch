@@ -1,15 +1,243 @@
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 2b7a41c..20bc13c 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -109,10 +109,11 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
+     ERRP_GUARD();
+     VirtIOGPUBase *b = VIRTIO_GPU_BASE(qdev);
+     VirtIOGPU *g = VIRTIO_GPU(b);
+-#if !defined(CONFIG_WIN32)
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++#if !defined(CONFIG_WIN32)
+     void *map;
+ #endif
++    gl->poll_fd = -1;
+ 
+ #if HOST_BIG_ENDIAN
+     error_setg(errp, "virgl is not supported on bigendian platforms");
+@@ -178,6 +179,8 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(qdev);
+ 
+     if (gl->renderer_state >= RS_INITED) {
++        virtio_gpu_virgl_set_poll_fd(g, -1);
++        virgl_renderer_cleanup(NULL);
+ #if VIRGL_VERSION_MAJOR >= 1
+         qemu_bh_delete(gl->cmdq_resume_bh);
+ 
+@@ -190,7 +193,6 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+             timer_free(gl->print_stats);
+         }
+         timer_free(gl->fence_poll);
+-        virgl_renderer_cleanup(NULL);
+     }
+ 
+     gl->renderer_state = RS_START;
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index de9ec30..b4282f4 100644
 --- a/hw/display/virtio-gpu-virgl.c
 +++ b/hw/display/virtio-gpu-virgl.c
-@@ -1389,7 +1389,13 @@
+@@ -14,6 +14,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/error-report.h"
+ #include "qemu/iov.h"
++#include "qemu/main-loop.h"
+ #include "trace.h"
+ #include "hw/virtio/virtio.h"
+ #include "hw/virtio/virtio-gpu.h"
+@@ -1276,15 +1277,20 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+ 
+         QSLIST_REMOVE_HEAD(&async_fenceq, next);
+ 
++        bool f_is_ctx = (f->ring_idx != UINT32_MAX);
+         QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
++            bool cmd_is_ctx = !!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX);
+             /*
+              * the guest can end up emitting fences out of order
+              * so we should check all fenced cmds not just the first one.
+              */
++            if (f_is_ctx != cmd_is_ctx) {
++                continue;
++            }
+             if (cmd->cmd_hdr.fence_id > f->fence_id) {
+                 continue;
+             }
+-            if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
++            if (cmd_is_ctx) {
+                 if (cmd->cmd_hdr.ring_idx != f->ring_idx) {
+                     continue;
+                 }
+@@ -1292,17 +1298,21 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+                     continue;
+                 }
+             }
++            trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+             QTAILQ_REMOVE(&g->fenceq, cmd, next);
+             g_free(cmd);
++            g->inflight--;
++            if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++                trace_virtio_gpu_dec_inflight_fences(g->inflight);
++            }
+         }
+ 
+-        trace_virtio_gpu_fence_resp(f->fence_id);
+         g_free(f);
+-        g->inflight--;
+-        if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+-            trace_virtio_gpu_dec_inflight_fences(g->inflight);
+-        }
++    }
++
++    if (!QTAILQ_EMPTY(&g->cmdq)) {
++        virtio_gpu_process_cmdq(g);
+     }
+ }
+ 
+@@ -1407,6 +1417,35 @@ static void virtio_gpu_print_stats(void *opaque)
+     timer_mod(gl->print_stats, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
+ }
+ 
++static void virtio_gpu_virgl_poll_fd_cb(void *opaque)
++{
++    VirtIOGPU *g = opaque;
++
++    if (!virtio_gpu_virgl_update_render_state(g)) {
++        return;
++    }
++
++    virgl_renderer_poll();
++    virtio_gpu_process_cmdq(g);
++}
++
++void virtio_gpu_virgl_set_poll_fd(VirtIOGPU *g, int fd)
++{
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++
++    if (gl->poll_fd == fd) {
++        return;
++    }
++    if (gl->poll_fd >= 0) {
++        qemu_set_fd_handler(gl->poll_fd, NULL, NULL, NULL);
++        gl->poll_fd = -1;
++    }
++    if (fd >= 0) {
++        qemu_set_fd_handler(fd, virtio_gpu_virgl_poll_fd_cb, NULL, g);
++        gl->poll_fd = fd;
++    }
++}
++
+ static void virtio_gpu_fence_poll(void *opaque)
+ {
+     VirtIOGPU *g = opaque;
+@@ -1416,10 +1455,19 @@ static void virtio_gpu_fence_poll(void *opaque)
+         return;
+     }
+ 
++    if (gl->poll_fd >= 0) {
++        return;
++    }
++
      virgl_renderer_poll();
      virtio_gpu_process_cmdq(g);
      if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
 +#ifdef CONFIG_DARWIN
-+        /* ANGLE fences are polled on the render thread. The generic 10 ms
-+         * interval exceeds an entire 120 Hz frame and stalls guest uploads. */
++        /* Fallback when async fence threads are unavailable. */
 +        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
 +#else
          timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
 +#endif
      }
  }
+ 
+@@ -1454,6 +1502,8 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
+         return false;
+     }
+ 
++    virtio_gpu_virgl_set_poll_fd(g, -1);
++
+     virgl_renderer_reset();
+ 
+     virtio_gpu_virgl_reset_async_fences(g);
+@@ -1476,6 +1526,13 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+         virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
+         flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
+         flags |= VIRGL_RENDERER_THREAD_SYNC;
++#endif
++#if VIRGL_CHECK_VERSION(1, 1, 2) && defined(CONFIG_DARWIN)
++    } else if (!virtio_gpu_venus_enabled(g->parent_obj.conf)) {
++        virtio_gpu_3d_cbs.write_fence         = virgl_write_async_fence;
++        virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
++        flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
++        flags |= VIRGL_RENDERER_THREAD_SYNC;
+ #endif
+     }
+ #endif
+@@ -1515,10 +1572,12 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+         return ret;
+     }
+ 
+-    gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+-                                  virtio_gpu_fence_poll, g);
++    if (!gl->fence_poll) {
++        gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
++                                      virtio_gpu_fence_poll, g);
++    }
+ 
+-    if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++    if (virtio_gpu_stats_enabled(g->parent_obj.conf) && !gl->print_stats) {
+         gl->print_stats = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                        virtio_gpu_print_stats, g);
+         timer_mod(gl->print_stats,
+@@ -1526,16 +1585,26 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+     }
+ 
+ #if VIRGL_VERSION_MAJOR >= 1
+-    gl->cmdq_resume_bh = virtio_bh_io_new_guarded(DEVICE(g),
+-                                                  virtio_gpu_virgl_resume_cmdq_bh,
+-                                                  g);
++    if (!gl->cmdq_resume_bh) {
++        gl->cmdq_resume_bh = virtio_bh_io_new_guarded(DEVICE(g),
++                                                      virtio_gpu_virgl_resume_cmdq_bh,
++                                                      g);
++    }
+ #if VIRGL_CHECK_VERSION(1, 1, 2)
+-    gl->async_fence_bh = virtio_bh_io_new_guarded(DEVICE(g),
+-                                                  virtio_gpu_virgl_async_fence_bh,
+-                                                  g);
++    if (!gl->async_fence_bh) {
++        gl->async_fence_bh = virtio_bh_io_new_guarded(DEVICE(g),
++                                                      virtio_gpu_virgl_async_fence_bh,
++                                                      g);
++    }
+ #endif
+ #endif
+ 
++    if (flags & VIRGL_RENDERER_ASYNC_FENCE_CB) {
++        virtio_gpu_virgl_set_poll_fd(g, virgl_renderer_get_poll_fd());
++    } else {
++        virtio_gpu_virgl_set_poll_fd(g, -1);
++    }
++
+     return 0;
+ }
+ 
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 220231e..94a580c 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -263,6 +263,7 @@ struct VirtIOGPUGL {
+ 
+     QEMUBH *async_fence_bh;
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
++    int poll_fd;
+ 
+     MemoryRegion hostmem_background;
+     void *hostmem_mmap;
+@@ -411,6 +412,7 @@ void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
+ void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
+ GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g);
+ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g);
++void virtio_gpu_virgl_set_poll_fd(VirtIOGPU *g, int fd);
+ void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
+                                        struct virtio_gpu_simple_resource *res,
+                                        Error **errp);

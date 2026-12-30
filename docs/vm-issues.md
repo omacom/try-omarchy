@@ -42,9 +42,9 @@ needs a check in a running guest first), **limit** (a design constraint).
 | Lost GPU context leaves a permanent black desktop or black Chrome | VirGL treats Apple 4.1 core refusals (GLSL < 3.30, core-feature extension lines, 32 samplers, framebuffers without attachments) as fatal. OmacVM ADR 0019 and its gpu-robust patches; our `virgl-native-opengl.patch` has none | open: the next graphics project. OmacVM forked this runtime and carries about 60 interdependent VirGL patches, each proven with dEQP and WebGL runs; the robustness subset (ADR 0019 GLSL and limits, shader-failure containment, context-loss reporting) needs those runs here before it ships |
 | Night light may do nothing on virtio-gpu (no colour transform) | Hyprland logs "connector Virtual-1 crtc doesn't support CTM"; a guest capture at 2500 K is unchanged (captures miss display-level transforms) | likely broken; confirm by eye, then hide the rows or ask upstream for a fallback |
 | Browser screen sharing over the portal on VirGL buffers is untested | | verify |
-| Screenshot freeze and recording stall the VM and audio: hyprpicker redraws every frame; full-screen uploads through the main loop | OmacVM TS #32 (rebuilt hyprpicker, `virgl-transfer-upload-pbo.patch`) | verify |
+| Screenshot freeze and recording stall the VM and audio: hyprpicker redraws every frame; full-screen uploads through the main loop | OmacVM TS #32 (rebuilt hyprpicker, `virgl-transfer-upload-pbo.patch`) | partially fixed: `virgl-fast-graphics.patch` stages large texture uploads through pixel unpack buffers and avoids O(H × num_iovs) iovec walks; hyprpicker behavior still needs verification |
 | OpenGL above 4.1 on the GPU | Apple OpenGL is frozen at 4.1. Venus + KosmicKrisp (macOS 26) gives Vulkan; Zink on it gives only GL 2.1 today (OmacVM ADR 0013, 0035) | limit; Venus is the next graphics project |
-| Light GL throughput limited by 1 ms fence polling | OmacVM async fences: glmark2 1,000–1,500 → 2,800–3,700 (ADR 0011, 0017) | open; performance |
+| Light GL throughput limited by 1 ms fence polling | OmacVM async fences: glmark2 1,000–1,500 → 2,800–3,700 (ADR 0011, 0017) | fixed: `qemu-darwin-gpu-fence-poll.patch` and `virgl-fast-graphics.patch` replace 1 ms polling with pipe-backed async GPU fences and add draw state caching and PBO uploads on macOS |
 
 ## Audio (host side)
 

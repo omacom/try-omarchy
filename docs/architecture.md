@@ -70,10 +70,7 @@ Native Apple drivers select integer vertex attributes automatically, and alpha
 and BGRA texture paths avoid duplicate channel conversions. The kernel's text
 console, where Omarchy's first-boot setup runs, reaches the host as 2D uploads
 in VirGL's context 0. Apple GL shows one context's texture writes to another
-only after a flush, so VirGL flushes context 0 after each upload. VirGL leaves
-capability bit 19 clear: Mesa 26.3 reads it as support for GBM format and layout
-queries, which a Mac has no GBM to answer. The guest runs
-Omarchy's own aarch64 Hyprland package unpatched.
+only after a flush, so VirGL flushes context 0 after each upload. VirGL leaves capability bit 19 clear: Mesa 26.3 reads it as support for GBM format and layout queries, which a Mac has no GBM to answer. On macOS, QEMU enables VirGL's asynchronous fence thread backed by a non-blocking pipe instead of 1 ms polling, and VirGL caches redundant OpenGL draw state and stages large texture uploads through pixel unpack buffers so Apple's GPU blitter handles texture swizzling. The guest runs Omarchy's own aarch64 Hyprland package unpatched.
 
 Video decoding and encoding use the CPU by default (`OMARCHY_QEMU_GPU_VIDEO=0`). Turning on the Beta **Video Acceleration** setting sets `OMARCHY_QEMU_GPU_VIDEO=1` and starts `virtio-gpu-gl-pci` with `video=on`. Guest Mesa VA-API (`virtio_gpu_drv_video.so`) then forwards H.264 and HEVC decoding and encoding through `virglrenderer` to macOS VideoToolbox.
 
