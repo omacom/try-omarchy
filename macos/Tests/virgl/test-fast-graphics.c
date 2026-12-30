@@ -984,7 +984,50 @@ static bool test_sync_thread_lifecycle_and_races(void)
       nanosleep(&brief, NULL);
    CHECK(atomic_load(&g_ctx_b_retired) == 1, "completed video upload retired fence");
 
-   /* 5. Shutdown while do_wait is perpetually unsignaled exits promptly via stop_sync_thread_flag. */
+   /* 5. Query queued during an active GL fence wait AND standalone query with no fences both wake eventfd. */
+   atomic_store(&g_ctx_b_retired, 0);
+   atomic_store(&vrend_state.has_waiting_queries, false);
+   atomic_store(&g_wait_sync_forever, true);
+   struct vrend_fence *qf = CALLOC_STRUCT(vrend_fence);
+   CHECK(qf != NULL, "alloc query fence");
+   qf->ctx = &ctx_b;
+   qf->fence_id = 250;
+   qf->glsyncobj = (GLsync)(uintptr_t)0x2500;
+   atomic_store(&g_wait_sync_calls, 0);
+   mtx_lock(&vrend_state.fence_mutex);
+   list_addtail(&qf->fences, &vrend_state.fence_wait_list);
+   cnd_signal(&vrend_state.fence_cond);
+   mtx_unlock(&vrend_state.fence_mutex);
+   /* Wait until do_wait() has actually started before setting has_waiting_queries. */
+   for (int i = 0; i < 1000 && atomic_load(&g_wait_sync_calls) == 0; i++)
+      nanosleep(&poll_pause, NULL);
+   CHECK(atomic_load(&g_wait_sync_calls) > 0, "do_wait entered before query arrived");
+   atomic_store(&vrend_state.has_waiting_queries, true);
+   atomic_store(&g_wait_sync_forever, false);
+   CHECK(poll(&pfd, 1, 1000) == 1, "query queued mid-fence-wait signaled poll eventfd");
+   CHECK(atomic_load(&g_ctx_b_retired) == 0, "fence waits for query poll before retiring");
+   vrend_eventfd_flush();
+   mtx_lock(&vrend_state.poll_mutex);
+   atomic_store(&vrend_state.has_waiting_queries, false);
+   vrend_state.polling = false;
+   cnd_signal(&vrend_state.poll_cond);
+   mtx_unlock(&vrend_state.poll_mutex);
+   for (int i = 0; i < 100 && atomic_load(&g_ctx_b_retired) == 0; i++)
+      nanosleep(&brief, NULL);
+   CHECK(atomic_load(&g_ctx_b_retired) == 1, "fence retired after query poll completed");
+
+   /* Standalone waiting query with empty fence_wait_list wakes worker and signals eventfd. */
+   vrend_eventfd_flush();
+   atomic_store(&vrend_state.has_waiting_queries, true);
+   mtx_lock(&vrend_state.fence_mutex);
+   cnd_signal(&vrend_state.fence_cond);
+   mtx_unlock(&vrend_state.fence_mutex);
+   CHECK(poll(&pfd, 1, 1000) == 1, "standalone waiting query signaled poll eventfd without any fence");
+   atomic_store(&vrend_state.has_waiting_queries, false);
+   vrend_eventfd_flush();
+
+   /* 6. Shutdown while do_wait is perpetually unsignaled exits promptly via stop_sync_thread_flag. */
+   atomic_store(&g_ctx_b_retired, 0);
    atomic_store(&g_wait_sync_forever, true);
    struct vrend_fence *hung = CALLOC_STRUCT(vrend_fence);
    CHECK(hung != NULL, "alloc hung fence");
@@ -1003,7 +1046,7 @@ static bool test_sync_thread_lifecycle_and_races(void)
    clock_gettime(CLOCK_MONOTONIC, &t1);
    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
    CHECK(elapsed_ms < 1000.0, "vrend_free_sync_thread stops unsignaled do_wait promptly");
-   CHECK(atomic_load(&g_ctx_b_retired) == 1, "stopped fence was not retired during shutdown");
+   CHECK(atomic_load(&g_ctx_b_retired) == 0, "stopped fence was not retired during shutdown");
 
    vrend_eventfd_close();
    atomic_store(&g_wait_sync_forever, false);

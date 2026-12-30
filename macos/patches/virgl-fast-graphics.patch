@@ -19,7 +19,7 @@ index 05ab90d..b08ccf2 100644
     if (state.client_initialized && (state.cookie != cookie ||
                                      state.flags != flags ||
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index e0834fd..0fe27b2 100644
+index e0834fd..28c89f7 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -25,7 +25,11 @@
@@ -674,7 +674,7 @@ index e0834fd..0fe27b2 100644
        }
  #endif
        /* queries must be checked before fences are retired. */
-@@ -7529,68 +7798,97 @@ void vrend_renderer_poll(void) {
+@@ -7529,68 +7798,98 @@ void vrend_renderer_poll(void) {
  
  static void wait_sync(struct vrend_fence *fence)
  {
@@ -682,6 +682,7 @@ index e0834fd..0fe27b2 100644
 -
     bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
     do_wait(fence, /* can_block */ true);
++   signal_poll |= atomic_load(&vrend_state.has_waiting_queries);
  #ifdef ENABLE_VIDEO
 -   if (fence->video_dec_seq && !vrend_video_decode_done(fence->video_dec_seq)) {
 -      (void)vrend_video_decode_wait(fence->video_dec_seq, 2000u);
@@ -748,7 +749,7 @@ index e0834fd..0fe27b2 100644
 +            assert(ok);
 +            ts.tv_sec += 5;
 +            int ret = cnd_timedwait(&vrend_state.poll_cond, &vrend_state.poll_mutex, &ts);
-+            if (ret == thrd_timeout)
++            if (ret == thrd_timeout || ret == thrd_busy)
 +               virgl_warn("timeout (5s) waiting for renderer poll() to finish.");
 +            else if (ret != thrd_success)
 +               break;
@@ -814,7 +815,7 @@ index e0834fd..0fe27b2 100644
  }
  
  static int thread_sync(UNUSED void *arg)
-@@ -7598,20 +7896,24 @@ static int thread_sync(UNUSED void *arg)
+@@ -7598,20 +7897,47 @@ static int thread_sync(UNUSED void *arg)
     virgl_gl_context gl_context = vrend_state.sync_context;
  
     u_thread_setname("vrend-sync");
@@ -826,11 +827,38 @@ index e0834fd..0fe27b2 100644
     vrend_clicbs->make_current_surfaceless(gl_context);
  
 -   while (!vrend_state.stop_sync_thread) {
+-      if (list_is_empty(&vrend_state.fence_wait_list) &&
+-          cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
+-         virgl_warn("Error while waiting on condition\n");
+-         break;
 +   while (!atomic_load(&vrend_state.stop_sync_thread_flag)) {
-       if (list_is_empty(&vrend_state.fence_wait_list) &&
-           cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
-          virgl_warn("Error while waiting on condition\n");
-          break;
++      if (list_is_empty(&vrend_state.fence_wait_list)) {
++         if (vrend_state.use_async_fence_cb &&
++             atomic_load(&vrend_state.has_waiting_queries)) {
++            struct timespec ts;
++            int ok = timespec_get(&ts, TIME_UTC);
++            assert(ok);
++            ts.tv_nsec += 1000000L;
++            if (ts.tv_nsec >= 1000000000L) {
++               ts.tv_sec += 1;
++               ts.tv_nsec -= 1000000000L;
++            }
++            int wret = cnd_timedwait(&vrend_state.fence_cond, &vrend_state.fence_mutex, &ts);
++            if ((wret == thrd_timeout || wret == thrd_busy) &&
++                !atomic_load(&vrend_state.stop_sync_thread_flag) &&
++                atomic_load(&vrend_state.has_waiting_queries) &&
++                list_is_empty(&vrend_state.fence_wait_list)) {
++               mtx_unlock(&vrend_state.fence_mutex);
++               (void)vrend_eventfd_signal();
++               mtx_lock(&vrend_state.fence_mutex);
++            } else if (wret != thrd_success && wret != thrd_timeout && wret != thrd_busy) {
++               virgl_warn("Error while waiting on condition\n");
++               break;
++            }
++         } else if (cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
++            virgl_warn("Error while waiting on condition\n");
++            break;
++         }
        }
  
 -      list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
@@ -843,7 +871,7 @@ index e0834fd..0fe27b2 100644
           list_del(&fence->fences);
           vrend_state.fence_waiting = fence;
           mtx_unlock(&vrend_state.fence_mutex);
-@@ -7635,16 +7937,17 @@ static void vrend_renderer_use_threaded_sync(void)
+@@ -7635,16 +7961,17 @@ static void vrend_renderer_use_threaded_sync(void)
     ctx_params.minor_ver = vrend_state.gl_minor_ver;
  
     vrend_state.stop_sync_thread = false;
@@ -863,7 +891,7 @@ index e0834fd..0fe27b2 100644
           virgl_error("Failed to create eventfd\n");
           vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
           return;
-@@ -7652,18 +7955,22 @@ static void vrend_renderer_use_threaded_sync(void)
+@@ -7652,18 +7979,22 @@ static void vrend_renderer_use_threaded_sync(void)
     }
  
     cnd_init(&vrend_state.fence_cond);
@@ -888,7 +916,7 @@ index e0834fd..0fe27b2 100644
        cnd_destroy(&vrend_state.fence_cond);
        mtx_destroy(&vrend_state.fence_mutex);
        cnd_destroy(&vrend_state.poll_cond);
-@@ -8006,10 +8313,14 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+@@ -8006,10 +8337,14 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
     }
  
     vrend_state.eventfd = -1;
@@ -903,7 +931,7 @@ index e0834fd..0fe27b2 100644
     }
     if (flags & VREND_USE_EXTERNAL_BLOB)
        vrend_state.use_external_blob = true;
-@@ -8060,10 +8371,8 @@ vrend_renderer_fini(void)
+@@ -8060,10 +8395,8 @@ vrend_renderer_fini(void)
  {
     vrend_state.finishing = true;
  
@@ -916,7 +944,7 @@ index e0834fd..0fe27b2 100644
  
     vrend_free_fences();
     vrend_blitter_fini();
-@@ -8130,6 +8439,12 @@ static void vrend_destroy_sub_context(struct vrend_sub_context *sub)
+@@ -8130,6 +8463,12 @@ static void vrend_destroy_sub_context(struct vrend_sub_context *sub)
     if (sub->blit_fb_ids[0])
        glDeleteFramebuffers(2, sub->blit_fb_ids);
  
@@ -929,7 +957,7 @@ index e0834fd..0fe27b2 100644
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
  
     if (!has_feature(feat_gles31_vertex_attrib_binding)) {
-@@ -8631,6 +8946,7 @@ static void vrend_create_buffer(struct vrend_resource *gr, uint32_t width, uint3
+@@ -8631,6 +8970,7 @@ static void vrend_create_buffer(struct vrend_resource *gr, uint32_t width, uint3
        glBufferData(gr->target, width, NULL, GL_STREAM_DRAW);
  
     glBindBufferARB(gr->target, 0);
@@ -937,7 +965,7 @@ index e0834fd..0fe27b2 100644
  }
  
  static int
-@@ -9241,6 +9557,7 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+@@ -9241,6 +9581,7 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
        glDeleteTextures(1, &res->gl_id);
     } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
        glDeleteBuffers(1, &res->gl_id);
@@ -945,7 +973,7 @@ index e0834fd..0fe27b2 100644
        if (res->tbo_tex_id)
           glDeleteTextures(1, &res->tbo_tex_id);
     } else if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {
-@@ -9304,6 +9621,76 @@ static void vrend_scale_depth(void *ptr, int size, float scale_val)
+@@ -9304,6 +9645,76 @@ static void vrend_scale_depth(void *ptr, int size, float scale_val)
     }
  }
  
@@ -1022,7 +1050,7 @@ index e0834fd..0fe27b2 100644
  static void read_transfer_data(const struct iovec *iov,
                                 unsigned int num_iovs,
                                 char *data,
-@@ -9314,34 +9701,46 @@ static void read_transfer_data(const struct iovec *iov,
+@@ -9314,34 +9725,46 @@ static void read_transfer_data(const struct iovec *iov,
                                 struct pipe_box *box,
                                 bool invert)
  {
@@ -1091,7 +1119,7 @@ index e0834fd..0fe27b2 100644
           }
        }
     }
-@@ -9352,37 +9751,48 @@ static void write_transfer_data(struct pipe_resource *res,
+@@ -9352,37 +9775,48 @@ static void write_transfer_data(struct pipe_resource *res,
                                  unsigned num_iovs,
                                  char *data,
                                  uint32_t dst_stride,
@@ -1154,7 +1182,7 @@ index e0834fd..0fe27b2 100644
              myoffset += stride;
           }
        }
-@@ -9447,7 +9857,7 @@ static inline bool resource_contains_box(struct vrend_resource *res,
+@@ -9447,7 +9881,7 @@ static inline bool resource_contains_box(struct vrend_resource *res,
   */
  static uint64_t vrend_transfer_size(struct vrend_resource *vres,
                                      const struct vrend_transfer_info *info,
@@ -1163,7 +1191,7 @@ index e0834fd..0fe27b2 100644
  {
     struct pipe_resource *pres = &vres->base;
     struct pipe_box *box = info->box;
-@@ -9460,19 +9870,26 @@ static uint64_t vrend_transfer_size(struct vrend_resource *vres,
+@@ -9460,19 +9894,26 @@ static uint64_t vrend_transfer_size(struct vrend_resource *vres,
     uint64_t d = box->depth > 0 ? box->depth : 1;
     uint64_t nblocksx = util_format_get_nblocksx(pres->format, w);
     uint64_t nblocksy = util_format_get_nblocksy(pres->format, h);
@@ -1191,7 +1219,7 @@ index e0834fd..0fe27b2 100644
  
     return size;
  }
-@@ -9481,40 +9898,43 @@ static bool check_iov_bounds(struct vrend_resource *res,
+@@ -9481,40 +9922,43 @@ static bool check_iov_bounds(struct vrend_resource *res,
                               const struct vrend_transfer_info *info,
                               const struct iovec *iov, int num_iovs)
  {
@@ -1247,21 +1275,21 @@ index e0834fd..0fe27b2 100644
  
     /* Calculate the size required for the transferred data, based on the
      * calculated or provided strides, and ensure that the iov, starting at the
-@@ -9523,11 +9943,9 @@ static bool check_iov_bounds(struct vrend_resource *res,
+@@ -9523,11 +9967,9 @@ static bool check_iov_bounds(struct vrend_resource *res,
     transfer_size = vrend_transfer_size(res, info,
                                         valid_stride,
                                         valid_layer_stride);
 -   if (iovsize < info->offset)
+-      return false;
+-   if (iovsize < transfer_size)
 +   if (info->offset > iovsize)
        return false;
--   if (iovsize < transfer_size)
--      return false;
 -   if (iovsize < info->offset + transfer_size)
 +   if (transfer_size > iovsize - info->offset)
        return false;
  
     return true;
-@@ -9652,10 +10070,12 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+@@ -9652,10 +10094,12 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
           glUnmapBuffer(res->target);
        }
        glBindBufferARB(res->target, 0);
@@ -1274,7 +1302,7 @@ index e0834fd..0fe27b2 100644
        int elsize = util_format_get_blocksize(res->base.format);
        int x = 0, y = 0;
        bool compressed;
-@@ -9665,8 +10085,6 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+@@ -9665,8 +10109,6 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
        uint32_t stride = info->stride;
        uint32_t layer_stride = info->layer_stride;
  
@@ -1283,7 +1311,7 @@ index e0834fd..0fe27b2 100644
        if (!stride)
           stride = util_format_get_nblocksx(res->base.format, u_minify(res->base.width0, info->level)) * elsize;
  
-@@ -9693,43 +10111,95 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+@@ -9693,43 +10135,95 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
                                            info->box->height);
        send_size *= elsize;
  
@@ -1404,7 +1432,7 @@ index e0834fd..0fe27b2 100644
  
        switch (elsize) {
        case 1:
-@@ -9756,6 +10226,7 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+@@ -9756,6 +10250,7 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
           GLuint buffers;
           GLuint fb_id;
  
@@ -1412,7 +1440,7 @@ index e0834fd..0fe27b2 100644
           glGenFramebuffers(1, &fb_id);
           glBindFramebuffer(GL_FRAMEBUFFER, fb_id);
           vrend_fb_bind_texture(res, 0, info->level, 0);
-@@ -9914,11 +10385,15 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+@@ -9914,11 +10409,15 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
           }
        }
  
@@ -1429,7 +1457,7 @@ index e0834fd..0fe27b2 100644
        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
  
        if (need_temp)
-@@ -10016,8 +10491,8 @@ static int vrend_transfer_send_getteximage(struct vrend_resource *res,
+@@ -10016,8 +10515,8 @@ static int vrend_transfer_send_getteximage(struct vrend_resource *res,
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
  
     write_transfer_data(&res->base, iov, num_iovs, data + send_offset,
@@ -1440,7 +1468,7 @@ index e0834fd..0fe27b2 100644
     free(data);
     return 0;
  }
-@@ -10136,7 +10611,7 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+@@ -10136,7 +10635,7 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
     glPixelStorei(GL_PACK_SWAP_BYTES, 1);
  #endif
  
@@ -1449,7 +1477,7 @@ index e0834fd..0fe27b2 100644
        need_temp = 1;
  
     if (vrend_state.use_gles && vrend_format_is_bgra(res->base.format))
-@@ -10204,8 +10679,20 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+@@ -10204,8 +10703,20 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
        }
     }
  
@@ -1472,7 +1500,7 @@ index e0834fd..0fe27b2 100644
  
     /* on GLES, texture-backed BGR* resources are always stored with RGB* internal format, but
      * the guest will expect to readback the data in BGRA format.
-@@ -10236,8 +10723,8 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+@@ -10236,8 +10747,8 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
  
     if (need_temp) {
        write_transfer_data(&res->base, iov, num_iovs, data,
@@ -1483,7 +1511,7 @@ index e0834fd..0fe27b2 100644
        free(data);
     }
  
-@@ -10305,6 +10792,7 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
+@@ -10305,6 +10816,7 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
           vrend_write_to_iovec(iov, num_iovs, info->offset, data, info->box->width);
        glUnmapBuffer(res->target);
        glBindBufferARB(res->target, 0);
@@ -1491,7 +1519,7 @@ index e0834fd..0fe27b2 100644
     } else {
        int ret = -1;
        bool can_readpixels = true;
-@@ -11000,7 +11488,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -11000,7 +11512,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
        /* When on GLES sync the iov that backs the dst resource because
         * we might need it in a chain copy A->B, B->C */
        write_transfer_data(&dst_res->base, dst_res->iov, dst_res->num_iovs, tptr,
@@ -1500,7 +1528,7 @@ index e0834fd..0fe27b2 100644
        /* we get values from the guest as 24-bit scaled integers
           but we give them to the host GL and it interprets them
           as 32-bit scaled integers, so we need to scale them here */
-@@ -12013,7 +12501,7 @@ void vrend_renderer_check_fences(void)
+@@ -12013,7 +12525,7 @@ void vrend_renderer_check_fences(void)
  
     if (vrend_state.sync_thread) {
        uint64_t wait_video_seq = 0;
@@ -1509,7 +1537,19 @@ index e0834fd..0fe27b2 100644
  #ifdef ENABLE_VIDEO
        if (vrend_video_has_pending_work()) {
           vrend_renderer_force_ctx_0();
-@@ -14073,6 +14561,10 @@ void vrend_renderer_create_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+@@ -12513,6 +13025,11 @@ int vrend_get_query_result(struct vrend_context *ctx, uint32_t handle,
+ 
+    atomic_store(&vrend_state.has_waiting_queries,
+                 !list_is_empty(&vrend_state.waiting_query_list));
++   if (!ret && vrend_state.use_async_fence_cb && vrend_state.sync_thread) {
++      mtx_lock(&vrend_state.fence_mutex);
++      cnd_signal(&vrend_state.fence_cond);
++      mtx_unlock(&vrend_state.fence_mutex);
++   }
+    return 0;
+ }
+ 
+@@ -14073,6 +14590,10 @@ void vrend_renderer_create_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
        glBindVertexArray(sub->vaoid);
     }
  
@@ -1520,7 +1560,7 @@ index e0834fd..0fe27b2 100644
     glGenFramebuffers(1, &sub->fb_id);
     glBindFramebuffer(GL_FRAMEBUFFER, sub->fb_id);
     glGenFramebuffers(2, sub->blit_fb_ids);
-@@ -14145,18 +14637,24 @@ void vrend_renderer_prepare_reset(void)
+@@ -14145,18 +14666,24 @@ void vrend_renderer_prepare_reset(void)
  void vrend_renderer_reset(void)
  {
     vrend_free_fences();
@@ -1546,7 +1586,7 @@ index e0834fd..0fe27b2 100644
     int fd = vrend_state.eventfd;
     if (vrend_state.use_async_fence_cb && fd < 0)
        virgl_error("Failed to duplicate eventfd: error=%d\n", errno);
-@@ -14472,6 +14970,7 @@ int vrend_renderer_resource_map(struct pipe_resource *pres, void **map, uint64_t
+@@ -14472,6 +14999,7 @@ int vrend_renderer_resource_map(struct pipe_resource *pres, void **map, uint64_t
        return -EINVAL;
  
     glBindBufferARB(res->target, 0);
@@ -1554,7 +1594,7 @@ index e0834fd..0fe27b2 100644
     *out_size = res->size;
     return 0;
  }
-@@ -14485,5 +14984,6 @@ int vrend_renderer_resource_unmap(struct pipe_resource *pres)
+@@ -14485,5 +15013,6 @@ int vrend_renderer_resource_unmap(struct pipe_resource *pres)
     glBindBufferARB(res->target, res->gl_id);
     glUnmapBuffer(res->target);
     glBindBufferARB(res->target, 0);
