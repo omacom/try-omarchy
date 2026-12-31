@@ -151,7 +151,11 @@ enum SharedFolderPolicy {
         return name.isEmpty || name == "/" ? "Mac" : name
     }
 
-    static func selection(_ value: String, homeDirectory: String) throws -> SharedFolderPreference {
+    static func selection(
+        _ value: String,
+        homeDirectory: String,
+        previouslySavedFolders: [String: Bool] = [:]
+    ) throws -> SharedFolderPreference {
         if value.hasPrefix("{") {
             let preference = try JSONDecoder().decode(SharedFolderPreference.self, from: Data(value.utf8))
             let paths = preference.folders.map(\.path)
@@ -159,6 +163,12 @@ enum SharedFolderPolicy {
                   Set(paths).count == paths.count,
                   Set(paths.map(guestLinkName)).count == paths.count else {
                 throw SharedFolderPolicyError.duplicate
+            }
+            // Saved paths may have become unavailable since the last launch.
+            // Keep allowing edits to those rows, but validate every new or
+            // re-enabled path before persisting it as an enabled share.
+            for folder in preference.folders where folder.isEnabled && previouslySavedFolders[folder.path] != true {
+                _ = try validate(folder.path, homeDirectory: homeDirectory)
             }
             return preference
         }

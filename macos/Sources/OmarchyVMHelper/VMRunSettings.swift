@@ -269,7 +269,14 @@ final class VMRunSettingsWindow {
             },
             chooseSharedFolder: { path in
                 do {
-                    let preference = try SharedFolderPolicy.selection(path, homeDirectory: homeDirectory)
+                    let previouslySavedFolders = Dictionary(
+                        uniqueKeysWithValues: sharedFolderStore.load().folders.map { ($0.path, $0.isEnabled) }
+                    )
+                    let preference = try SharedFolderPolicy.selection(
+                        path,
+                        homeDirectory: homeDirectory,
+                        previouslySavedFolders: previouslySavedFolders
+                    )
                     sharedFolderStore.save(preference)
                     return nil
                 } catch {

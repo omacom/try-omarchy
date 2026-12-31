@@ -772,7 +772,14 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
     /// it as the enabled share.
     private func chooseSharedFolder(_ path: String) -> String? {
         do {
-            let preference = try SharedFolderPolicy.selection(path, homeDirectory: Self.homeDirectory)
+            let previouslySavedFolders = Dictionary(
+                uniqueKeysWithValues: sharedFolderStore.load().folders.map { ($0.path, $0.isEnabled) }
+            )
+            let preference = try SharedFolderPolicy.selection(
+                path,
+                homeDirectory: Self.homeDirectory,
+                previouslySavedFolders: previouslySavedFolders
+            )
             sharedFolderStore.save(preference)
             return nil
         } catch {
