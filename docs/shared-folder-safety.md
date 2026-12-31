@@ -1,6 +1,6 @@
 # Shared-folder safety
 
-The Mac share at `/mnt/mac` mounts over `virtiofs` through QEMU's in-process `virtio-fs-pci` device. Older app releases that export only `virtio-9p-pci` fall back to 9p with `cache=readahead`, avoiding the 9p/netfs writeback corruption path in [issue #281](https://github.com/omacom/try-omarchy/issues/281).
+Each enabled Mac folder mounts over `virtiofs` through QEMU's in-process `virtio-fs-pci` device. Older app releases that export only `virtio-9p-pci` fall back to 9p with `cache=readahead`, avoiding the 9p/netfs writeback corruption path in [issue #281](https://github.com/omacom/try-omarchy/issues/281).
 
 ## Host containment and caching
 
@@ -12,9 +12,9 @@ The `virtio-fs` backend writes through to macOS immediately on `write()` (avoidi
 
 [Issue #281](https://github.com/omacom/try-omarchy/issues/281) reported zero-length metadata and NUL-filled reads over host files on affected kernels with 9p `cache=mmap` (`0x5`, which includes `CACHE_WRITEBACK`). When running against an older app that only exports `virtio-9p-pci`, `omarchy-native-mac-share` mounts with `cache=readahead` (`0x1`) and never retries with `cache=mmap`.
 
-## How the share is mounted
+## How shares are mounted
 
-`omarchy-native-mac-share.service` from the `try-omarchy` package mounts the share before the display manager starts when the launcher exported tag `mac`:
+`omarchy-native-mac-share.service` from the `try-omarchy` package mounts each enabled share before the display manager starts. The first uses tag `mac` and mount point `/mnt/mac`:
 
 ```sh
 mount -t virtiofs mac /mnt/mac
@@ -26,13 +26,20 @@ If no `virtiofs` device is present (or if mounting `virtiofs` fails), it falls b
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=readahead mac /mnt/mac
 ```
 
-A user unit, `omarchy-native-mac-share-link.service`, links `~/<folder name>` to `/mnt/mac` at login. The folder name travels in the `tryomarchy.host` credential as `omarchy.shared_folder_name=<base64url>`.
+Additional enabled folders use tags `mac-1`, `mac-2`, and so on, mounted at `/mnt/mac-1`, `/mnt/mac-2`, and so on. Indices follow the enabled selection and can change when folders are disabled, removed or reordered. Older guest packages mount only the first share.
+
+The launcher allows up to eight enabled folders. Each one consumes a `virtio-fs-pci` device and a `virtio-9p-pci` fallback device, so this keeps the selection within the VM's PCI device budget.
+
+A user unit, `omarchy-native-mac-share-link.service`, links each `~/<folder name>` to its mount point at login. Names travel in the `tryomarchy.host` credential as `omarchy.shared_folder_name=<base64url>` for the first folder and `omarchy.shared_folder_N=<base64url>` for the others.
+
+Before creating links, the unit removes home-folder links pointing at the managed mount points, so a changed index cannot leave a name pointing at a different share. It preserves other files and links. An empty XDG folder can be replaced by its share link and is restored when that link is removed. When the requested name is occupied, the first share tries `~/Mac` and additional shares try `~/Mac-N`. If the fallback name is also occupied, the mount remains accessible under `/mnt` without a home-folder link.
 
 Verify in an Omarchy terminal:
 
 ```sh
 findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /mnt/mac
+findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /mnt/mac-1
 systemctl status omarchy-native-mac-share.service --no-pager
 ```
 
-Turning off the **Shared Folder** switch applies to the next launch. Close applications using the share and shut down Linux cleanly first. An app update does not change a busy mounted share.
+Disabling individual folders or turning off the **Shared Folders** switch applies to the next launch. Close applications using the share and shut down Linux cleanly first. An app update does not change a busy mounted share.

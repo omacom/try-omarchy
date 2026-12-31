@@ -14,6 +14,8 @@ struct LauncherActions {
     var cameraAction: () -> Void = {}
     var chooseSharedFolder: () -> Void = {}
     var setSharedFolderEnabled: (Bool) -> Void = { _ in }
+    var setFolderEnabled: (String, Bool) -> Void = { _, _ in }
+    var removeSharedFolder: (String) -> Void = { _ in }
     var chooseUSBDevice: () -> Void = {}
     var setUSBDeviceEnabled: (Bool) -> Void = { _ in }
     var configureNetwork: () -> Void = {}
@@ -269,18 +271,12 @@ private struct HomePane: View {
                 }
                 SettingRow(
                     icon: SettingIcon("folder.fill", .cyan),
-                    title: "Shared Folder",
-                    detail: state.sharedFolder.compactDetailLines ?? [state.sharedFolder.detail]
+                    title: "Shared Folders",
+                    detail: [state.sharedFolderState.folders.isEmpty
+                        ? "No Mac folders shared"
+                        : "\(state.sharedFolderState.folders.filter { $0.isEnabled && state.sharedFolderState.isEnabled }.count) of \(state.sharedFolderState.folders.count) folders enabled"]
                 ) {
-                    if state.sharedFolderState.path == nil {
-                        Button("Choose…", action: actions.chooseSharedFolder)
-                    } else {
-                        LauncherSwitch(
-                            "Shared Folder",
-                            isOn: state.sharedFolderState.isEnabled,
-                            set: actions.setSharedFolderEnabled
-                        )
-                    }
+                    Button("Manage…") { state.selectedPane = .sharing }
                 }
                 SettingRow(
                     icon: SettingIcon("cpu", .purple),
@@ -642,19 +638,57 @@ private struct SharingSection: View {
         Section {
             SettingRow(
                 icon: SettingIcon("folder.fill", .cyan),
-                title: "Shared Folder",
-                detail: state.sharedFolderState.problem == nil
-                    ? state.sharedFolder.compactDetailLines ?? [state.sharedFolder.detail] : [],
-                warning: state.sharedFolderState.problem
+                title: "Shared Folders",
+                detail: ["Omarchy can read and write these Mac folders."]
             ) {
-                Button("Choose…", action: actions.chooseSharedFolder)
-                if state.sharedFolderState.path != nil {
-                    LauncherSwitch(
-                        "Shared Folder",
-                        isOn: state.sharedFolderState.isEnabled,
-                        set: actions.setSharedFolderEnabled
-                    )
+                Button("Add Folders…", action: actions.chooseSharedFolder)
+                if !state.sharedFolderState.folders.isEmpty {
+                    LauncherSwitch("Share folders", isOn: state.sharedFolderState.isEnabled,
+                                   set: actions.setSharedFolderEnabled)
                 }
+            }
+            if state.sharedFolderState.folders.isEmpty {
+                Text("Add Mac folders to access them from your Omarchy home folder.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(state.sharedFolderState.folders, id: \.path) { folder in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(SharedFolderPolicy.guestLinkName(folder.path))
+                            .fontWeight(.medium)
+                        Text(folder.displayPath)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(folder.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if let problem = folder.problem {
+                            Label(problem, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(state.sharedFolderState.isEnabled && folder.isEnabled
+                                 ? "In Omarchy: ~/" + SharedFolderPolicy.guestLinkName(folder.path)
+                                 : "Not shared")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    LauncherSwitch("Share " + folder.displayPath, isOn: folder.isEnabled) {
+                        actions.setFolderEnabled(folder.path, $0)
+                    }
+                    .disabled(!state.sharedFolderState.isEnabled)
+                    Button(role: .destructive) { actions.removeSharedFolder(folder.path) } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove " + folder.displayPath)
+                    .accessibilityLabel("Remove " + folder.displayPath)
+                }
+                .padding(.vertical, 4)
             }
 
             SettingRow(

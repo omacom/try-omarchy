@@ -153,12 +153,7 @@ struct StartMenuPresentationTests {
         #expect(absent.toggleActionTitle == nil)
 
         let disabled = StartMenuPresentation.sharedFolder(
-            state: SharedFolderMenuState(
-                path: "/Users/test/Projects/demo",
-                displayPath: "~/Projects/demo",
-                isEnabled: false,
-                problem: nil
-            )
+            state: SharedFolderMenuState(folders: [SharedFolderMenuEntry(path: "/Users/test/Projects/demo", displayPath: "~/Projects/demo", isEnabled: true)], isEnabled: false, problem: nil)
         )
         #expect(!disabled.isGranted)
         #expect(disabled.compactDetailLines == [
@@ -168,12 +163,7 @@ struct StartMenuPresentationTests {
         #expect(disabled.toggleActionTitle == "Turn On")
 
         let enabled = StartMenuPresentation.sharedFolder(
-            state: SharedFolderMenuState(
-                path: "/Users/test/Projects/demo",
-                displayPath: "~/Projects/demo",
-                isEnabled: true,
-                problem: nil
-            )
+            state: SharedFolderMenuState(folders: [SharedFolderMenuEntry(path: "/Users/test/Projects/demo", displayPath: "~/Projects/demo", isEnabled: true)], isEnabled: true, problem: nil)
         )
         #expect(enabled.isGranted)
         #expect(enabled.compactDetailLines == [
@@ -183,12 +173,7 @@ struct StartMenuPresentationTests {
         #expect(enabled.toggleActionTitle == "Turn Off")
 
         let broken = StartMenuPresentation.sharedFolder(
-            state: SharedFolderMenuState(
-                path: "/Volumes/Missing/demo",
-                displayPath: "/Volumes/Missing/demo",
-                isEnabled: true,
-                problem: "The selected folder is unavailable."
-            )
+            state: SharedFolderMenuState(folders: [SharedFolderMenuEntry(path: "/Volumes/Missing/demo", displayPath: "/Volumes/Missing/demo", isEnabled: true)], isEnabled: true, problem: "The selected folder is unavailable.")
         )
         #expect(!broken.isGranted)
         #expect(broken.detail == "The selected folder is unavailable.")

@@ -112,7 +112,7 @@ its disk. VMs left by earlier direct-boot versions (`disks/`, `boot/`) are
 ignored.
 
 **Virtual Machine → Reset Settings…** asks once, then returns every launcher
-setting (resources, networking, port forwarding, shared folder, USB device,
+setting (resources, networking, port forwarding, shared folders, USB device,
 audio routing, Immersive Mode, Camera Notch, keyboard routing, Skip launcher)
 to its default. It keeps the VM, the selected VM folder, and permission
 choices. Starting over from the factory is **Manage… → Delete VM…**, described
@@ -222,6 +222,12 @@ or Developer ID signature is required for the grant to survive future updates.
 
 See the root `README.md`, `docs/architecture.md`, and `docs/releasing.md` for the
 supported platform, runtime boundaries, and distribution checklist.
+
+## Shared folders
+
+The Sharing pane stores a directory selection and per-folder enablement for each VM. Each enabled folder is validated before launch, and up to eight folders can be shared at once. Run mode reads the same preferences.
+
+For development and tests, `OMARCHY_QEMU_GPU_SHARED_FOLDER` overrides the saved selection in run mode. Its value is one absolute directory path or a newline-separated list of paths. The override replaces the whole list. The QEMU launcher checks every path before exporting it. See [shared-folder safety](../docs/shared-folder-safety.md) for mount tags, guest links and filesystem restrictions.
 
 ## Audio continuity
 

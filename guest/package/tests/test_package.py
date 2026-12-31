@@ -1892,6 +1892,29 @@ class Power(unittest.TestCase):
         self.assertIn("_enable_ntp", post_install)
         self.assertIn('if [ "$(vercmp "$2" 0.1.0-13)" -lt 0 ]; then\n    _enable_ntp', post_upgrade)
 
+    def test_upgrade_to_multiple_shares_restarts_the_mount_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "calls"
+            systemctl = tmp / "systemctl"
+            systemctl.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >>"$TEST_LOG"\n'
+                                 '[[ $1 == is-enabled ]] && echo enabled\n')
+            systemctl.chmod(0o755)
+            vercmp = tmp / "vercmp"
+            vercmp.write_text('#!/usr/bin/python3\nimport re, sys\n'
+                              'a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\n'
+                              'print((a > b) - (a < b))\n')
+            vercmp.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "TEST_LOG": str(log)}
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-63 0.1.0-62', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertIn("restart omarchy-native-mac-share.service", log.read_text().splitlines())
+
+            log.write_text("")
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-64 0.1.0-63', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertNotIn("restart omarchy-native-mac-share.service", log.read_text().splitlines())
+
     def test_upgrade_from_before_the_cutouts_reruns_host_config(self):
         # The boot that upgrades an older VM ran the old host-config, which
         # wrote no cutouts; the desktop starts after the upgrade.
@@ -3566,6 +3589,38 @@ class MacShareMountTests(unittest.TestCase):
             check=True,
             env={**self.env, **(extra_env or {})},
         )
+
+    def test_reordered_share_links_are_reconciled_in_one_login(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        (home / "Work").symlink_to(self.mount_point)
+        (home / "Projects").symlink_to(str(self.mount_point) + "-1")
+        unrelated = home / "Custom"
+        unrelated.symlink_to("/somewhere/else")
+        self.cmdline.write_text("omarchy.shared_folder_name=UHJvamVjdHM omarchy.shared_folder_1=V29yaw\n")
+        environment = {"HOME": str(home), "OMARCHY_MAC_SHARE_ASSUME_MOUNTED": "1"}
+        for _ in range(2):
+            self.run_share("--link", extra_env=environment)
+            self.assertEqual(os.readlink(home / "Projects"), str(self.mount_point))
+            self.assertEqual(os.readlink(home / "Work"), str(self.mount_point) + "-1")
+            self.assertFalse((home / "Mac").is_symlink())
+            self.assertEqual(os.readlink(unrelated), "/somewhere/else")
+        self.cmdline.write_text("omarchy.shared_folder_name=V29yaw\n")
+        self.run_share("--link", extra_env=environment)
+        self.assertEqual(os.readlink(home / "Work"), str(self.mount_point))
+        self.assertFalse((home / "Projects").is_symlink())
+
+    def test_mounts_multiple_shares(self):
+        self.cmdline.write_text("omarchy.shared_folder_name=V29yaw omarchy.shared_folder_1=UHJvamVjdHM\n")
+        for index, tag in enumerate(("mac", "mac-1")):
+            device = self.virtiofs_root / str(index)
+            device.mkdir()
+            (device / "tag").write_text(tag + "\n")
+        self.run_share("--mount")
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"-t virtiofs mac {self.mount_point}",
+            f"-t virtiofs mac-1 {self.mount_point}-1",
+        ])
 
     def test_prefers_virtiofs_when_available(self):
         (self.virtiofs_root / "0").mkdir()

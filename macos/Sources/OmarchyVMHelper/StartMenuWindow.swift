@@ -322,6 +322,20 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
             },
             chooseSharedFolder: { [weak self] in self?.beginSharedFolderSelection() },
             setSharedFolderEnabled: { [weak self] in self?.changeSharedFolderEnabled($0) },
+            setFolderEnabled: { [weak self] path, enabled in
+                guard let self else { return }
+                var preference = self.sharedFolderStatus().preference
+                guard let index = preference.folders.firstIndex(where: { $0.path == path }) else { return }
+                preference.folders[index].isEnabled = enabled
+                self.saveSharedFolders(preference)
+            },
+            removeSharedFolder: { [weak self] path in
+                guard let self else { return }
+                var preference = self.sharedFolderStatus().preference
+                preference.folders.removeAll { $0.path == path }
+                if preference.folders.isEmpty { preference.isEnabled = false }
+                self.saveSharedFolders(preference)
+            },
             chooseUSBDevice: { [weak self] in self?.beginUSBDeviceSelection() },
             setUSBDeviceEnabled: { [weak self] in self?.changeUSBDeviceEnabled($0) },
             configureNetwork: { [weak self] in self?.beginNetworkConfiguration() },
@@ -766,25 +780,40 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private func beginSharedFolderSelection() {
         guard !controlsBusy, !state.permissionRequestInFlight else { return }
         let panel = NSOpenPanel()
-        panel.prompt = "Share"
+        panel.prompt = "Add Folders"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.resolvesAliases = true
-        if let current = sharedFolderStatus().path {
+        if let current = sharedFolderStatus().folders.first?.path {
             panel.directoryURL = URL(fileURLWithPath: current, isDirectory: true)
         } else {
             panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let problem = chooseSharedFolder(url.path) {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "That folder can’t be shared"
-            alert.informativeText = problem
-            alert.addButton(withTitle: "OK")
-            alert.beginSheetModal(for: window)
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        var preference = sharedFolderStatus().preference
+        for url in panel.urls where !preference.folders.contains(where: { $0.path == url.path }) {
+            preference.folders.append(SharedFolder(path: url.path))
+        }
+        preference.isEnabled = true
+        saveSharedFolders(preference)
+    }
+
+    private func saveSharedFolders(_ preference: SharedFolderPreference) {
+        guard !controlsBusy else { return }
+        do {
+            let data = try JSONEncoder().encode(preference)
+            if let problem = chooseSharedFolder(String(decoding: data, as: UTF8.self)) {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Shared folders could not be saved"
+                alert.informativeText = problem
+                alert.addButton(withTitle: "OK")
+                alert.beginSheetModal(for: window)
+            }
+        } catch {
+            assertionFailure("Cannot encode shared folder preferences: \(error)")
         }
         refresh()
     }

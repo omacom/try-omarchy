@@ -127,6 +127,9 @@ cp "$repo"/guest/tests/desktop/provision-seeded.sh "$repo"/guest/tests/desktop/s
 : >"$inject/ci/container-expected"
 share_token="from-the-mac-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 printf '%s' "$share_token" >"$share/e2e-from-mac.txt"
+second_share="$work/Projects"
+mkdir -p "$second_share"
+printf '%s' "$share_token" >"$second_share/e2e-from-mac.txt"
 mac_zone=$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')
 
 ssh_options=(-i "$work/ssh-key" -p "$port" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
@@ -137,7 +140,7 @@ launch_env=(
   OMARCHY_QEMU_GPU_STATE_ROOT="$state"
   OMARCHY_QEMU_GPU_FACTORY_CACHE="$HOME/Library/Application Support/Try Omarchy/VM/v1/shell-factory"
   OMARCHY_QEMU_GPU_PORT_FORWARDS="tcp:$port:22"
-  OMARCHY_QEMU_GPU_SHARED_FOLDER="$share"
+  OMARCHY_QEMU_GPU_SHARED_FOLDER="$(printf '%s\n%s' "$share" "$second_share")"
   OMARCHY_QEMU_GPU_IMMERSIVE=0
 )
 [[ -z $package ]] || launch_env+=(OMARCHY_SHELL_INSTALL_PACKAGE="$package")
@@ -267,6 +270,13 @@ log "Mac integrations"
 guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "${OMARCHY_QEMU_GPU_VIDEO:-0}" 2>&1 | record
 [[ $(cat "$share/e2e-from-guest.txt" 2>/dev/null) == "$share_token" ]] && pass "the Mac reads what the guest wrote to the share" ||
   miss "the Mac does not see the guest's file in the shared folder"
+[[ $(guest "cat /mnt/mac-1/e2e-from-mac.txt" 2>/dev/null) == "$share_token" ]] &&
+  pass "the guest reads the second Mac share" || miss "the guest cannot read the second Mac share"
+guest "runuser -u $user -- sh -c 'printf %s $share_token >/mnt/mac-1/e2e-from-guest.txt'" &&
+  [[ $(cat "$second_share/e2e-from-guest.txt" 2>/dev/null) == "$share_token" ]] &&
+  pass "the Mac reads what the guest wrote to the second share" || miss "second share writes failed"
+[[ $(guest "readlink /home/$user/Projects" 2>/dev/null) == /mnt/mac-1 ]] &&
+  pass "the second share has a home folder link" || miss "the second share has no home folder link"
 # The app pauses QEMU across a Mac sleep and posts the wake after cont; the
 # paused guest's clock is behind until it reads its RTC.
 if /usr/bin/python3 "$repo/tests/e2e/qmp-pause.py" "$qmp" 30 && notifyutil -p dev.tryomarchy.host-wake; then

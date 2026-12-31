@@ -193,8 +193,13 @@ final class LauncherState {
         if let networkWarning {
             items.append(LauncherAttentionItem(kind: .network, title: "Networking", detail: networkWarning))
         }
-        if let problem = sharedFolderState.problem {
-            items.append(LauncherAttentionItem(kind: .sharedFolder, title: "Shared folder", detail: problem))
+        let unavailableFolders = sharedFolderState.folders.filter { $0.problem != nil }
+        if !unavailableFolders.isEmpty {
+            let names = unavailableFolders.map { SharedFolderPolicy.guestLinkName($0.path) }
+            let detail = names.count == 1
+                ? "The shared folder \"\(names[0])\" is unavailable."
+                : "These shared folders are unavailable: \(names.map { "\"\($0)\"" }.joined(separator: ", "))."
+            items.append(LauncherAttentionItem(kind: .sharedFolder, title: "Shared folders", detail: detail))
         }
         if usbDeviceState.device != nil, usbDeviceState.isEnabled,
            !usbDeviceState.isConnected || usbDeviceState.hasUnsafeLocation {

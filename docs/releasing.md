@@ -176,7 +176,7 @@ KIT_TEAM_ID=RZC79MPD34 KIT_NOTARIZED=1 tests/kit/check.sh "$kit"
 2. Run all tests and perform a first-boot provisioning test on a clean Mac user.
 3. Verify networking, display scaling, keyboard/mouse, microphone and camera permission,
    on-demand FaceTime HD capture, audio-device changes, clipboard sharing in both
-   directions, a shared folder read and written from both sides, persistence,
+   directions, multiple shared folders read and written from both sides, their home-folder links, per-folder enablement, persistence,
    reset, and ephemeral mode. Exercise the SSH preset with a provisioned guest:
    confirm the listener is bound only to `127.0.0.1`, normal and ephemeral TCP
    mappings to guest port 22 work, UDP port 22 does not request sshd, a normal

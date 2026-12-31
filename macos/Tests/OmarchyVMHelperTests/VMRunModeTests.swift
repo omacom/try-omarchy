@@ -507,6 +507,24 @@ struct VMRunLaunchSettingsTests {
         )
     }
 
+    @Test func sharingOverrideReplacesSavedFolders() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let paths = ["Work", "Projects"].map { fixture.root.appendingPathComponent($0).path }
+        for path in paths {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        SharedFolderPreferenceStore(storage: fixture.vmSettings(legacy: false)).save(
+            SharedFolderPreference(folders: [SharedFolder(path: paths[0]), SharedFolder(path: paths[1])], isEnabled: true))
+        let configuration = VMRunConfiguration(productName: "Omarchy Installer", storageRoot: fixture.root.path)
+        let saved = try resolve(configuration).get().environment
+        #expect(saved[SharedFolderPolicy.environmentKey] == paths.joined(separator: "\n"))
+        for override in ["/override", "/first\n/second"] {
+            let environment = try resolve(configuration, environment: [SharedFolderPolicy.environmentKey: override]).get().environment
+            #expect(environment[SharedFolderPolicy.environmentKey] == override)
+        }
+    }
+
     @Test func storedSettingsWinOverTheConfiguration() throws {
         let fixture = try LauncherSettingsFixture()
         try fixture.markWorkspace()
