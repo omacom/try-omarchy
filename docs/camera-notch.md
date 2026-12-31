@@ -34,10 +34,8 @@ changes that:
   AppKit's tile) holds only until the window server tiles the Space again,
   which every Space switch does. UTM and OmacVM hook AppKit's full-screen
   machinery for the same reason, more widely.
-- While the window covers the strip and the VM has the keyboard, on any of
-  its displays, it sits at `NSStatusWindowLevel`, just above the black strip.
-  An alert, a menu, another app taking the keyboard, and the way out of full
-  screen put it back at the normal level, so nothing of macOS ends up behind it.
+- On the active Space, the window sits above the black strip while it covers the notch and the VM has the keyboard on any display. It yields to menus, alerts and other apps and drops back down on full-screen exit.
+- In Immersive Mode, the window also sits above the strip on an inactive Space so a swipe back can show the bar before focus returns. This does not give the VM keyboard or pointer input.
 - With **Immersive** off, macOS keeps its auto-hidden menu bar and Dock in
   full screen. They slide out under the raised window, so the window steps
   down while the pointer is at the top edge or the Dock's edge and comes back

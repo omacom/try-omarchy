@@ -75,7 +75,7 @@ class CocoaMultiDisplayTests(unittest.TestCase):
                         entered.index("[self windowGeometryDidChange:view];"))
         # The bar beside the notch stays while any window of the VM has the
         # keyboard, not only the panel's own.
-        self.assertIn("cocoa_head_window_is_key() && [NSApp isActive] &&", added)
+        self.assertIn("cocoa_head_window_is_key() && [NSApp isActive])", added)
         # In immersive full screen the pointer belongs to the window it is
         # over, key or not, with its first click; elsewhere tracking stays
         # upstream's, so windowed mode is untouched.
@@ -152,6 +152,82 @@ class CocoaMultiDisplayTests(unittest.TestCase):
         self.assertIn("if ([heads[i].window styleMask] & NSWindowStyleMaskFullScreen) {", space)
         self.assertIn("[self windowGeometryDidChange:heads[i].view];", space)
         self.assertNotIn("[self windowGeometryDidChange];", patched)
+
+    def test_notch_level_before_focus_returns_to_an_immersive_space(self) -> None:
+        added = "\n".join(patch_lines("+"))
+        start = added.index("bool raised = covered")
+        decision = added[start:added.index(";", start) + 1]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "level.m"
+            source.write_text(
+                """
+#import <AppKit/AppKit.h>
+#include <assert.h>
+
+static bool key, active, onSpace, sheet, modal, immersive_mode_enabled;
+static bool covered = true, notchLeaving, menuTracking;
+static struct { bool full_screen_entering; } display, *head = &display;
+enum { COCOA_REVEAL_NONE, COCOA_REVEAL_MENU_BAR, COCOA_REVEAL_DOCK };
+static int notchReveal;
+static bool cocoa_head_window_is_key(void) { return key; }
+
+@interface State : NSObject
+@end
+@implementation State
+- (BOOL)isActive { return active; }
+- (BOOL)isOnActiveSpace { return onSpace; }
+- (NSWindow *)attachedSheet { return sheet ? (NSWindow *)self : nil; }
+- (NSWindow *)modalWindow { return modal ? (NSWindow *)self : nil; }
+@end
+
+static bool aboveStrip(NSWindow *window, NSApplication *app)
+{
+#define NSApp app
+    """ + decision + """
+#undef NSApp
+    return raised;
+}
+
+int main(void)
+{
+    State *state = [State new];
+#define raised() aboveStrip((NSWindow *)state, (NSApplication *)state)
+    immersive_mode_enabled = onSpace = key = active = true;
+    assert(raised());
+    active = key = false;
+    assert(!raised());
+    onSpace = false;
+    assert(raised());
+    bool *guards[] = { &sheet, &modal, &notchLeaving, &menuTracking, &head->full_screen_entering };
+    for (unsigned i = 0; i < sizeof guards / sizeof guards[0]; i++) {
+        *guards[i] = true;
+        assert(!raised());
+        *guards[i] = false;
+    }
+    covered = false;
+    assert(!raised());
+    covered = true;
+    immersive_mode_enabled = false;
+    assert(!raised());
+    onSpace = active = true;
+    assert(!raised());
+    key = true;
+    assert(raised());
+    notchReveal = COCOA_REVEAL_MENU_BAR;
+    assert(!raised());
+    notchReveal = COCOA_REVEAL_DOCK;
+    assert(!raised());
+    [state release];
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            binary = source.with_suffix("")
+            compiler = shlex.split(os.environ.get("CC", "cc"))
+            subprocess.run(compiler + ["-fno-objc-arc", "-Wall", "-Wextra", "-Werror",
+                                       str(source), "-framework", "AppKit", "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
     def test_caps_lock_syncs_when_any_heads_window_becomes_key(self) -> None:
         patched = "\n".join(
