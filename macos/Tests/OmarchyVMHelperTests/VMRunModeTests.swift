@@ -698,7 +698,22 @@ struct VMRunLaunchSettingsTests {
         #expect(resolved.portForwardMappings.isEmpty)
     }
 
-    @Test func theSettingsBridgeAlwaysRuns() {
+    @Test func kitRetainsTheLaunchedLockdownModeWithoutTheSettingsBridge() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let store = LockdownPreferenceStore(storage: fixture.vmSettings(legacy: false))
+        #expect(store.save(.failClosed) == nil)
+        let configuration = VMRunConfiguration(productName: "Try Omarchy", storageRoot: fixture.root.path)
+        let launch = try resolve(configuration, environment: [
+            LockdownLaunchConfiguration.networkEnvironmentKey: "isolated",
+            VMRunBridges.environmentKey: "settings"
+        ]).get()
+        #expect(launch.lockdown == LockdownPreferences(isEnabled: true, networkMode: .isolated))
+        #expect(launch.environment[VMRunBridges.environmentKey] == "")
+        #expect(store.load().networkMode == .offline)
+    }
+
+    @Test func theSettingsBridgeRunsOutsideLockdown() {
         #expect(VMRunBridges.names([]) == "settings")
         #expect(VMRunBridges.names([.clipboard, .timezone]) == "clipboard timezone settings")
         #expect(VMRunBridges.names([.stayAwake]) == "stay-awake settings")

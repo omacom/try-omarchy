@@ -1,0 +1,47 @@
+;;; Try Omarchy Lockdown Mode sandbox for omarchy-isolated-net.
+;;; Zero access to user files or VM disks; no listening IP ports; no localhost access.
+(version 1)
+(deny default)
+(import "system.sb")
+
+(allow process-exec
+  (literal (param "HELPER_BIN")))
+
+(allow file-read* file-test-existence file-map-executable
+  (subpath (param "RUNTIME_DIR")))
+
+;;; Read/write ONLY inside the empty private net socket directory.
+(allow file-read* file-write* file-test-existence
+  (subpath (param "NET_DIR")))
+
+;;; Read-only system resolver list and path traversal metadata.
+(allow file-read-metadata file-test-existence)
+(allow file-read* file-test-existence
+  (literal "/private/var/run/resolv.conf")
+  (literal "/private/etc/resolv.conf")
+  (literal "/dev/urandom")
+  (literal "/dev/random"))
+
+;;; Interface list refresh (getifaddrs) and self signals.
+(allow sysctl-read)
+(allow system-info (info-type "net.link.addr"))
+(allow signal (target self))
+(allow process-info-pidinfo (target self))
+
+;;; Unix stream socket listeners strictly inside NET_DIR.
+;;; (deny default) blocks all IP bind, TCP inbound, and all other outbound Unix sockets.
+(allow network-bind network-inbound
+  (subpath (param "NET_DIR")))
+
+;;; Allow libslirp inside this process to connect ONLY to its private DNS-over-TCP socket.
+(allow network-outbound
+  (literal (string-append (param "NET_DIR") "/dns-tcp.sock")))
+
+;;; Receive replies on kernel-assigned ephemeral UDP sockets (DNS/QUIC/UDP NAT)
+;;; without permitting explicit IP bind() or inbound TCP listeners.
+(allow network-inbound (local udp "*:*"))
+(deny network-bind (local ip "*:*"))
+
+;;; Outbound IP only; kernel-level denial of loopback (127.0.0.1 and ::1).
+(allow network-outbound (remote ip "*:*"))
+(deny network-outbound (remote ip "localhost:*"))

@@ -6,6 +6,7 @@ enum LauncherPane: String, CaseIterable, Identifiable {
     case permissions = "Permissions"
     case sharing = "Sharing"
     case network = "Network"
+    case security = "Security"
     case virtualMachine = "Virtual Machine"
     case startup = "Startup"
 
@@ -24,7 +25,7 @@ enum LauncherPermission: String, CaseIterable, Identifiable {
 /// badges the pane that fixes each one.
 struct LauncherAttentionItem: Identifiable, Equatable {
     enum Kind: String {
-        case storage, network, usb, sharedFolder
+        case storage, network, usb, sharedFolder, security
     }
 
     let kind: Kind
@@ -38,6 +39,7 @@ struct LauncherAttentionItem: Identifiable, Equatable {
         case .storage: .virtualMachine
         case .network: .network
         case .usb, .sharedFolder: .sharing
+        case .security: .security
         }
     }
 }
@@ -92,6 +94,51 @@ final class LauncherState {
     var networkWarning: String?
     var portForwarding = StartMenuPresentation.portForwarding(mappings: [])
     var portCount = 0
+
+    private(set) var lockdown = LockdownPreferences.defaults
+    var launchedLockdown: LockdownPreferences?
+    private(set) var nextLockdown: LockdownPreferences? = .defaults
+    private(set) var lockdownProblem: String?
+
+    func updateLockdown(stored: LockdownPreferenceLoadResult, environment: [String: String] = [:]) {
+        lockdown = stored.preferences
+        switch LockdownPreferences.resolve(stored: stored, environment: environment) {
+        case .success(let preferences):
+            nextLockdown = preferences
+            lockdownProblem = nil
+        case .failure(let error):
+            nextLockdown = nil
+            lockdownProblem = error.message
+        }
+    }
+
+    var lockdownEnabled: Bool { nextLockdown?.isEnabled ?? true }
+
+    var lockdownPending: Bool {
+        guard let launchedLockdown, let nextLockdown else { return false }
+        return launchedLockdown.activeNetwork != nextLockdown.activeNetwork
+    }
+
+    var lockdownDetail: String {
+        if let launchedLockdown {
+            return "Running · " + StartMenuPresentation.lockdownStatusBadge(preferences: launchedLockdown)
+        }
+        guard let nextLockdown else { return "Check Lockdown Mode settings before launching." }
+        if nextLockdown.isEnabled {
+            return "Next launch · " + StartMenuPresentation.lockdownStatusBadge(preferences: nextLockdown)
+        }
+        return "Sandbox QEMU and isolate it from Mac files, devices, and local networks."
+    }
+
+    var lockdownWarning: String? {
+        guard let nextLockdown else { return lockdownProblem }
+        let overridden = nextLockdown.activeNetwork != lockdown.activeNetwork
+        guard lockdownPending else {
+            return overridden ? "An environment override replaces the saved choice." : nil
+        }
+        let mode = StartMenuPresentation.lockdownStatusBadge(preferences: nextLockdown)
+        return "After restart · \(mode)" + (overridden ? " (environment override)" : "")
+    }
 
     var resourcesSummary = ""
     var resourcesAreDefault = true
@@ -174,8 +221,10 @@ final class LauncherState {
     var pendingPermissions: [LauncherPermission] {
         var permissions: [LauncherPermission] = []
         if !accessibility.isGranted { permissions.append(.accessibility) }
-        if microphone.action == .request { permissions.append(.microphone) }
-        if camera.action == .request { permissions.append(.camera) }
+        if !lockdownEnabled {
+            if microphone.action == .request { permissions.append(.microphone) }
+            if camera.action == .request { permissions.append(.camera) }
+        }
         return permissions
     }
 
@@ -190,6 +239,10 @@ final class LauncherState {
         if let problem = storage?.problem {
             items.append(LauncherAttentionItem(kind: .storage, title: "Selected VM unavailable", detail: problem))
         }
+        if let problem = lockdownProblem {
+            items.append(LauncherAttentionItem(kind: .security, title: "Lockdown Mode settings", detail: problem))
+        }
+        guard !lockdownEnabled else { return items }
         if let networkWarning {
             items.append(LauncherAttentionItem(kind: .network, title: "Networking", detail: networkWarning))
         }

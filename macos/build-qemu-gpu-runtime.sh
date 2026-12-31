@@ -94,6 +94,8 @@ udp_patch="$native_dir/patches/libslirp-ipv4-udp-translation.patch"
 close_patch="$native_dir/patches/libslirp-darwin-async-close.patch"
 slirp_fast_tcp_patch="$native_dir/patches/libslirp-fast-tcp.patch"
 qemu_slirp_fast_tcp_patch="$native_dir/patches/qemu-slirp-fast-tcp.patch"
+egress_filter_patch="$native_dir/patches/libslirp-egress-filter.patch"
+isolated_net_dir="$native_dir/isolated-net-helper"
 fence_poll_patch="$native_dir/patches/qemu-darwin-gpu-fence-poll.patch"
 multi_display_patch="$native_dir/patches/qemu-cocoa-multi-display.patch"
 guest_layout_patch="$native_dir/patches/qemu-cocoa-guest-layout.patch"
@@ -176,6 +178,7 @@ slirp_patch_sha256=6f950af012259578bbabef29531cfded3e2426314519509e6902e24531289
 close_patch_sha256=f9e456afb54f50dbc5dafe5d5215b4e5848b8fab70eacab1e1931f7de39951b1
 slirp_fast_tcp_patch_sha256=cff72ba7fd492f554f348c4e5ea425d7decd32950993e9773680e86929d4a694
 qemu_slirp_fast_tcp_patch_sha256=667b4a094fc4ba7b8be97ad832f73acac71273adf9d3a21a9cb4322ced6789ab
+egress_filter_patch_sha256=333b215f9b46b8a0e72e2f4c6bb795351cf3755f98a350ac188b42df592dfb1d
 # Pin the commit behind v4.9.7 so a moved tag cannot change the source archive.
 slirp_commit=ce12dcddf710a71dc0de6450ec95edbadf8e9f66
 slirp_source_root="libslirp-$slirp_commit"
@@ -370,6 +373,10 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
   die "missing libslirp fast-TCP patch: $slirp_fast_tcp_patch"
 [[ -f $qemu_slirp_fast_tcp_patch && ! -L $qemu_slirp_fast_tcp_patch ]] || \
   die "missing QEMU slirp fast-TCP patch: $qemu_slirp_fast_tcp_patch"
+[[ -f $egress_filter_patch && ! -L $egress_filter_patch ]] || \
+  die "missing libslirp egress-filter patch: $egress_filter_patch"
+[[ -d $isolated_net_dir && ! -L $isolated_net_dir ]] || \
+  die "missing isolated-net-helper sources: $isolated_net_dir"
 [[ -x $prepare_runtime && ! -L $prepare_runtime ]] || \
   die "missing runtime preparation script: $prepare_runtime"
 [[ -f $verify_tar_tree && ! -L $verify_tar_tree ]] || \
@@ -583,6 +590,8 @@ verify_file_sha "Darwin asynchronous TCP close patch" "$close_patch" "$close_pat
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$close_patch"
 verify_file_sha "libslirp fast-TCP offload patch" "$slirp_fast_tcp_patch" "$slirp_fast_tcp_patch_sha256"
 patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$slirp_fast_tcp_patch"
+verify_file_sha "libslirp egress filter patch" "$egress_filter_patch" "$egress_filter_patch_sha256"
+patch -d "$source_parent/$slirp_source_root" -p1 -f -i "$egress_filter_patch"
 tar -xzf "$qemu_archive" -C "$source_parent"
 mkdir -p "$source_parent/$virgl_source_root"
 tar -xf "$virgl_archive" -C "$source_parent/$virgl_source_root" --strip-components=1
@@ -928,6 +937,21 @@ env DYLD_LIBRARY_PATH="$slirp_build:$private_libraries" \
   python3 "$meson" test -C "$slirp_build" --no-rebuild --print-errorlogs
 python3 "$meson" install -C "$slirp_build" --no-rebuild
 
+isolated_net_binary="$work_dir/omarchy-isolated-net"
+log "Building isolated-net helper against pinned libslirp for macOS $macos_deployment_target"
+/usr/bin/clang -O2 -Wall -Wextra -Werror \
+  -mmacosx-version-min="$macos_deployment_target" -Werror=unguarded-availability-new \
+  -Wl,-headerpad_max_install_names \
+  -I"$slirp_root/include/slirp" \
+  "$isolated_net_dir/main.c" \
+  "$isolated_net_dir/egress_policy.c" \
+  "$isolated_net_dir/dns_proxy.c" \
+  -L"$slirp_root/lib" -lslirp \
+  -o "$isolated_net_binary"
+isolated_net_description=$(file -b "$isolated_net_binary")
+[[ $isolated_net_description == *Mach-O* && $isolated_net_description == *arm64* ]] || \
+  die "isolated-net helper build did not produce an arm64 Mach-O binary"
+
 build_dir="$source_dir/build"
 mkdir "$build_dir"
 log "Configuring QEMU 11.1.1 (HVF-only, Cocoa/VirGL, SLIRP, SDL audio, virtio-9p, libusb) for macOS $macos_deployment_target and newer"
@@ -1025,6 +1049,7 @@ log "Relocating, capability-gating, signing, and publishing the runtime"
   --source-qemu "$qemu_binary" \
   --source-slirp "$slirp_root/lib/libslirp.0.dylib" \
   --source-virgl "$virgl_root/lib/libvirglrenderer.1.dylib" \
+  --source-isolated-net "$isolated_net_binary" \
   --archive-dir "$archive_dir"
 
 log "Pinned patched runtime is ready; scratch source and archives will now be removed"

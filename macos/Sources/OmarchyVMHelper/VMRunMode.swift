@@ -5,7 +5,7 @@ import TryOmarchyKitClient
 
 /// The helper's headless run mode (`--run-vm`): an app that embeds the kit
 /// starts the VM through it, with the launcher's stored settings. The
-/// launcher window opens only from Omarchy's Setup menu.
+/// launcher opens from Setup or, in Lockdown Mode, the Mac menu bar.
 /// The protocol is in TryOmarchyKitClient/VMRunProtocol.swift.
 @MainActor
 final class VMRunModeController: NSObject, NSApplicationDelegate {
@@ -22,6 +22,8 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                                                       legacyIsWritable: false)
     )
     private var stateRoot: URL?
+    private var launchedLockdown = LockdownPreferences.defaults
+    private var settingsItem: NSStatusItem?
     private var bridgedNetwork: BridgedNetworkAvailability?
     private var currentBridgedNetwork: BridgedNetworkAvailability?
     private var settingsBridge: NativeSettingsBridge?
@@ -88,6 +90,7 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
         case .failure(let error): return fail(error)
         }
         stateRoot = settings.stateRoot
+        launchedLockdown = settings.lockdown
         bridgedNetwork = settings.bridgedNetwork
         if let notice = settings.notice { emit(.notice(notice)) }
         let context = VMRunSession.LaunchContext(
@@ -97,12 +100,15 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
             mayCreateFactoryRoot: true
         )
         session.start(arguments: [], context: { context }, beforeLaunch: { context in
-            if networkLayout.registration == .thisApp,
+            let isLockdown = context.environment[LockdownLaunchConfiguration.environmentKey] == "1"
+            if !isLockdown, networkLayout.registration == .thisApp,
                context.environment[VMNetworkPolicy.modeKey] == VMNetworkMode.bridged.rawValue {
                 try NetworkService.prepare()
                 try NetworkService.verifyConnection()
             }
-            try PortForwardAvailability.validate(settings.portForwardMappings)
+            if !isLockdown {
+                try PortForwardAvailability.validate(settings.portForwardMappings)
+            }
         })
     }
 
@@ -166,8 +172,7 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                                                adoptsLegacy: { !inheritsStateRoot }) { root }
     }
 
-    /// The process shows only the settings window and alerts, under the
-    /// product's name and icon, never the kit's.
+    /// Use the product's name and icon for the kit's Mac controls.
     private func presentAsProduct() {
         ApplicationPresentation.installMainMenu(in: NSApp, applicationName: configuration.productName,
                                                 includesAppCommands: false)
@@ -186,29 +191,49 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
         NSApp.orderFrontStandardAboutPanel(options: options)
     }
 
+    private func installSettingsButton() {
+        NSApp.setActivationPolicy(.accessory)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let label = "\(configuration.productName) Settings"
+        item.button?.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: label)
+        item.button?.toolTip = label
+        item.button?.target = self
+        item.button?.action = #selector(openSettings(_:))
+        settingsItem = item
+    }
+
+    @objc private func openSettings(_ sender: Any?) {
+        _ = showSettings()
+    }
+
+    private func showSettings() -> Bool {
+        guard let stateRoot, !shutdownRequested, !finished else { return false }
+        if settingsWindow == nil {
+            settingsWindow = VMRunSettingsWindow(
+                configuration: configuration,
+                stateRoot: stateRoot,
+                storageLocationStore: storageLocationStore,
+                settings: vmSettings(root: stateRoot),
+                bundle: bundle,
+                launchedLockdown: launchedLockdown,
+                lockdownEnvironment: baseEnvironment,
+                networkService: NetworkServiceControls.forRunMode(
+                    layout: NetworkServiceLayout(bundle: bundle),
+                    productName: configuration.productName,
+                    started: { [weak self] in self?.bridgedNetwork },
+                    current: { [weak self] in self?.currentBridgedNetwork })
+            )
+        }
+        recheckBridgedNetwork()
+        return settingsWindow?.show() ?? false
+    }
+
     private func startSettingsBridge(qmpSocketPath: String) {
-        guard let stateRoot else { return }
         let socket = URL(fileURLWithPath: qmpSocketPath).deletingLastPathComponent()
             .appendingPathComponent("settings.sock").path
         do {
             settingsBridge = try NativeSettingsBridge(socketPath: socket) { [weak self] in
-                guard let self, !self.shutdownRequested, !self.finished else { return false }
-                if self.settingsWindow == nil {
-                    self.settingsWindow = VMRunSettingsWindow(
-                        configuration: self.configuration,
-                        stateRoot: stateRoot,
-                        storageLocationStore: self.storageLocationStore,
-                        settings: self.vmSettings(root: stateRoot),
-                        bundle: self.bundle,
-                        networkService: NetworkServiceControls.forRunMode(
-                            layout: NetworkServiceLayout(bundle: self.bundle),
-                            productName: self.configuration.productName,
-                            started: { [weak self] in self?.bridgedNetwork },
-                            current: { [weak self] in self?.currentBridgedNetwork })
-                    )
-                }
-                self.recheckBridgedNetwork()
-                return self.settingsWindow?.show() ?? false
+                self?.showSettings() ?? false
             }
         } catch {
             fputs("[settings] \(error.localizedDescription)\n", stderr)
@@ -245,7 +270,11 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
                 emit(.progress(phase, percent: progress.percent))
             }
         case .ready(let qmpSocketPath):
-            startSettingsBridge(qmpSocketPath: qmpSocketPath)
+            if launchedLockdown.isEnabled {
+                installSettingsButton()
+            } else {
+                startSettingsBridge(qmpSocketPath: qmpSocketPath)
+            }
             emit(.ready)
         case .launchFailed(let error):
             fail(VMRunFailure.error(for: error, productName: configuration.productName))
@@ -294,8 +323,7 @@ final class VMRunModeController: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Which optional bridges the launcher starts (run-qemu-gpu.sh). The settings
-/// bridge always runs, so Omarchy's Setup menu shows its settings row.
+/// Outside Lockdown Mode, the settings bridge always backs Omarchy's Setup menu.
 enum VMRunBridges {
     static let environmentKey = "OMARCHY_QEMU_GPU_BRIDGES"
 

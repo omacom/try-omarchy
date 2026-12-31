@@ -308,6 +308,32 @@ struct LauncherSettingsFileTests {
         #expect(settings[VMNetworkPreferenceStore.key] == nil)
     }
 
+    @Test("a damaged workspace blocks launch until Lockdown is explicitly saved")
+    func damagedLockdownSettings() throws {
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let file = fixture.vmSettings()
+        let lockdown = LockdownPreferenceStore(storage: file)
+        #expect(lockdown.loadResult() == .absent)
+        #expect(lockdown.save(.failClosed) == nil)
+        try fixture.writeSettingsFile("not json")
+        FullscreenPreferenceStore(defaults: fixture.legacy).save(.defaults)
+        file.adoptLegacySettings()
+        FullscreenPreferenceStore(storage: file).save(.defaults)
+        for reader in [file, fixture.vmSettings(writable: false)] {
+            let store = LockdownPreferenceStore(storage: reader)
+            #expect(store.problem() != nil)
+            #expect(throws: LockdownConfigurationError.self) {
+                try LockdownPreferences.resolve(stored: store.loadResult(), environment: [:]).get()
+            }
+        }
+        #expect(lockdown.save(.failClosed) == nil)
+        #expect(lockdown.loadResult() == .valid(.failClosed))
+        let fullscreen = FullscreenPreferenceStore(storage: file)
+        fullscreen.save(FullscreenPreferences(isImmersive: false, usesNotch: true))
+        #expect(fullscreen.load() == FullscreenPreferences(isImmersive: false, usesNotch: true))
+    }
+
     @Test("files that are not private, damaged, too large or newer are not trusted")
     func rejectsBadFiles() throws {
         let fixture = try LauncherSettingsFixture()
@@ -337,8 +363,6 @@ struct LauncherSettingsFileTests {
 
         try fixture.writeSettingsFile("not json")
         #expect(store().load() == .defaults)
-        store().save(FullscreenPreferences(isImmersive: false, usesNotch: true))
-        #expect(store().load() == FullscreenPreferences(isImmersive: false, usesNotch: true))
 
         try FileManager.default.removeItem(at: fixture.settingsURL)
         let elsewhere = fixture.root.appendingPathComponent("elsewhere.json")

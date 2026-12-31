@@ -18,6 +18,8 @@ struct LauncherActions {
     var setUSBDeviceEnabled: (Bool) -> Void = { _ in }
     var configureNetwork: () -> Void = {}
     var configurePortForwarding: () -> Void = {}
+    var setLockdownEnabled: (Bool) -> Void = { _ in }
+    var setLockdownNetworkMode: (LockdownNetworkMode) -> Void = { _ in }
     var configureResources: () -> Void = {}
     var setVideoAcceleration: (Bool) -> Void = { _ in }
     var manageStorage: () -> Void = {}
@@ -40,6 +42,7 @@ extension LauncherPane {
         case .permissions: SettingIcon("hand.raised.fill", .blue)
         case .sharing: SettingIcon("folder.fill", .cyan)
         case .network: SettingIcon("network", .blue)
+        case .security: SettingIcon("lock.shield.fill", .orange)
         case .virtualMachine: SettingIcon("cpu", .purple)
         case .startup: SettingIcon("power", .gray)
         }
@@ -53,6 +56,7 @@ extension LauncherAttentionItem {
         case .network: SettingIcon("network", .blue)
         case .usb: SettingIcon("cable.connector", .gray)
         case .sharedFolder: SettingIcon("folder.fill", .cyan)
+        case .security: SettingIcon("lock.shield.fill", .orange)
         }
     }
 }
@@ -129,6 +133,8 @@ struct LauncherView: View {
             Form { SharingSection(state: state, actions: actions) }.formStyle(.grouped)
         case .network:
             Form { NetworkSection(state: state, actions: actions) }.formStyle(.grouped)
+        case .security:
+            Form { SecuritySection(state: state, actions: actions) }.formStyle(.grouped)
         case .virtualMachine:
             Form {
                 VirtualMachineSection(state: state, actions: actions)
@@ -156,6 +162,7 @@ private struct LauncherSidebar: View {
                 row(.permissions)
                 row(.sharing)
                 row(.network)
+                row(.security)
                 row(.virtualMachine)
             }
             Section { row(.startup) }
@@ -233,7 +240,9 @@ private struct HomePane: View {
                 } header: {
                     Text("Get Started")
                 } footer: {
-                    SectionNote("Omarchy runs without these, but your Mac keyboard, microphone, and camera won’t fully work inside it.")
+                    SectionNote(state.lockdownEnabled
+                        ? "Omarchy runs without this, but your Mac keyboard shortcuts won’t fully work inside it."
+                        : "Omarchy runs without these, but your Mac keyboard, microphone, and camera won’t fully work inside it.")
                 }
             }
 
@@ -268,18 +277,34 @@ private struct HomePane: View {
                     }
                 }
                 SettingRow(
+                    icon: SettingIcon("lock.shield.fill", .orange),
+                    title: "Lockdown Mode",
+                    detail: [state.lockdownDetail],
+                    detailLineLimit: nil,
+                    warning: state.lockdownWarning
+                ) {
+                    if state.lockdownEnabled {
+                        Button("Security…") { state.selectedPane = .security }
+                    }
+                    LauncherSwitch("Lockdown Mode", isOn: state.lockdown.isEnabled, set: actions.setLockdownEnabled)
+                }
+                SettingRow(
                     icon: SettingIcon("folder.fill", .cyan),
                     title: "Shared Folder",
-                    detail: state.sharedFolder.compactDetailLines ?? [state.sharedFolder.detail]
+                    detail: state.lockdownEnabled
+                        ? ["Disabled on next launch. Your saved folder is kept."]
+                        : state.sharedFolder.compactDetailLines ?? [state.sharedFolder.detail]
                 ) {
                     if state.sharedFolderState.path == nil {
                         Button("Choose…", action: actions.chooseSharedFolder)
+                            .disabled(state.lockdownEnabled)
                     } else {
                         LauncherSwitch(
                             "Shared Folder",
-                            isOn: state.sharedFolderState.isEnabled,
+                            isOn: state.lockdownEnabled ? false : state.sharedFolderState.isEnabled,
                             set: actions.setSharedFolderEnabled
                         )
+                        .disabled(state.lockdownEnabled)
                     }
                 }
                 SettingRow(
@@ -303,11 +328,22 @@ private struct HomePane: View {
                 } else {
                     HStack(spacing: 6) {
                         Circle().fill(.green).frame(width: 7, height: 7)
-                        Text("Running · some changes apply after a restart")
+                        if state.lockdownPending {
+                            Text("\(state.lockdownDetail) · restart to apply changes")
+                        } else if state.launchedLockdown?.isEnabled == true {
+                            Text(state.lockdownDetail)
+                        } else {
+                            Text("Running · some changes apply after a restart")
+                        }
                     }
                 }
             } else if state.launchInProgress {
                 Text(state.launchStatus)
+            } else if let next = state.nextLockdown, next.isEnabled {
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield.fill").foregroundStyle(.orange)
+                    Text("Ready to launch · \(StartMenuPresentation.lockdownStatusBadge(preferences: next))")
+                }
             } else if state.attentionItems.isEmpty {
                 Text("Ready to launch")
             } else {
@@ -436,27 +472,31 @@ private struct PermissionsSection: View {
             SettingRow(
                 icon: SettingIcon("mic.fill", .orange),
                 title: "Microphone",
-                detail: [state.microphone.detail]
+                detail: [state.lockdownEnabled ? "Disabled in Lockdown Mode." : state.microphone.detail]
             ) {
                 PermissionControl(
                     presentation: state.microphone,
                     waiting: state.microphoneRequestInFlight,
                     action: actions.microphoneAction
                 )
+                .disabled(state.lockdownEnabled)
             }
             SettingRow(
                 icon: SettingIcon("camera.fill", .green),
                 title: "Camera",
-                detail: [state.camera.detail]
+                detail: [state.lockdownEnabled ? "Disabled in Lockdown Mode." : state.camera.detail]
             ) {
                 PermissionControl(
                     presentation: state.camera,
                     waiting: state.cameraRequestInFlight,
                     action: actions.cameraAction
                 )
+                .disabled(state.lockdownEnabled)
             }
         } footer: {
-            SectionNote(state.permissionsFooter)
+            SectionNote(state.lockdownEnabled
+                ? "Microphone and camera are disabled while Lockdown Mode is on. " + state.permissionsFooter
+                : state.permissionsFooter)
         }
     }
 }
@@ -523,7 +563,9 @@ private struct PermissionPromptSheet: View {
                 Text("Get the Full Experience")
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("Allow these so your Mac keyboard, microphone, and camera work inside Omarchy. You can change them anytime in Permissions.")
+                Text(state.lockdownEnabled
+                    ? "Allow this so your Mac keyboard shortcuts work inside Omarchy. You can change it anytime in Permissions."
+                    : "Allow these so your Mac keyboard, microphone, and camera work inside Omarchy. You can change them anytime in Permissions.")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -533,7 +575,11 @@ private struct PermissionPromptSheet: View {
 
             Form {
                 Section {
-                    PermissionRows(state: state, actions: actions, permissions: LauncherPermission.allCases)
+                    PermissionRows(
+                        state: state,
+                        actions: actions,
+                        permissions: state.lockdownEnabled ? [.accessibility] : LauncherPermission.allCases
+                    )
                 }
             }
             .formStyle(.grouped)
@@ -643,17 +689,21 @@ private struct SharingSection: View {
             SettingRow(
                 icon: SettingIcon("folder.fill", .cyan),
                 title: "Shared Folder",
-                detail: state.sharedFolderState.problem == nil
-                    ? state.sharedFolder.compactDetailLines ?? [state.sharedFolder.detail] : [],
-                warning: state.sharedFolderState.problem
+                detail: state.lockdownEnabled
+                    ? ["Disabled on next launch. Your saved folder is kept."]
+                    : (state.sharedFolderState.problem == nil
+                        ? state.sharedFolder.compactDetailLines ?? [state.sharedFolder.detail] : []),
+                warning: state.lockdownEnabled ? nil : state.sharedFolderState.problem
             ) {
                 Button("Choose…", action: actions.chooseSharedFolder)
+                    .disabled(state.lockdownEnabled)
                 if state.sharedFolderState.path != nil {
                     LauncherSwitch(
                         "Shared Folder",
-                        isOn: state.sharedFolderState.isEnabled,
+                        isOn: state.lockdownEnabled ? false : state.sharedFolderState.isEnabled,
                         set: actions.setSharedFolderEnabled
                     )
+                    .disabled(state.lockdownEnabled)
                 }
             }
 
@@ -661,20 +711,25 @@ private struct SharingSection: View {
                 icon: SettingIcon("cable.connector", .gray),
                 title: "USB Device",
                 badge: "Experimental",
-                detail: state.usbDevice.compactDetailLines ?? [state.usbDevice.detail]
+                detail: state.lockdownEnabled
+                    ? ["Disabled on next launch. Your saved device is kept."]
+                    : state.usbDevice.compactDetailLines ?? [state.usbDevice.detail]
             ) {
                 Button("Choose…", action: actions.chooseUSBDevice)
-                    .disabled(!state.usbDevice.actionsEnabled)
+                    .disabled(state.lockdownEnabled || !state.usbDevice.actionsEnabled)
                 if state.usbDevice.toggleActionTitle != nil {
                     LauncherSwitch(
                         "USB Device",
-                        isOn: state.usbDeviceState.isEnabled,
+                        isOn: state.lockdownEnabled ? false : state.usbDeviceState.isEnabled,
                         set: actions.setUSBDeviceEnabled
                     )
+                    .disabled(state.lockdownEnabled)
                 }
             }
         } footer: {
-            SectionNote("Changes apply the next time Omarchy starts.")
+            SectionNote(state.lockdownEnabled
+                ? "Shared folders and USB passthrough are disabled while Lockdown Mode is on. Turn off Lockdown Mode in Security to use them."
+                : "Changes apply the next time Omarchy starts.")
         }
         .disabled(!state.settingsEnabled)
     }
@@ -691,28 +746,96 @@ private struct NetworkSection: View {
             SettingRow(
                 icon: SettingIcon("network", .blue),
                 title: "Network",
-                detail: [state.networkDetail],
-                warning: state.networkWarning
+                detail: state.lockdownEnabled
+                    ? [
+                        state.lockdownDetail,
+                        "Managed by Lockdown Mode. Your saved network setting is kept.",
+                    ]
+                    : [state.networkDetail],
+                warning: state.lockdownWarning ?? (state.lockdownEnabled ? nil : state.networkWarning)
             ) {
+                if state.lockdownEnabled {
+                    Button("Security…") { state.selectedPane = .security }
+                }
                 Button("Configure…", action: actions.configureNetwork)
+                    .disabled(state.lockdownEnabled)
             }
 
             SettingRow(
                 icon: SettingIcon("arrow.left.arrow.right", .indigo),
                 title: "Port Forwarding",
-                detail: state.networkIsBridged
-                    ? ["Inactive in bridged mode. Your saved rules are kept."]
-                    : state.portForwarding.compactDetailLines ?? [state.portForwarding.detail]
+                detail: state.lockdownEnabled
+                    ? ["Disabled on next launch. Your saved rules are kept."]
+                    : (state.networkIsBridged
+                        ? ["Inactive in bridged mode. Your saved rules are kept."]
+                        : state.portForwarding.compactDetailLines ?? [state.portForwarding.detail])
             ) {
-                if !state.networkIsBridged, state.portCount > 0 {
+                if !state.lockdownEnabled, !state.networkIsBridged, state.portCount > 0 {
                     Text(state.portCount == 1 ? "1 Port" : "\(state.portCount) Ports")
                         .foregroundStyle(.secondary)
                 }
                 Button("Configure…", action: actions.configurePortForwarding)
-                    .disabled(state.networkIsBridged)
+                    .disabled(state.lockdownEnabled || state.networkIsBridged)
             }
         } footer: {
-            SectionNote("Changes apply the next time Omarchy starts.")
+            SectionNote(state.lockdownEnabled
+                ? "Networking and port forwarding are managed by Lockdown Mode. Choose Offline or Isolated Internet in Security."
+                : "Changes apply the next time Omarchy starts.")
+        }
+        .disabled(!state.settingsEnabled)
+    }
+}
+
+// MARK: - Security
+
+private struct SecuritySection: View {
+    let state: LauncherState
+    let actions: LauncherActions
+
+    var body: some View {
+        Section {
+            SettingRow(
+                icon: SettingIcon("lock.shield.fill", .orange),
+                title: "Lockdown Mode",
+                detail: [state.lockdownDetail],
+                detailLineLimit: nil,
+                warning: state.lockdownWarning
+            ) {
+                LauncherSwitch("Lockdown Mode", isOn: state.lockdown.isEnabled, set: actions.setLockdownEnabled)
+                    .accessibilityIdentifier("lockdown-mode-switch")
+            }
+
+            if state.lockdown.isEnabled {
+                SettingRow(
+                    icon: SettingIcon(
+                        state.lockdown.networkMode == .offline ? "wifi.slash" : "globe",
+                        state.lockdown.networkMode == .offline ? .gray : .teal
+                    ),
+                    title: "Saved Network Access",
+                    detail: state.nextLockdown.map {
+                        ["Next launch · " + StartMenuPresentation.lockdownNetworkDetail($0.networkMode)]
+                    } ?? [],
+                    detailLineLimit: nil
+                ) {
+                    Picker("Lockdown Network", selection: Binding(
+                        get: { state.lockdown.networkMode },
+                        set: { mode in DispatchQueue.main.async { actions.setLockdownNetworkMode(mode) } }
+                    )) {
+                        Text(StartMenuPresentation.lockdownNetworkTitle(.offline))
+                            .tag(LockdownNetworkMode.offline)
+                        Text(StartMenuPresentation.lockdownNetworkTitle(.isolated))
+                            .tag(LockdownNetworkMode.isolated)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 190)
+                    .accessibilityIdentifier("lockdown-network-picker")
+                }
+            }
+        } footer: {
+            SectionNote(state.lockdownEnabled
+                ? "With Lockdown Mode on, QEMU runs in a macOS Seatbelt sandbox with no access to your home folder, microphone, camera, clipboard, Touch ID, FIDO, USB passthrough, shared folders, Mac language and time zone, port forwarding, bridged networking, or integration package shares. Your normal settings are kept and restored when Lockdown Mode is turned off. Changes apply on the next launch."
+                : "Turn on Lockdown Mode before running untrusted code or agents. Your normal Sharing and Network settings are preserved.")
         }
         .disabled(!state.settingsEnabled)
     }

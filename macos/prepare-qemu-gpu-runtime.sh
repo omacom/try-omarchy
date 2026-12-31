@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: macos/prepare-qemu-gpu-runtime.sh --source-qemu PATH --source-slirp PATH --source-virgl PATH [--archive-dir DIR]
+Usage: macos/prepare-qemu-gpu-runtime.sh --source-qemu PATH --source-slirp PATH --source-virgl PATH --source-isolated-net PATH [--archive-dir DIR]
 
 Stage, relocate, validate, and ad-hoc sign the source-built QEMU runtime at:
   macos/.build/qemu-gpu-runtime
@@ -19,6 +19,7 @@ EOF
 source_qemu=
 source_slirp=
 source_virgl=
+source_isolated_net=
 archive_cache=
 while (($#)); do
   case "$1" in
@@ -38,6 +39,12 @@ while (($#)); do
       (($# >= 2)) || { usage >&2; exit 64; }
       [[ -z $source_virgl ]] || { usage >&2; exit 64; }
       source_virgl=$2
+      shift 2
+      ;;
+    --source-isolated-net)
+      (($# >= 2)) || { usage >&2; exit 64; }
+      [[ -z $source_isolated_net ]] || { usage >&2; exit 64; }
+      source_isolated_net=$2
       shift 2
       ;;
     --archive-dir)
@@ -110,6 +117,10 @@ macos_major=$(sw_vers -productVersion | awk -F. '{ print $1 }')
 [[ $source_qemu == /* ]] || die "--source-qemu must be an absolute path"
 [[ -f $source_qemu && ! -L $source_qemu && -x $source_qemu ]] || \
   die "--source-qemu must name a regular executable: $source_qemu"
+[[ -n $source_isolated_net ]] || die "--source-isolated-net is required"
+[[ $source_isolated_net == /* ]] || die "--source-isolated-net must be an absolute path"
+[[ -f $source_isolated_net && ! -L $source_isolated_net && -x $source_isolated_net ]] || \
+  die "--source-isolated-net must name a regular executable: $source_isolated_net"
 [[ -f $entitlements && ! -L $entitlements ]] || \
   die "missing QEMU signing entitlements: $entitlements"
 [[ -x $dependency_bundler && ! -L $dependency_bundler ]] || \
@@ -235,6 +246,7 @@ tar -xzf "$epoxy_archive" -C "$extract_dir" "$epoxy_member"
 tar -xzf "$angle_archive" -C "$extract_dir" "$egl_member" "$gles_member"
 
 install -m 0755 "$source_qemu" "$staged_runtime/bin/qemu-system-aarch64"
+install -m 0755 "$source_isolated_net" "$staged_runtime/bin/omarchy-isolated-net"
 install -m 0755 "$source_virgl" \
   "$staged_runtime/lib/libvirglrenderer.1.dylib"
 install -m 0755 "$extract_dir/$epoxy_member" "$staged_runtime/lib/libepoxy.0.dylib"
@@ -285,6 +297,7 @@ for library in "$staged_runtime/lib"/*.dylib; do
   codesign --force --sign - "$library"
 done
 codesign --force --sign - "$staged_runtime/bin/zstd"
+codesign --force --sign - "$staged_runtime/bin/omarchy-isolated-net"
 codesign --force --sign - --entitlements "$entitlements" \
   "$staged_runtime/bin/qemu-system-aarch64"
 
@@ -319,6 +332,7 @@ verify_runtime_tree() {
   local root=$1
   local qemu="$root/bin/qemu-system-aarch64"
   local zstd="$root/bin/zstd"
+  local isolated_net="$root/bin/omarchy-isolated-net"
   local path
   local relative
   local actual_count=0
@@ -367,7 +381,7 @@ verify_runtime_tree() {
     codesign --verify --strict --verbose=2 "$path" >/dev/null 2>&1 || \
       die "invalid code signature: $relative"
   done
-  [[ -x $qemu && -x $zstd ]] || die "runtime executables are not executable"
+  [[ -x $qemu && -x $zstd && -x $isolated_net ]] || die "runtime executables are not executable"
 
   "$dependency_bundler" --verify-only "$root"
   "$compatibility_verifier" "$root"
@@ -402,6 +416,14 @@ verify_runtime_tree() {
   ) || die "relocated zstd cannot load its pinned dependencies: $zstd_version"
   [[ $zstd_version == *'v1.5.7'* ]] || \
     die "relocated zstd returned an unexpected version string: $zstd_version"
+
+  local isolated_net_usage
+  isolated_net_usage=$(
+    unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+    "$isolated_net" --help 2>&1 || true
+  )
+  [[ $isolated_net_usage == *'Usage: omarchy-isolated-net'* ]] || \
+    die "relocated omarchy-isolated-net cannot load its pinned dependencies: $isolated_net_usage"
 
   accel_help=$("$qemu" -accel help 2>&1) || \
     die "relocated QEMU could not enumerate accelerators: $accel_help"
