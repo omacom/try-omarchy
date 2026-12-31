@@ -485,10 +485,8 @@
 - * notch and has the keyboard. Everything else sits lower again: an alert or
 - * another app that takes the keyboard, the way out of full screen, and the
 - * menu bar or Dock that non-immersive full screen reveals.
-+ * notch and a window of the VM has the keyboard, on whichever display.
-+ * Everything else sits lower again: an alert or another app that takes the
-+ * keyboard, the way out of full screen, and the menu bar or Dock that
-+ * non-immersive full screen reveals.
++ * notch and the VM has focus. Keep it raised on an inactive immersive
++ * Space too, so a swipe reveals the bar before keyboard focus returns.
   */
  - (void) updateNotchLevel
  {
@@ -499,8 +497,10 @@
 -                  !menuTracking;
 +    /* A level change while the transition runs makes AppKit give it up. */
 +    bool raised = covered && !head->full_screen_entering && !notchLeaving &&
-+                  cocoa_head_window_is_key() && [NSApp isActive] &&
-+                  notchReveal == COCOA_REVEAL_NONE && !menuTracking;
++                  notchReveal == COCOA_REVEAL_NONE && !menuTracking &&
++                  ((cocoa_head_window_is_key() && [NSApp isActive]) ||
++                   (immersive_mode_enabled && ![window isOnActiveSpace] &&
++                    ![window attachedSheet] && ![NSApp modalWindow]));
      NSWindowLevel level = raised ? NSStatusWindowLevel : NSNormalWindowLevel;
  
      if ([window level] != level) {
