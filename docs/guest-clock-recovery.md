@@ -57,6 +57,11 @@ systemctl status try-omarchy-clock-recovery.timer
 journalctl -u try-omarchy-clock-recovery.service -u try-omarchy-clock-refresh.service -b
 ```
 
+The fresh-install and upgrade tests sample the guest clock two seconds after
+a simulated wake. They allow one second of skew on either side of the Mac
+times bracketing the SSH call. A failed read, a reversed interval or a sample
+lasting more than two seconds fails the check.
+
 After a real Mac sleep/wake cycle, compare system time with the hardware clock
 again, allow a timer interval, and test Touch ID authentication. A successful
 fingerprint read alone does not prove the guest accepted the signed approval.

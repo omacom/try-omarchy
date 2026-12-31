@@ -27,6 +27,7 @@ fail() {
 }
 
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+source "$repo/tests/e2e/guest-clock.sh"
 from_tag=""
 from_app=""
 from_factory=""
@@ -352,9 +353,7 @@ guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "${OMARCHY_QEMU_GPU_VI
 
 if [[ -n $qmp ]] && /usr/bin/python3 "$repo/tests/e2e/qmp-pause.py" "$qmp" 30 && notifyutil -p dev.tryomarchy.host-wake; then
   sleep 2
-  behind=$(($(date +%s) - $(guest date +%s)))
-  ((behind <= 1)) && pass "upgraded guest clock recovers right after a Mac wake" ||
-    miss "upgraded guest clock is $behind s behind after Mac wake"
+  check_guest_clock "upgraded guest"
 else
   miss "upgraded VM could not be paused and continued"
 fi
