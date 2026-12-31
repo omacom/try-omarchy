@@ -18,13 +18,11 @@ local function host_option(expected)
   return false
 end
 
-if host_option("omarchy.qemu_virgl=1") then
-  -- QEMU's Cocoa display draws the Mac cursor outside the guest scanout for
-  -- immediate motion, so the guest cursor stays hidden. The window's backing
-  -- size and refresh rate arrive through Virtio GPU EDID; the sync helper
-  -- applies them at start and again after every configuration reload.
+local virgl = host_option("omarchy.qemu_virgl=1")
+if virgl and not host_option("tryomarchy.native_cursor=1") then
+  -- Older hosts always draw the Mac arrow. Hide the guest cursor there
+  -- so it doesn't follow the arrow around the desktop.
   hl.config({ cursor = { invisible = true } })
-  o.exec_on_start("/usr/bin/omarchy-native-display-sync")
   hl.on("config.reloaded", function()
     -- Omarchy hides the pointer while a session starts and then restores the
     -- cursor settings it captured (default/hypr/startup-cursor.lua), which
@@ -36,6 +34,29 @@ if host_option("omarchy.qemu_virgl=1") then
     hl.timer(function()
       hl.config({ cursor = { invisible = true } })
     end, { timeout = 16000, type = "oneshot" })
+  end)
+  -- Omarchy's screensaver shows the cursor again as it exits, right before
+  -- its window closes. Hide it whenever a window goes away; it is already
+  -- hidden, so for any other window this changes nothing. When the window is
+  -- closed first, the screensaver's own reveal comes after this, so hide it
+  -- once more a moment later.
+  hl.on("window.destroy", function()
+    hl.config({ cursor = { invisible = true } })
+    hl.timer(function()
+      hl.config({ cursor = { invisible = true } })
+    end, { timeout = 1000, type = "oneshot" })
+  end)
+  -- omarchy-system-lock can reveal the cursor after the window timer (#496).
+  hl.on("config.props_refreshed", function()
+    if hl.get_config("cursor.invisible") == false then
+      hl.config({ cursor = { invisible = true } })
+    end
+  end)
+end
+
+if virgl then
+  o.exec_on_start("/usr/bin/omarchy-native-display-sync")
+  hl.on("config.reloaded", function()
     hl.exec_cmd("/usr/bin/omarchy-native-display-sync --once")
   end)
   -- The Mac places its pointer on each output from the guest's own layout.
@@ -58,23 +79,6 @@ if host_option("omarchy.qemu_virgl=1") then
                            "monitor.layout_changed", "config.props_refreshed" }) do
     hl.on(event, report_display_layout)
   end
-  -- Omarchy's screensaver shows the cursor again as it exits, right before
-  -- its window closes. Hide it whenever a window goes away; it is already
-  -- hidden, so for any other window this changes nothing. When the window is
-  -- closed first, the screensaver's own reveal comes after this, so hide it
-  -- once more a moment later.
-  hl.on("window.destroy", function()
-    hl.config({ cursor = { invisible = true } })
-    hl.timer(function()
-      hl.config({ cursor = { invisible = true } })
-    end, { timeout = 1000, type = "oneshot" })
-  end)
-  -- omarchy-system-lock can reveal the cursor after the window timer (#496).
-  hl.on("config.props_refreshed", function()
-    if hl.get_config("cursor.invisible") == false then
-      hl.config({ cursor = { invisible = true } })
-    end
-  end)
 end
 
 pcall(dofile, "/usr/share/try-omarchy/pinch-input.lua")

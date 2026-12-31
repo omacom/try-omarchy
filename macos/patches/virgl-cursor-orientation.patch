@@ -1,0 +1,17 @@
+Subject: [PATCH] virgl: respect the cursor texture's row order
+
+Backport the orientation fix from virglrenderer commit
+4e19e9992bc2fe8686fe844666626e03d8ec6e61 for the pinned 1.3.0 source.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -12967,7 +12967,8 @@ void *vrend_renderer_get_cursor_contents(struct pipe_resource *pres,
+    }
+ 
+    for (h = 0; h < res->base.height0; h++) {
+-      uint32_t doff = (res->base.height0 - h - 1) * res->base.width0 * blsize;
++      uint32_t row = res->y_0_top ? res->base.height0 - h - 1 : h;
++      uint32_t doff = row * res->base.width0 * blsize;
+       uint32_t soff = h * res->base.width0 * blsize;
+ 
+       memcpy(data2 + doff, data + soff, res->base.width0 * blsize);

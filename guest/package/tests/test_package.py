@@ -706,6 +706,8 @@ class HyprlandLayoutEvents(unittest.TestCase):
     HARNESS = r"""
 local reports, timers, handlers = 0, {}, {}
 local cursor_invisible = false
+omarchy_startup_cursor = { config = { invisible = false } }
+local sync_started, sync_reloaded = false, false
 local config_writes, refresh_pending = 0, false
 local real_open = io.open
 io.open = function(path, ...)
@@ -726,10 +728,13 @@ hl = {
   on = function(name, fn) handlers[name] = handlers[name] or {}; table.insert(handlers[name], fn) end,
   exec_cmd = function(command)
     if command == "/usr/lib/try-omarchy/display-report" then reports = reports + 1 end
+    if command == "/usr/bin/omarchy-native-display-sync --once" then sync_reloaded = true end
   end,
   timer = function(fn, options) table.insert(timers, { fn = fn, timeout = options.timeout }) end,
 }
-o = { exec_on_start = function() end }
+o = { exec_on_start = function(command)
+  if command == "/usr/bin/omarchy-native-display-sync" then sync_started = true end
+end }
 dofile(arg[1])
 local function fire(name) for _, fn in ipairs(handlers[name] or {}) do fn() end end
 local function run_refreshes()
@@ -757,7 +762,12 @@ for i = 3, #arg do
   local name = arg[i]
   if name == "timers" then run_timers()
   elseif name == "refresh" then run_refreshes()
+  elseif name == "hide" then hl.config({ cursor = { invisible = true } })
   elseif name == "reveal" then hl.config({ cursor = { invisible = false } })
+  elseif name == "config.reloaded" then
+    fire(name)
+    assert(sync_started and sync_reloaded, "missing VirGL display sync")
+    assert(not omarchy_startup_cursor.config.invisible, "startup reveal suppressed")
   else fire(name) end
   record()
 end
@@ -801,6 +811,20 @@ end
         self.assertEqual(self.cursor_states("window.destroy", "timers", "reveal", "refresh",
                                             cmdline="omarchy.qemu_virgl=0"),
                          [False, False, False, False, False])
+
+    def test_native_cursor_follows_guest_visibility_without_disabling_display_sync(self):
+        reports, invisible, writes = zip(*self.run_profile(
+            "hyprland.start", "hide", "config.reloaded", "refresh", "window.destroy", "timers",
+            "reveal", "refresh", "timers", cmdline="omarchy.qemu_virgl=1 tryomarchy.native_cursor=1"))
+        self.assertEqual(invisible, ("false", "false", "true", "true", "true", "true", "true",
+                                     "false", "false", "false"))
+        self.assertEqual(int(writes[-1]), 2)
+        self.assertEqual(int(reports[-1]), 5)
+
+    def test_native_cursor_requires_an_exact_opt_in(self):
+        for value in ("0", "10"):
+            self.assertEqual(self.cursor_states(cmdline=f"omarchy.qemu_virgl=1 tryomarchy.native_cursor={value}"),
+                             [True])
 
 
 class SshAccess(unittest.TestCase):

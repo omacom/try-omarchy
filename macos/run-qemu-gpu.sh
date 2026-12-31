@@ -276,6 +276,16 @@ fi
 
 # --- host settings for the guest (credential tryomarchy.host) ---------------------
 host_options="omarchy.qemu_virgl=1 omarchy.virgl_dual_source=1"
+# Both sides must opt in. Old packages keep the Mac arrow.
+unset TRYOMARCHY_NATIVE_CURSOR
+case ${OMARCHY_QEMU_GPU_NATIVE_CURSOR:-0} in
+  1)
+    export TRYOMARCHY_NATIVE_CURSOR=1
+    host_options+=" tryomarchy.native_cursor=1"
+    ;;
+  0) ;;
+  *) fail "OMARCHY_QEMU_GPU_NATIVE_CURSOR must be 0 or 1" ;;
+esac
 
 source "$script_dir/qemu-port-forwarding.sh"
 source "$script_dir/qemu-networking.sh"

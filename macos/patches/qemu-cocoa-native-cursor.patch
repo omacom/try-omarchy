@@ -1,0 +1,344 @@
+Subject: [PATCH] Cocoa: let macOS move the real guest pointer
+
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -129,6 +129,9 @@
+     NSWindow *window;
+     unsigned index;
+     bool placed;
++    bool cursor_dirty;
++    NSData *cursor_pixels;
++    int cursor_width, cursor_height, cursor_hot_x, cursor_hot_y;
+     int desktop_x;
+     int desktop_y;
+     /* The guest's logical size of this output, the window's size in points. */
+@@ -161,6 +164,7 @@
+ static QKbdState *kbd;
+ static int64_t injectedTextSource;
+ static int cursor_hide = 1;
++static bool native_pointer_enabled;
+ static int left_command_key_enabled = 1;
+ 
+ /* Device-dependent Command bits of -[NSEvent modifierFlags] (IOLLEvent.h). */
+@@ -822,6 +826,10 @@
+     CFMachPortRef eventsTap;
+     CGColorSpaceRef colorspace;
+     CALayer *cursorLayer;
++    NSCursor *nativeShape, *nativeInstalled;
++    NSData *nativePixels;
++    NSSize nativeScale;
++    int nativeWidth, nativeHeight, nativeHotX, nativeHotY;
+     QEMUCursor *cursor;
+     int mouseX;
+     int mouseY;
+@@ -1805,6 +1813,47 @@
+         method, (IMP)cocoa_notch_reserves_menu_bar);
+ }
+ 
++/* One independent, immutable snapshot. The GPU reuses its cursor storage. */
++static bool cocoa_native_shape_valid(int w, int h, int x, int y)
++{
++    return w > 0 && w <= 128 && h > 0 && h <= 128 &&
++           x >= 0 && x < w && y >= 0 && y < h;
++}
++
++static NSCursor *cocoa_native_pointer(NSData *pixels, int width, int height,
++                                     int hotX, int hotY, NSSize scale)
++{
++    if (!cocoa_native_shape_valid(width, height, hotX, hotY) ||
++        [pixels length] != (size_t)width * height * 4 ||
++        !(scale.width > 0 && scale.width <= 2 &&
++          scale.height > 0 && scale.height <= 2)) {
++        return nil;
++    }
++    CGDataProviderRef provider = CGDataProviderCreateWithCFData((CFDataRef)pixels);
++    if (!provider) {
++        return nil;
++    }
++    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, rgb,
++        (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst,
++        provider, NULL, false, kCGRenderingIntentDefault);
++    CGColorSpaceRelease(rgb);
++    CGDataProviderRelease(provider);
++    if (!image) {
++        return nil;
++    }
++
++    /* Both hotspots are measured from the top left. The guest supplies
++     * pixels; AppKit takes points. Keep the Retina representation intact. */
++    NSSize size = NSMakeSize(width * scale.width, height * scale.height);
++    NSPoint spot = NSMakePoint(hotX * scale.width, hotY * scale.height);
++    NSImage *art = [[NSImage alloc] initWithCGImage:image size:size];
++    CGImageRelease(image);
++    NSCursor *result = [[NSCursor alloc] initWithImage:art hotSpot:spot];
++    [art release];
++    return [result autorelease];
++}
++
+ @implementation QemuCocoaView
+ - (id)initWithFrame:(NSRect)frameRect
+ #ifdef CONFIG_OPENGL
+@@ -1852,6 +1901,9 @@
+     }
+ 
+     CGColorSpaceRelease(colorspace);
++    [nativeShape release];
++    [nativeInstalled release];
++    [nativePixels release];
+     [cursorLayer release];
+     cursor_unref(cursor);
+     [super dealloc];
+@@ -1910,8 +1962,96 @@
+     [NSCursor unhide];
+ }
+ 
++/* AppKit owns the pointer's position. A guest update can only change its
++ * appearance inside the unobscured content of this window. */
++- (BOOL)nativePointerHere
++{
++    NSWindow *w = [self window];
++    if (![NSApp isActive] || ![self vmHasTheKeyboard] || keyboard_released ||
++        !isAbsoluteEnabled || ![w isVisible] || ![w isOnActiveSpace] ||
++        menuTracking || [w attachedSheet] || [NSApp modalWindow]) {
++        return NO;
++    }
++    NSPoint screenPoint = [NSEvent mouseLocation];
++    NSPoint p = [self convertPoint:[w convertPointFromScreen:screenPoint] fromView:nil];
++    return NSPointInRect(p, [self visibleRect]) &&
++           [NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0] == w.windowNumber;
++}
++
++- (void)leaveNativePointer
++{
++    if (nativeInstalled && [NSCursor currentCursor] == nativeInstalled) {
++        [[NSCursor arrowCursor] set];
++    }
++    [nativeInstalled release];
++    nativeInstalled = nil;
++}
++
++- (void)refreshNativePointer:(BOOL)force
++{
++    if (![self nativePointerHere]) {
++        [self leaveNativePointer];
++        return;
++    }
++    NSCursor *next = nativeShape;
++    if (!next) {
++        [self leaveNativePointer];
++        return;
++    }
++    if (force || next != nativeInstalled || [NSCursor currentCursor] != next) {
++        [next retain];
++        [nativeInstalled release];
++        nativeInstalled = next;
++        [next set];
++    }
++}
++
++- (void)rebuildNativePointer
++{
++    NSSize size = [self bounds].size;
++    if (!nativePixels || screen.width <= 0 || screen.height <= 0) {
++        return;
++    }
++    NSSize scale = NSMakeSize(size.width / screen.width, size.height / screen.height);
++    if (NSEqualSizes(scale, nativeScale) && nativeShape) {
++        return;
++    }
++    nativeScale = scale;
++    NSCursor *next = cocoa_native_pointer(nativePixels, nativeWidth, nativeHeight,
++                                         nativeHotX, nativeHotY, scale);
++    [nativeShape release];
++    nativeShape = [next retain];
++    [self refreshNativePointer:NO];
++}
++
++- (void)nativePixels:(NSData *)pixels width:(int)width height:(int)height
++               hotX:(int)hotX hotY:(int)hotY
++{
++    [nativePixels release];
++    nativePixels = [pixels retain];
++    nativeWidth = width;
++    nativeHeight = height;
++    nativeHotX = hotX;
++    nativeHotY = hotY;
++    nativeScale = NSZeroSize;
++    [self rebuildNativePointer];
++}
++
++- (void)cursorUpdate:(NSEvent *)event
++{
++    if (native_pointer_enabled) {
++        [self refreshNativePointer:YES];
++    } else {
++        [super cursorUpdate:event];
++    }
++}
++
+ - (void)updateCursorLayout
+ {
++    if (native_pointer_enabled) {
++        [self rebuildNativePointer];
++        return;
++    }
+     [CATransaction begin];
+     [CATransaction setDisableActions:YES];
+ 
+@@ -2226,6 +2366,9 @@
+ - (void) setMenuTracking:(bool)tracking
+ {
+     menuTracking = tracking;
++    if (native_pointer_enabled) {
++        [self refreshNativePointer:NO];
++    }
+     if (!tracking) {
+         [self updateNotchReveal];
+     }
+@@ -3224,6 +3367,9 @@
+         NSTrackingMouseEnteredAndExited |
+         NSTrackingMouseMoved |
+         NSTrackingInVisibleRect;
++    if (native_pointer_enabled) {
++        options |= NSTrackingCursorUpdate;
++    }
+     NSArray *areas = [[self trackingAreas] copy];
+     NSTrackingArea *area;
+ 
+@@ -3341,6 +3487,9 @@
+     }
+     [self hideCursor];
+     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
++    if (native_pointer_enabled) {
++        [self refreshNativePointer:NO];
++    }
+     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
+ }
+ 
+@@ -3352,6 +3501,9 @@
+     [self unhideCursor];
+     CGAssociateMouseAndMouseCursorPosition(TRUE);
+     isMouseGrabbed = FALSE;
++    if (native_pointer_enabled) {
++        [self leaveNativePointer];
++    }
+     [self raiseAllButtons];
+ }
+ 
+@@ -3372,6 +3524,9 @@
+         } else {
+             CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
+         }
++    }
++    if (native_pointer_enabled) {
++        [self refreshNativePointer:NO];
+     }
+ }
+ - (BOOL) isMouseGrabbed {return isMouseGrabbed;}
+@@ -3433,6 +3588,10 @@
+             qemu_input_event_sync();
+         });
+         [self raiseAllKeys];
++    } else if (native_pointer_enabled) {
++        for (unsigned i = 0; i < head_count; i++) {
++            [heads[i].view refreshNativePointer:YES];
++        }
+     }
+ }
+ 
+@@ -3823,6 +3982,9 @@
+ {
+     for (unsigned i = 0; i < head_count; i++) {
+         [heads[i].view updateNotchLevel];
++        if (native_pointer_enabled) {
++            [heads[i].view refreshNativePointer:YES];
++        }
+     }
+ }
+ 
+@@ -3831,6 +3993,9 @@
+     keyboard_released = false;
+     for (unsigned i = 0; i < head_count; i++) {
+         [heads[i].view updateNotchLevel];
++        if (native_pointer_enabled) {
++            [heads[i].view refreshNativePointer:YES];
++        }
+         cocoa_enter_full_screen(i);
+     }
+ }
+@@ -4635,6 +4800,53 @@
+ {
+     QemuCocoaHead *head = cocoa_head_of(dcl);
+ 
++    if (native_pointer_enabled) {
++        /* virtio-gpu pairs a shape definition with the next mouse report.
++         * A disabled cursor plane is not a request to hide the Mac pointer. */
++        if (!head->cursor_dirty) {
++            return;
++        }
++        head->cursor_dirty = false;
++        QEMUCursor *shape = on ? qemu_console_get_cursor(dcl->con) : NULL;
++        if (!shape) {
++            return;
++        }
++        int w = shape->width, h = shape->height;
++        int hx = shape->hot_x, hy = shape->hot_y;
++        if (!cocoa_native_shape_valid(w, h, hx, hy)) {
++            return;
++        }
++
++        /* Some guests submit UPDATE for each move, reusing the same storage. */
++        size_t length = (size_t)w * h * sizeof(uint32_t);
++        if (head->cursor_width == w && head->cursor_height == h &&
++            head->cursor_hot_x == hx && head->cursor_hot_y == hy &&
++            !memcmp([head->cursor_pixels bytes], shape->data, length)) {
++            return;
++        }
++        int i = 0;
++        while (i < w * h && !(shape->data[i] >> 24)) {
++            i++;
++        }
++        if (i == w * h) {
++            return;
++        }
++        NSData *bytes = [[NSData alloc] initWithBytes:shape->data length:length];
++        if (!bytes) {
++            return;
++        }
++        [head->cursor_pixels release];
++        head->cursor_pixels = bytes;
++        head->cursor_width = w;
++        head->cursor_height = h;
++        head->cursor_hot_x = hx;
++        head->cursor_hot_y = hy;
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [head->view nativePixels:bytes width:w height:h hotX:hx hotY:hy];
++        });
++        return;
++    }
++
+     dispatch_async(dispatch_get_main_queue(), ^{
+         [head->view setMouseX:x y:y on:on];
+     });
+@@ -4643,6 +4855,11 @@
+ static void cocoa_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
+ {
+     QemuCocoaHead *head = cocoa_head_of(dcl);
++
++    if (native_pointer_enabled) {
++        head->cursor_dirty = true;
++        return;
++    }
+ 
+     dispatch_async(dispatch_get_main_queue(), ^{
+         BQL_LOCK_GUARD();
+@@ -5227,7 +5444,8 @@
+     kbd = qkbd_state_init(heads[0].dcl.con);
+     heads[0].surface = heads[0].dcl.con ? qemu_console_surface(heads[0].dcl.con) : NULL;
+     cocoa_place_heads();
++    native_pointer_enabled = g_strcmp0(getenv("TRYOMARCHY_NATIVE_CURSOR"), "1") == 0;
+     immersive_mode_enabled = !opts->u.cocoa.has_immersive ||
+                              opts->u.cocoa.immersive;
+ 
+     // Create an Application controller
