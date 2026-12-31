@@ -33,9 +33,9 @@ struct SharedFolderPolicyTests {
         #expect(!off.isGranted)
         #expect(off.detail.contains("Off"))
         preference.folders = preference.folders.map { SharedFolder(path: $0.path) }
-        #expect(throws: (any Error).self) {
-            try SharedFolderPolicy.selection(String(decoding: JSONEncoder().encode(preference), as: UTF8.self), homeDirectory: home.path)
-        }
+        let restored = try SharedFolderPolicy.selection(String(decoding: JSONEncoder().encode(preference), as: UTF8.self), homeDirectory: home.path)
+        let restoredFoldersAreEnabled = restored.folders.allSatisfy(\.isEnabled)
+        #expect(restoredFoldersAreEnabled)
     }
 
     @Test("unavailable folders do not prevent available folders from being exported")
@@ -49,6 +49,33 @@ struct SharedFolderPolicyTests {
         let launch = SharedFolderLaunchConfiguration.make(baseEnvironment: [:], preference: preference, homeDirectory: home.path)
         #expect(launch.sharedFolders == [second])
         #expect(launch.environment[SharedFolderPolicy.environmentKey] == second)
+    }
+
+    @Test("disconnected folders do not block disabling or removing another folder")
+    func editsDisconnectedFolders() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        var preference = SharedFolderPreference(folders: [
+            SharedFolder(path: home.path + "/Work"),
+            SharedFolder(path: home.path + "/Projects"),
+        ], isEnabled: true)
+        for path in preference.folders.map(\.path) {
+            let data = try JSONEncoder().encode(preference)
+            preference = try SharedFolderPolicy.selection(String(decoding: data, as: UTF8.self), homeDirectory: home.path)
+            #expect(preference.folders.map(\.path).contains(path))
+            if let index = preference.folders.firstIndex(where: { $0.path == path }) {
+                preference.folders[index].isEnabled = false
+            }
+        }
+        var allDisabled = preference
+        allDisabled.isEnabled = false
+        let disabled = try SharedFolderPolicy.selection(String(decoding: JSONEncoder().encode(allDisabled), as: UTF8.self), homeDirectory: home.path)
+        #expect(disabled.folders.count == 2)
+        #expect(!disabled.isEnabled)
+        var removed = disabled
+        removed.folders.removeAll { $0.path.hasSuffix("/Work") }
+        let saved = try SharedFolderPolicy.selection(String(decoding: JSONEncoder().encode(removed), as: UTF8.self), homeDirectory: home.path)
+        #expect(saved.folders.map(\.path) == [home.path + "/Projects"])
     }
 
     @Test("multiple folders are exported and disabled folders are omitted")

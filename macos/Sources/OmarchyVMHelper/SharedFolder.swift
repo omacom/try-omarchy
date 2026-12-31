@@ -154,9 +154,11 @@ enum SharedFolderPolicy {
     static func selection(_ value: String, homeDirectory: String) throws -> SharedFolderPreference {
         if value.hasPrefix("{") {
             let preference = try JSONDecoder().decode(SharedFolderPreference.self, from: Data(value.utf8))
-            let enabled = preference.folders.filter(\.isEnabled).map(\.path)
-            if !enabled.isEmpty {
-                _ = try selection(enabled.joined(separator: "\n"), homeDirectory: homeDirectory)
+            let paths = preference.folders.map(\.path)
+            guard paths.allSatisfy({ !$0.isEmpty && $0.hasPrefix("/") }),
+                  Set(paths).count == paths.count,
+                  Set(paths.map(guestLinkName)).count == paths.count else {
+                throw SharedFolderPolicyError.duplicate
             }
             return preference
         }
