@@ -214,18 +214,17 @@ int main(void)
             )
             subprocess.run([str(binary)], check=True)
 
-    def test_builder_verifies_exact_patch_after_every_cocoa_patch(self) -> None:
+    def test_builder_verifies_exact_patch_before_guest_layout(self) -> None:
         builder = BUILDER.read_text(encoding="utf-8")
         expected = re.search(r"^multi_display_patch_sha256=([a-f0-9]{64})$", builder, re.M)
         self.assertIsNotNone(expected)
         self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(), expected.group(1))
         apply = 'patch -d "$source_dir" -p1 -f -i "$multi_display_patch"'
         self.assertIn(apply, builder)
-        # Its context is every other Cocoa patch's ui/cocoa.m but the
-        # guest-layout, host-shortcuts, release-key, side-buttons and full-screen launch patches, made against this one.
         cocoa = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$([a-z_]+)"$', builder, re.M)
-        self.assertEqual(cocoa[-6:], ["multi_display_patch", "guest_layout_patch", "host_shortcuts_patch",
-                                      "release_key_patch", "side_buttons_patch", "fullscreen_launch_patch"])
+        self.assertEqual(cocoa[-7:], ["multi_display_patch", "guest_layout_patch", "host_shortcuts_patch",
+                                      "release_key_patch", "side_buttons_patch", "fullscreen_launch_patch",
+                                      "native_cursor_patch"])
         self.assertGreater(cocoa.index("multi_display_patch"), cocoa.index("command_chord_patch"))
 
 

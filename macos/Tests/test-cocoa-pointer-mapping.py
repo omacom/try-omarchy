@@ -30,17 +30,16 @@ def patched() -> str:
 
 
 class CocoaPointerMappingTests(unittest.TestCase):
-    def test_builder_pins_and_applies_the_patch_after_the_cocoa_patches(self) -> None:
+    def test_builder_pins_and_applies_the_patch_before_pointer_modifiers(self) -> None:
         builder = BUILDER.read_text(encoding="utf-8")
         digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()
         self.assertIn(f"pointer_mapping_patch_sha256={digest}", builder)
         self.assertIn('verify_file_sha "Try Omarchy Cocoa pointer-mapping patch"', builder)
         applied = re.findall(r'^patch -d "\$source_dir" -p1 -f -i "\$(\w+)"$', builder, re.MULTILINE)
-        # Only the pointer modifier, multi-display, guest-layout, host-shortcuts, release-key, side-buttons and full-screen launch patches, made against this one, come later.
         self.assertEqual(applied[applied.index("pointer_mapping_patch") + 1:],
                          ["pointer_modifiers_patch", "multi_display_patch", "guest_layout_patch",
                           "host_shortcuts_patch", "release_key_patch", "side_buttons_patch",
-                          "fullscreen_launch_patch"])
+                          "fullscreen_launch_patch", "native_cursor_patch"])
 
     def test_absolute_pointer_maps_each_axis_in_view_coordinates(self) -> None:
         added, removed = lines("+"), lines("-")

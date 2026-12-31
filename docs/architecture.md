@@ -413,6 +413,10 @@ Both paths reread the scale and position Omarchy's monitor panel saved for each 
 
 A resizable window keeps its size, and the guest follows it. The window never goes below the guest's smallest mode, 800x600 pixels. The guest image fills the window on both axes, so the pointer and the guest's cursor map each axis on its own, and stay aligned while the guest's mode catches up with the window.
 
+The Mac normally uses its own arrow. With `OMARCHY_QEMU_GPU_NATIVE_CURSOR=1`, the launcher asks the guest to leave the hardware cursor enabled and asks Cocoa to use its image. A missing setting on either side keeps the default behavior with older hosts or packages. The Mac always moves the pointer. Only a new image or click point needs to reach AppKit. The guest can turn off its cursor plane while a browser tab is hovered, so the Mac keeps the last visible shape when the plane disappears or the image is empty. This also keeps the pointer visible when an app asks to hide it.
+
+VirGL reads the sprite in the resource’s row order. Cocoa converts its dimensions and top-left hotspot from guest pixels to view points. The view caches the last shape for each display. When the VM gains focus, Cocoa installs that shape if the pointer is over the guest. The app keeps the existing mouse and keyboard capture rules. When another app is active, macOS controls the pointer.
+
 On a MacBook with a camera notch, full screen covers the whole panel, the
 strip beside the housing included, and the guest describes the housing to
 Omarchy's bar through Omarchy's own `display-cutouts.json`, so the bar sits

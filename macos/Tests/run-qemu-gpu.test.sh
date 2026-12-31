@@ -242,6 +242,15 @@ assert_contains "$output" "Caps Lock input: caps-lock"
 output=$(FAKE_KEYBOARD=ansi FAKE_CAPS_LOCK_INPUT=other TRYOMARCHY_CAPS_LOCK=hangul launch)
 assert_contains "$output" "Caps Lock input: caps-lock"
 
+output=$(TRYOMARCHY_NATIVE_CURSOR=1 launch)
+assert_not_contains "$output" "tryomarchy.native_cursor"
+output=$(OMARCHY_QEMU_GPU_NATIVE_CURSOR=0 launch)
+assert_not_contains "$output" "tryomarchy.native_cursor"
+output=$(OMARCHY_QEMU_GPU_NATIVE_CURSOR=1 launch)
+assert_contains "$output" "omarchy.virgl_dual_source=1 tryomarchy.native_cursor=1"
+output=$(OMARCHY_QEMU_GPU_NATIVE_CURSOR=yes launch) && fail "an invalid pointer setting launched"
+assert_contains "$output" "OMARCHY_QEMU_GPU_NATIVE_CURSOR must be 0 or 1"
+
 # --- the camera housing reaches the guest only from a notched Mac --------------------
 output=$(FAKE_DISPLAY_CUTOUTS= launch)
 assert_contains "$output" "host settings: omarchy.qemu_virgl=1"

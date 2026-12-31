@@ -110,6 +110,8 @@ virgl_videotoolbox_async_decode_patch="$native_dir/patches/virgl-videotoolbox-as
 virgl_tex_swizzle_writemask_patch="$native_dir/patches/virgl-tex-swizzle-writemask.patch"
 virgl_2d_view_array_sampler_patch="$native_dir/patches/virgl-2d-view-array-sampler.patch"
 virgl_fast_graphics_patch="$native_dir/patches/virgl-fast-graphics.patch"
+native_cursor_patch="$native_dir/patches/qemu-cocoa-native-cursor.patch"
+cursor_orientation_patch="$native_dir/patches/virgl-cursor-orientation.patch"
 prepare_runtime="$native_dir/prepare-qemu-gpu-runtime.sh"
 pinned_bottles="$native_dir/pinned-runtime-bottles.sh"
 verify_tar_tree="$native_dir/verify-tar-tree.py"
@@ -155,6 +157,7 @@ virgl_videotoolbox_async_decode_patch_sha256=c1ac34b861302901261e192604b15894a36
 virgl_tex_swizzle_writemask_patch_sha256=61cf6727b69e9ccd59ecbea41542980052e9ac82bb8acfdc4c096d839f232852
 virgl_2d_view_array_sampler_patch_sha256=2422b4e93420163df8e8e11047b950bbfae58bdd81a73946aff80fb592ae3984
 virgl_fast_graphics_patch_sha256=376a1e2592296e218fc22d81ef5288d4e66279e066a8cafdde8883da3a468715
+cursor_orientation_patch_sha256=e1725e49eb079daf5bb3a504a847bfb06771ccd4a42844c947b74abe36027d65
 strchrnul_patch_sha256=ec1048dd0e8ebe53bf7e8a3bca9bf2f5f4336cd607d4cd077437470e9a32094a
 usb_exact_bus_patch_sha256=5e39159171295c566d014a1ef2744130f80fa02b742c349fa47373b00ae697ec
 minimum_guest_size_patch_sha256=f01e20999bf87821639c93f3489eb093b292c48b107a14ba4fbdad5cbf5840a5
@@ -169,6 +172,7 @@ host_shortcuts_patch_sha256=68d9d68869c2ae5e3e9bef8a171edc11ebe6e108eca87abf67b8
 release_key_patch_sha256=d82f09081a86a4cc653db64bc50be5554576b92c77ff22bccae5b95e1498b16d
 side_buttons_patch_sha256=fe80fd783c7a283895944a822828bb6cd570d3c2015d724eee032f4e728f025e
 fullscreen_launch_patch_sha256=22d30d47bca5d3dddf5c08ae084dfe552f390b70d90d9f65221e27ee84c9e4b2
+native_cursor_patch_sha256=d6cdfcd4d277c41f96e4a6deeb8d530ffc158ab4b7340d402d6a0d947a3e125b
 main_loop_qos_patch_sha256=a8e7dbdf602b9451123fe55a6a714c816dbcc5c94811d85dbbaedda473647e49
 blk_iothread_patch_sha256=cc95b3db627f0b975a19a844a2446e962e8e0f037c3c7c3e27d165020068609d
 udp_patch_sha256=0a9fc08ad2da35009ba2ff5447b00dadf02f18b17941509c6b2b96e73acda4bc
@@ -739,6 +743,8 @@ patch -d "$source_dir" -p1 -f -i "$host_shortcuts_patch"
 patch -d "$source_dir" -p1 -f -i "$release_key_patch"
 patch -d "$source_dir" -p1 -f -i "$side_buttons_patch"
 patch -d "$source_dir" -p1 -f -i "$fullscreen_launch_patch"
+verify_file_sha "qemu-cocoa-native-cursor.patch" "$native_cursor_patch" "$native_cursor_patch_sha256"
+patch -d "$source_dir" -p1 -f -i "$native_cursor_patch"
 
 virgl_root="$dependency_root/virglrenderer/$virgl_version"
 angle_root="$dependency_root/angle/$angle_version"
@@ -870,6 +876,8 @@ verify_file_sha "2D view array sampler patch" "$virgl_2d_view_array_sampler_patc
 patch -d "$virgl_source" -p1 -f -i "$virgl_2d_view_array_sampler_patch"
 verify_file_sha "VirGL fast-graphics patch" "$virgl_fast_graphics_patch" "$virgl_fast_graphics_patch_sha256"
 patch -d "$virgl_source" -p1 -f -i "$virgl_fast_graphics_patch"
+verify_file_sha "virgl-cursor-orientation.patch" "$cursor_orientation_patch" "$cursor_orientation_patch_sha256"
+patch -d "$virgl_source" -p1 -f -i "$cursor_orientation_patch"
 virgl_build="$virgl_source/build"
 meson="$tool_root/$meson_root/meson.py"
 # Optimize the graphics command path while retaining assertions and diagnostics.
