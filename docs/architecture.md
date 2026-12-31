@@ -222,9 +222,17 @@ login or screen-unlock flows, cannot bind approval to the exact sudo command
 because PAM does not expose it, and is not a general guest-to-host approval
 service.
 
-When a folder is chosen on the start menu, QEMU exports it over an in-process `virtio-fs-pci` device tagged `mac` (with one request queue per vCPU up to 16, an inode-backed directory descriptor cache, and guest-owner uid/gid 1000 remapping) and also keeps the `virtio-9p-pci` fallback (`security_model=none`, `guest_owner_uid`/`guest_owner_gid`) so older guest packages still mount `/mnt/mac` before upgrading. Every host file operation runs as the Mac user, uses `O_NOFOLLOW` relative to the exported root descriptor, and preserves real macOS modes and ownership. The guest mounts the tag at `/mnt/mac` over `virtiofs` before the display manager starts (falling back to 9p `cache=readahead` on older apps), and a user unit links `~/<folder name>` to it at login; the name travels in the host credential as `omarchy.shared_folder_name=<base64url>`.
+### Shared folders
 
-See [shared-folder safety](shared-folder-safety.md).
+Each enabled Mac folder is exported over its own in-process `virtio-fs-pci` device, with one request queue per vCPU up to 16, an inode-backed directory descriptor cache, and guest-owner uid/gid 1000 remapping. QEMU also exports a `virtio-9p-pci` fallback with `security_model=none` and `guest_owner_uid`/`guest_owner_gid`. The first enabled folder keeps tag `mac` and mount point `/mnt/mac` so older guest packages can use it before upgrading. Additional enabled folders use `mac-N` and `/mnt/mac-N`, numbered from 1 in selection order. Every host file operation runs as the Mac user, uses `O_NOFOLLOW` relative to that folder's root descriptor, and preserves real macOS modes and ownership.
+
+Sharing preferences store an ordered list of folder entries, each with a path and an enabled flag, together with the global sharing switch. The settings store migrates the old single-folder format when loading it.
+
+The launcher passes the enabled folders as newline-separated validated paths in `OMARCHY_QEMU_GPU_SHARED_FOLDER`. A single path remains valid. Run-mode environment overrides replace the complete list of saved shares. Folder names travel in the host credential as base64url values in `omarchy.shared_folder_name` for the first folder and `omarchy.shared_folder_N` for additional folders.
+
+The guest mounts the shares over `virtiofs` before the display manager starts, falling back to 9p `cache=readahead`. At login, a user unit reconciles links from earlier selections before linking each `~/<folder name>` to its current mount point. The mount and link rules are described in [shared-folder safety](shared-folder-safety.md).
+
+### Port forwarding
 
 Optional port mappings are stored as a versioned launcher setting, validated
 again at every Swift-to-shell boundary, and translated into QEMU user-network

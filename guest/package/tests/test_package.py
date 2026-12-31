@@ -3567,6 +3567,38 @@ class MacShareMountTests(unittest.TestCase):
             env={**self.env, **(extra_env or {})},
         )
 
+    def test_reordered_share_links_are_reconciled_in_one_login(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        (home / "Work").symlink_to(self.mount_point)
+        (home / "Projects").symlink_to(str(self.mount_point) + "-1")
+        unrelated = home / "Custom"
+        unrelated.symlink_to("/somewhere/else")
+        self.cmdline.write_text("omarchy.shared_folder_name=UHJvamVjdHM omarchy.shared_folder_1=V29yaw\n")
+        environment = {"HOME": str(home), "OMARCHY_MAC_SHARE_ASSUME_MOUNTED": "1"}
+        for _ in range(2):
+            self.run_share("--link", extra_env=environment)
+            self.assertEqual(os.readlink(home / "Projects"), str(self.mount_point))
+            self.assertEqual(os.readlink(home / "Work"), str(self.mount_point) + "-1")
+            self.assertFalse((home / "Mac").is_symlink())
+            self.assertEqual(os.readlink(unrelated), "/somewhere/else")
+        self.cmdline.write_text("omarchy.shared_folder_name=V29yaw\n")
+        self.run_share("--link", extra_env=environment)
+        self.assertEqual(os.readlink(home / "Work"), str(self.mount_point))
+        self.assertFalse((home / "Projects").is_symlink())
+
+    def test_mounts_multiple_shares(self):
+        self.cmdline.write_text("omarchy.shared_folder_name=V29yaw omarchy.shared_folder_1=UHJvamVjdHM\n")
+        for index, tag in enumerate(("mac", "mac-1")):
+            device = self.virtiofs_root / str(index)
+            device.mkdir()
+            (device / "tag").write_text(tag + "\n")
+        self.run_share("--mount")
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"-t virtiofs mac {self.mount_point}",
+            f"-t virtiofs mac-1 {self.mount_point}-1",
+        ])
+
     def test_prefers_virtiofs_when_available(self):
         (self.virtiofs_root / "0").mkdir()
         (self.virtiofs_root / "0/tag").write_text("mac\n")

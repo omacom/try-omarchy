@@ -6,7 +6,7 @@ install running in the Mac app (see [the architecture](../../docs/architecture.m
 - the host bridges: clipboard, audio, camera, battery (including the DKMS
   `try-omarchy-battery` module, whose source is in `try-omarchy/battery`),
   time zone, Touch ID for sudo, 1Password and Bitwarden, opt-in USB FIDO forwarding, and the settings port;
-- the Mac shared folder mount and the home-folder link;
+- the Mac shared folder mounts and their home-folder links;
 - the launcher's per-boot settings;
 - first-boot language seeding and the Mac JIS 英数/かな keys;
 - SSH on demand;
@@ -81,7 +81,7 @@ not ignore, so caches and other local files never reach the package.
 
 | Port or share | Direction | Use |
 | --- | --- | --- |
-| credential `tryomarchy.host` | host → guest | Keyboard geometry, locale, time zone, shared folder name, SSH, VirGL flags, the camera housing, the [display layout](../../docs/multi-display.md) and the panel's output |
+| credential `tryomarchy.host` | host → guest | Keyboard geometry, locale, time zone, shared folder names, SSH, VirGL flags, the camera housing, the [display layout](../../docs/multi-display.md) and the panel's output |
 | credential `tryomarchy.package` + 9p `tryomarchy-packages` | host → guest | The app's bundled package, installed before login when newer |
 | `dev.tryomarchy.guest` | guest → host | Status reports (protocol 1, JSON lines every 10 s) |
 | `dev.tryomarchy.awake` | guest → host | Omarchy's Stay Awake state, `on` or `off`, on each change and every 10 s; the Mac drops an `on` after 30 s of silence |

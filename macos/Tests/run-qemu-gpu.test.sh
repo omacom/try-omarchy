@@ -618,6 +618,17 @@ assert_contains "$output" "virtio-fs-pci,tag=mac,path=$test_root/My Work,guest-o
 assert_contains "$output" "path=$test_root/My Work,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
 assert_contains "$output" "mount_tag=mac"
 assert_contains "$output" "omarchy.shared_folder_name=TXkgV29yaw"
+mkdir -p "$test_root/Projects"
+mkdir -p "$test_root/Projects"
+launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$(printf '%s\n%s' "$test_root/Missing" "$test_root/Projects")")
+output=$(launch)
+assert_contains "$output" "virtio-fs-pci,tag=mac,path=$test_root/Projects"
+assert_not_contains "$output" "tag=mac-1"
+launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$(printf '%s\n%s' "$test_root/My Work" "$test_root/Projects")")
+output=$(launch)
+assert_contains "$output" "virtio-fs-pci,tag=mac-1,path=$test_root/Projects"
+assert_contains "$output" "mount_tag=mac-1"
+assert_contains "$output" "omarchy.shared_folder_1=UHJvamVjdHM"
 launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/Work, 2026")
 output=$(launch) && fail "sharing a path with a comma was accepted"
 assert_contains "$output" "unsupported character"

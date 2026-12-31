@@ -1,23 +1,27 @@
 import Darwin
 import Foundation
 
-/// The single Mac folder that the guest may read and write under its own name.
-struct SharedFolderPreference: Equatable {
-    var path: String?
-    var isEnabled: Bool
+/// One Mac folder that the guest may read and write under its own name.
+struct SharedFolder: Equatable, Codable {
+    var path: String
+    var isEnabled: Bool = true
+}
 
-    static let disabled = Self(path: nil, isEnabled: false)
+struct SharedFolderPreference: Equatable, Codable {
+    var folders: [SharedFolder] = []
+    var isEnabled: Bool = false
 
-    /// The folder the launcher exports, or nil when sharing is off.
-    var activePath: String? {
-        guard isEnabled, let path, !path.isEmpty else { return nil }
-        return path
+    static let disabled = Self()
+
+    /// The folders the launcher exports, or an empty list when sharing is off.
+    var activePaths: [String] {
+        isEnabled ? folders.filter(\.isEnabled).map(\.path) : []
     }
 }
 
 struct SharedFolderPreferenceStore {
     static let key = "sharedFolderPreferences"
-    static let schemaVersion = 1
+    static let schemaVersion = 2
 
     private let storage: any LauncherSettingsStorage
 
@@ -30,28 +34,35 @@ struct SharedFolderPreferenceStore {
     }
 
     func load() -> SharedFolderPreference {
-        guard let data = storage.settingData(forKey: Self.key),
-              let payload = try? JSONDecoder().decode(Payload.self, from: data),
-              payload.schemaVersion == Self.schemaVersion else {
+        guard let data = storage.settingData(forKey: Self.key) else { return .disabled }
+        let decoder = JSONDecoder()
+        let preference: SharedFolderPreference
+        if let payload = try? decoder.decode(Payload.self, from: data), payload.schemaVersion == Self.schemaVersion {
+            preference = payload.preference
+        } else if let legacy = try? decoder.decode(LegacyPayload.self, from: data), legacy.schemaVersion == 1 {
+            preference = SharedFolderPreference(
+                folders: legacy.path.map { [SharedFolder(path: $0)] } ?? [],
+                isEnabled: legacy.isEnabled && legacy.path != nil
+            )
+        } else {
             return .disabled
         }
-        if let path = payload.path, path.isEmpty || !path.hasPrefix("/") {
-            return .disabled
-        }
-        return SharedFolderPreference(path: payload.path, isEnabled: payload.isEnabled && payload.path != nil)
+        guard preference.folders.allSatisfy({ !$0.path.isEmpty && $0.path.hasPrefix("/") }) else { return .disabled }
+        return preference
     }
 
     func save(_ preference: SharedFolderPreference) {
-        let payload = Payload(
-            schemaVersion: Self.schemaVersion,
-            path: preference.path,
-            isEnabled: preference.isEnabled
-        )
+        let payload = Payload(schemaVersion: Self.schemaVersion, preference: preference)
         guard let data = try? JSONEncoder().encode(payload) else { return }
         try? storage.setSettingData(data, forKey: Self.key)
     }
 
     private struct Payload: Codable {
+        let schemaVersion: Int
+        let preference: SharedFolderPreference
+    }
+
+    private struct LegacyPayload: Decodable {
         let schemaVersion: Int
         let path: String?
         let isEnabled: Bool
@@ -59,6 +70,7 @@ struct SharedFolderPreferenceStore {
 }
 
 enum SharedFolderPolicyError: LocalizedError, Equatable {
+    case duplicate
     case notAbsolute
     case unsupportedCharacter
     case missing(String)
@@ -70,6 +82,7 @@ enum SharedFolderPolicyError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .duplicate: "Choose folders with distinct paths and names."
         case .notAbsolute: "The shared folder must be an absolute path."
         case .unsupportedCharacter: "The shared folder path contains a character QEMU cannot pass through."
         case .missing(let path): "The shared folder no longer exists: \(path)"
@@ -138,6 +151,25 @@ enum SharedFolderPolicy {
         return name.isEmpty || name == "/" ? "Mac" : name
     }
 
+    static func selection(_ value: String, homeDirectory: String) throws -> SharedFolderPreference {
+        if value.hasPrefix("{") {
+            let preference = try JSONDecoder().decode(SharedFolderPreference.self, from: Data(value.utf8))
+            let enabled = preference.folders.filter(\.isEnabled).map(\.path)
+            if !enabled.isEmpty {
+                _ = try selection(enabled.joined(separator: "\n"), homeDirectory: homeDirectory)
+            }
+            return preference
+        }
+        let paths = try value.components(separatedBy: "\n").map {
+            try validate($0, homeDirectory: homeDirectory)
+        }
+        guard Set(paths).count == paths.count,
+              Set(paths.map(guestLinkName)).count == paths.count else {
+            throw SharedFolderPolicyError.duplicate
+        }
+        return SharedFolderPreference(folders: paths.map { SharedFolder(path: $0) }, isEnabled: true)
+    }
+
     static func displayPath(_ path: String, homeDirectory: String) -> String {
         if path == homeDirectory {
             return "~"
@@ -150,10 +182,10 @@ enum SharedFolderPolicy {
 }
 
 struct SharedFolderLaunchConfiguration: Equatable {
-    let sharedFolder: String?
+    let sharedFolders: [String]
     let environment: [String: String]
 
-    /// Publishes the validated folder to the launcher script, or removes any
+    /// Publishes the validated folders to the launcher script, or removes any
     /// inherited value so an environment leak can never share a folder the
     /// user did not pick in this app.
     static func make(
@@ -164,52 +196,66 @@ struct SharedFolderLaunchConfiguration: Equatable {
     ) -> Self {
         var environment = baseEnvironment
         environment.removeValue(forKey: SharedFolderPolicy.environmentKey)
-        guard let path = preference.activePath else {
-            return Self(sharedFolder: nil, environment: environment)
+        var paths: [String] = []
+        for path in preference.activePaths {
+            do {
+                let canonical = try SharedFolderPolicy.validate(path, homeDirectory: homeDirectory, fileManager: fileManager)
+                guard !paths.contains(canonical), !paths.contains(where: { SharedFolderPolicy.guestLinkName($0) == SharedFolderPolicy.guestLinkName(canonical) }) else {
+                    fputs("[shared-folder] \(path) duplicates another selected folder and will not be shared\n", stderr)
+                    continue
+                }
+                paths.append(canonical)
+            } catch {
+                fputs("[shared-folder] \(error.localizedDescription); this folder will not be shared for this launch\n", stderr)
+            }
         }
-        do {
-            let canonical = try SharedFolderPolicy.validate(
-                path,
-                homeDirectory: homeDirectory,
-                fileManager: fileManager
-            )
-            environment[SharedFolderPolicy.environmentKey] = canonical
-            return Self(sharedFolder: canonical, environment: environment)
-        } catch {
-            fputs("[shared-folder] \(error.localizedDescription); sharing is off for this launch\n", stderr)
-            return Self(sharedFolder: nil, environment: environment)
+        if !paths.isEmpty {
+            environment[SharedFolderPolicy.environmentKey] = paths.joined(separator: "\n")
         }
+        return Self(sharedFolders: paths, environment: environment)
     }
 }
 
-/// What the start menu shows for the share row.
+/// What the start menu shows for each selected folder.
+struct SharedFolderMenuEntry: Equatable {
+    let path: String
+    let displayPath: String
+    let isEnabled: Bool
+    var problem: String? = nil
+}
+
 struct SharedFolderMenuState: Equatable {
-    let path: String?
-    let displayPath: String?
+    let folders: [SharedFolderMenuEntry]
     let isEnabled: Bool
     let problem: String?
 
-    static let disabled = Self(path: nil, displayPath: nil, isEnabled: false, problem: nil)
+    static let disabled = Self(folders: [], isEnabled: false, problem: nil)
+
+    var preference: SharedFolderPreference {
+        SharedFolderPreference(folders: folders.map { SharedFolder(path: $0.path, isEnabled: $0.isEnabled) }, isEnabled: isEnabled)
+    }
 
     static func make(
         preference: SharedFolderPreference,
         homeDirectory: String,
         fileManager: FileManager = .default
     ) -> Self {
-        guard let path = preference.path else { return .disabled }
-        var problem: String?
-        if preference.isEnabled {
-            do {
-                _ = try SharedFolderPolicy.validate(path, homeDirectory: homeDirectory, fileManager: fileManager)
-            } catch {
-                problem = error.localizedDescription
+        let folders = preference.folders.map { folder in
+            var problem: String?
+            if preference.isEnabled && folder.isEnabled {
+                do {
+                    _ = try SharedFolderPolicy.validate(folder.path, homeDirectory: homeDirectory, fileManager: fileManager)
+                } catch {
+                    problem = error.localizedDescription
+                }
             }
+            return SharedFolderMenuEntry(
+                path: folder.path,
+                displayPath: SharedFolderPolicy.displayPath(folder.path, homeDirectory: homeDirectory),
+                isEnabled: folder.isEnabled,
+                problem: problem
+            )
         }
-        return Self(
-            path: path,
-            displayPath: SharedFolderPolicy.displayPath(path, homeDirectory: homeDirectory),
-            isEnabled: preference.isEnabled,
-            problem: problem
-        )
+        return Self(folders: folders, isEnabled: preference.isEnabled, problem: folders.compactMap(\.problem).first)
     }
 }

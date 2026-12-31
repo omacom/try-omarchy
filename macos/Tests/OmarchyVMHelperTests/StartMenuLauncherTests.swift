@@ -512,6 +512,23 @@ struct StartMenuLauncherTests {
         #expect(menu.state.attentionCount(for: .sharing) == 1)
     }
 
+    @Test("Needs Attention names every unavailable shared folder")
+    func unavailableSharedFolderAttention() {
+        _ = NSApplication.shared
+        let menu = makeMenu(sharedFolderStatus: {
+            SharedFolderMenuState(folders: [
+                SharedFolderMenuEntry(path: "/Volumes/Work", displayPath: "/Volumes/Work", isEnabled: true,
+                                     problem: "The shared folder no longer exists: /Volumes/Work"),
+                SharedFolderMenuEntry(path: "/Volumes/Projects", displayPath: "/Volumes/Projects", isEnabled: true,
+                                     problem: "The shared folder no longer exists: /Volumes/Projects"),
+            ], isEnabled: true, problem: nil)
+        })
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        let item = try! #require(menu.state.attentionItems.first { $0.kind == .sharedFolder })
+        #expect(item.detail == "These shared folders are unavailable: \"Work\", \"Projects\".")
+    }
+
     @Test("the USB device still offers a choice before any device is chosen")
     func usbDeviceWhileEmpty() {
         _ = NSApplication.shared
@@ -653,6 +670,38 @@ struct StartMenuLauncherTests {
         #expect(!menu.state.manageStorageEnabled)
     }
 
+    @Test("shared folders can be toggled and removed directly from the list")
+    func sharedFolderList() throws {
+        _ = NSApplication.shared
+        var preference = SharedFolderPreference(folders: [
+            SharedFolder(path: "/Users/test/Work"),
+            SharedFolder(path: "/Volumes/Projects"),
+        ], isEnabled: true)
+        let menu = makeMenu(
+            sharedFolderStatus: {
+                SharedFolderMenuState(folders: preference.folders.map {
+                    SharedFolderMenuEntry(path: $0.path, displayPath: $0.path, isEnabled: $0.isEnabled)
+                }, isEnabled: preference.isEnabled, problem: nil)
+            },
+            saveSharedFolders: { value in
+                preference = try! JSONDecoder().decode(SharedFolderPreference.self, from: Data(value.utf8))
+                return nil
+            }
+        )
+        defer { menu.dismiss() }
+        menu.prepareForPresentation(visibleFrame: nil)
+        menu.state.selectedPane = .sharing
+        menu.actions.setFolderEnabled("/Users/test/Work", false)
+        #expect(!preference.folders[0].isEnabled)
+        #expect(preference.folders[1].isEnabled)
+        #expect(!menu.state.sharedFolderState.folders[0].isEnabled)
+        menu.actions.removeSharedFolder("/Volumes/Projects")
+        #expect(preference.folders.map(\.path) == ["/Users/test/Work"])
+        menu.actions.removeSharedFolder("/Users/test/Work")
+        #expect(preference.folders.isEmpty)
+        #expect(!preference.isEnabled)
+    }
+
     private func makeMenu(
         storageState: @escaping () -> StorageLocationMenuState = { .defaultLocation },
         canResetStorage: Bool = true,
@@ -662,6 +711,8 @@ struct StartMenuLauncherTests {
         microphoneStatus: @escaping () -> MicrophoneAuthorizationState = { .authorized },
         cameraStatus: @escaping () -> CameraAuthorizationState = { .authorized },
         requestPermission: ((@escaping (Bool) -> Void) -> Void)? = nil,
+        sharedFolderStatus: @escaping () -> SharedFolderMenuState = { .disabled },
+        saveSharedFolders: @escaping (String) -> String? = { _ in nil },
         usbState: @escaping () -> USBDeviceMenuState = { .disabled },
         resetSettings: @escaping () -> Void = {},
         videoAcceleration: @escaping () -> Bool = { false },
@@ -708,8 +759,8 @@ struct StartMenuLauncherTests {
             chooseStorageLocation: { _ in nil },
             useDefaultStorageLocation: {},
             resetSettings: resetSettings,
-            sharedFolderStatus: { .disabled },
-            chooseSharedFolder: { _ in nil },
+            sharedFolderStatus: sharedFolderStatus,
+            chooseSharedFolder: saveSharedFolders,
             setSharedFolderEnabled: { _ in },
             usbDeviceStatus: usbState,
             connectedUSBDevices: { [] },

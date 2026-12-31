@@ -118,7 +118,7 @@ struct LauncherSettingsFileTests {
     @Test("an unmarked folder gets no file, so a chosen empty folder stays usable")
     func waitsForTheWorkspace() throws {
         let fixture = try LauncherSettingsFixture()
-        let pending = SharedFolderPreference(path: "/Users/someone/Shared", isEnabled: true)
+        let pending = SharedFolderPreference(folders: [SharedFolder(path: "/Users/someone/Shared")], isEnabled: true)
         SharedFolderPreferenceStore(storage: fixture.vmSettings()).save(pending)
         VideoAccelerationPreferenceStore(storage: fixture.vmSettings())
             .save(VideoAccelerationPreferences(isEnabled: true))
@@ -171,7 +171,7 @@ struct LauncherSettingsFileTests {
     func migratesAfterTheRunModeWrote() throws {
         let fixture = try LauncherSettingsFixture()
         try fixture.markWorkspace()
-        let shared = SharedFolderPreference(path: "/Users/someone/Shared", isEnabled: true)
+        let shared = SharedFolderPreference(folders: [SharedFolder(path: "/Users/someone/Shared")], isEnabled: true)
         SharedFolderPreferenceStore(defaults: fixture.legacy).save(shared)
         try PortForwardingPreferenceStore(defaults: fixture.legacy).save([PortForwardPreset.ssh])
         FullscreenPreferenceStore(defaults: fixture.legacy).save(.defaults)
@@ -237,7 +237,7 @@ struct LauncherSettingsFileTests {
     func runModeWritesThenLegacyChangesThenFullAppMigrates() throws {
         let fixture = try LauncherSettingsFixture()
         try fixture.markWorkspace()
-        let shared = SharedFolderPreference(path: "/Users/someone/Shared", isEnabled: true)
+        let shared = SharedFolderPreference(folders: [SharedFolder(path: "/Users/someone/Shared")], isEnabled: true)
         SharedFolderPreferenceStore(defaults: fixture.legacy).save(shared)
         FullscreenPreferenceStore(defaults: fixture.legacy).save(.defaults)
         VMResourcePreferenceStore(defaults: fixture.legacy).save(VMResources(cpuCount: 4, memoryGiB: 8))

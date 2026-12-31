@@ -11,6 +11,65 @@ struct SharedFolderPolicyTests {
         return home.standardizedFileURL
     }
 
+    @Test("an unavailable folder can be disabled and is shown as off")
+    func disablesUnavailableFolder() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let available = home.appendingPathComponent("Projects").path
+        let missing = home.appendingPathComponent("Work").path
+        try FileManager.default.createDirectory(atPath: available, withIntermediateDirectories: true)
+        var preference = SharedFolderPreference(folders: [SharedFolder(path: missing, isEnabled: false), SharedFolder(path: available, isEnabled: true)], isEnabled: true)
+        let data = try JSONEncoder().encode(preference)
+        let saved = try SharedFolderPolicy.selection(String(decoding: data, as: UTF8.self), homeDirectory: home.path)
+        #expect(saved == preference)
+        let state = SharedFolderMenuState.make(preference: saved, homeDirectory: home.path)
+        let summary = StartMenuPresentation.sharedFolder(state: state)
+        #expect(summary.isGranted)
+        #expect((summary.compactDetailLines ?? []).prefix(2).last == "In Omarchy: Off")
+        #expect((summary.compactDetailLines ?? []).joined().contains("Projects"))
+        preference.folders = preference.folders.map { SharedFolder(path: $0.path, isEnabled: false) }
+        let allDisabled = try SharedFolderPolicy.selection(String(decoding: JSONEncoder().encode(preference), as: UTF8.self), homeDirectory: home.path)
+        let off = StartMenuPresentation.sharedFolder(state: SharedFolderMenuState.make(preference: allDisabled, homeDirectory: home.path))
+        #expect(!off.isGranted)
+        #expect(off.detail.contains("Off"))
+        preference.folders = preference.folders.map { SharedFolder(path: $0.path) }
+        #expect(throws: (any Error).self) {
+            try SharedFolderPolicy.selection(String(decoding: JSONEncoder().encode(preference), as: UTF8.self), homeDirectory: home.path)
+        }
+    }
+
+    @Test("unavailable folders do not prevent available folders from being exported")
+    func skipsUnavailableFoldersAtLaunch() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let first = home.appendingPathComponent("Missing").path
+        let second = home.appendingPathComponent("Projects").path
+        try FileManager.default.createDirectory(atPath: second, withIntermediateDirectories: true)
+        let preference = SharedFolderPreference(folders: [SharedFolder(path: first), SharedFolder(path: second)], isEnabled: true)
+        let launch = SharedFolderLaunchConfiguration.make(baseEnvironment: [:], preference: preference, homeDirectory: home.path)
+        #expect(launch.sharedFolders == [second])
+        #expect(launch.environment[SharedFolderPolicy.environmentKey] == second)
+    }
+
+    @Test("multiple folders are exported and disabled folders are omitted")
+    func multipleFolders() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let paths = ["Work", "Projects"].map { home.appendingPathComponent($0).path }
+        for path in paths {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        var preference = try SharedFolderPolicy.selection(paths.joined(separator: "\n"), homeDirectory: home.path)
+        let all = SharedFolderLaunchConfiguration.make(baseEnvironment: [:], preference: preference, homeDirectory: home.path)
+        #expect(all.environment[SharedFolderPolicy.environmentKey] == paths.joined(separator: "\n"))
+        preference.folders[0].isEnabled = false
+        let selected = SharedFolderLaunchConfiguration.make(baseEnvironment: [:], preference: preference, homeDirectory: home.path)
+        #expect(selected.environment[SharedFolderPolicy.environmentKey] == paths[1])
+        #expect(throws: SharedFolderPolicyError.duplicate) {
+            try SharedFolderPolicy.selection(paths[0] + "\n" + paths[0], homeDirectory: home.path)
+        }
+    }
+
     @Test("accepts an owned folder inside the home directory and canonicalizes it")
     func acceptsOwnedFolder() throws {
         let home = try temporaryHome()
@@ -70,28 +129,47 @@ struct SharedFolderPolicyTests {
 
         let enabled = SharedFolderLaunchConfiguration.make(
             baseEnvironment: base,
-            preference: SharedFolderPreference(path: shared.path, isEnabled: true),
+            preference: SharedFolderPreference(folders: [SharedFolder(path: shared.path)], isEnabled: true),
             homeDirectory: home.path
         )
-        #expect(enabled.sharedFolder == shared.resolvingSymlinksInPath().path)
+        #expect(enabled.sharedFolders == [shared.resolvingSymlinksInPath().path])
         #expect(enabled.environment[SharedFolderPolicy.environmentKey] == shared.resolvingSymlinksInPath().path)
         #expect(enabled.environment["KEEP_ME"] == "yes")
 
         let disabled = SharedFolderLaunchConfiguration.make(
             baseEnvironment: base,
-            preference: SharedFolderPreference(path: shared.path, isEnabled: false),
+            preference: SharedFolderPreference(folders: [SharedFolder(path: shared.path)], isEnabled: false),
             homeDirectory: home.path
         )
-        #expect(disabled.sharedFolder == nil)
+        #expect(disabled.sharedFolders.isEmpty)
         #expect(disabled.environment == ["KEEP_ME": "yes"])
 
         let invalid = SharedFolderLaunchConfiguration.make(
             baseEnvironment: base,
-            preference: SharedFolderPreference(path: home.path, isEnabled: true),
+            preference: SharedFolderPreference(folders: [SharedFolder(path: home.path)], isEnabled: true),
             homeDirectory: home.path
         )
-        #expect(invalid.sharedFolder == nil)
+        #expect(invalid.sharedFolders.isEmpty)
         #expect(invalid.environment[SharedFolderPolicy.environmentKey] == nil)
+    }
+
+    @Test("unavailable folders report problems on their own rows")
+    func perFolderProblems() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let good = home.appendingPathComponent("Work").path
+        try FileManager.default.createDirectory(atPath: good, withIntermediateDirectories: true)
+        let state = SharedFolderMenuState.make(preference: SharedFolderPreference(folders: [
+            SharedFolder(path: good),
+            SharedFolder(path: home.path + "/Missing"),
+            SharedFolder(path: home.path + "/Disconnected"),
+            SharedFolder(path: home.path + "/Disabled", isEnabled: false),
+        ], isEnabled: true), homeDirectory: home.path)
+        #expect(state.folders[0].problem == nil)
+        #expect(state.folders[1].problem?.contains("Missing") == true)
+        #expect(state.folders[2].problem?.contains("Disconnected") == true)
+        #expect(state.folders[3].problem == nil)
+        #expect(state.problem == state.folders[1].problem)
     }
 
     @Test("menu state reports a remembered folder, its switch, and a stale-path problem")
@@ -102,13 +180,13 @@ struct SharedFolderPolicyTests {
         try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
 
         let on = SharedFolderMenuState.make(
-            preference: SharedFolderPreference(path: shared.path, isEnabled: true),
+            preference: SharedFolderPreference(folders: [SharedFolder(path: shared.path)], isEnabled: true),
             homeDirectory: home.path
         )
-        #expect(on == SharedFolderMenuState(path: shared.path, displayPath: "~/Docs", isEnabled: true, problem: nil))
+        #expect(on == SharedFolderMenuState(folders: [SharedFolderMenuEntry(path: shared.path, displayPath: "~/Docs", isEnabled: true)], isEnabled: true, problem: nil))
 
         let stale = SharedFolderMenuState.make(
-            preference: SharedFolderPreference(path: home.path + "/Gone", isEnabled: true),
+            preference: SharedFolderPreference(folders: [SharedFolder(path: home.path + "/Gone")], isEnabled: true),
             homeDirectory: home.path
         )
         #expect(stale.isEnabled)
@@ -130,18 +208,32 @@ struct SharedFolderGuestLinkNameTests {
 
 @Suite("Shared folder preferences")
 struct SharedFolderPreferenceStoreTests {
+    @Test("upstream single-folder settings migrate with their enabled state")
+    func migratesLegacySelection() {
+        let fixture = DefaultsFixture()
+        defer { fixture.cleanUp() }
+        for enabled in [true, false] {
+            let json = "{\"schemaVersion\":1,\"path\":\"/Users/me/Work\",\"isEnabled\":\(enabled)}"
+            fixture.defaults.set(Data(json.utf8), forKey: SharedFolderPreferenceStore.key)
+            let migrated = SharedFolderPreference(folders: [SharedFolder(path: "/Users/me/Work")], isEnabled: enabled)
+            #expect(fixture.store.load() == migrated)
+            fixture.store.save(migrated)
+            #expect(fixture.store.load() == migrated)
+        }
+    }
+
     @Test("a chosen folder and its switch survive a relaunch")
     func persistsSelection() {
         let fixture = DefaultsFixture()
         defer { fixture.cleanUp() }
 
         #expect(fixture.store.load() == .disabled)
-        fixture.store.save(SharedFolderPreference(path: "/Users/me/Public", isEnabled: true))
+        fixture.store.save(SharedFolderPreference(folders: [SharedFolder(path: "/Users/me/Public")], isEnabled: true))
         #expect(SharedFolderPreferenceStore(defaults: fixture.defaults).load()
-            == SharedFolderPreference(path: "/Users/me/Public", isEnabled: true))
-        fixture.store.save(SharedFolderPreference(path: "/Users/me/Public", isEnabled: false))
-        #expect(fixture.store.load() == SharedFolderPreference(path: "/Users/me/Public", isEnabled: false))
-        #expect(fixture.store.load().activePath == nil)
+            == SharedFolderPreference(folders: [SharedFolder(path: "/Users/me/Public")], isEnabled: true))
+        fixture.store.save(SharedFolderPreference(folders: [SharedFolder(path: "/Users/me/Public")], isEnabled: false))
+        #expect(fixture.store.load() == SharedFolderPreference(folders: [SharedFolder(path: "/Users/me/Public")], isEnabled: false))
+        #expect(fixture.store.load().activePaths.isEmpty)
     }
 
     @Test("corrupt, relative, or future-schema values fall back to disabled")

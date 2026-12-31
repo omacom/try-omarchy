@@ -225,34 +225,19 @@ enum StartMenuPresentation {
     static func sharedFolder(
         state: SharedFolderMenuState
     ) -> StartMenuSharedFolderPresentation {
-        let detail: String
-        let compactDetailLines: [String]?
-        if let problem = state.problem {
-            detail = problem
-            compactDetailLines = nil
-        } else if let displayPath = state.displayPath, state.isEnabled {
-            let guestPath = "~/\(SharedFolderPolicy.guestLinkName(state.path ?? displayPath))"
-            detail = "Mac folder: \(displayPath). In Omarchy: \(guestPath)."
-            compactDetailLines = [
-                "Mac folder: \(displayPath)",
-                "In Omarchy: \(guestPath)",
-            ]
-        } else if let displayPath = state.displayPath {
-            detail = "Mac folder: \(displayPath). In Omarchy: Off."
-            compactDetailLines = [
-                "Mac folder: \(displayPath)",
-                "In Omarchy: Off",
-            ]
-        } else {
-            detail = "Optional. Pick a Mac folder to use inside Omarchy under the same name."
-            compactDetailLines = nil
+        let enabled = state.isEnabled ? state.folders.filter(\.isEnabled) : []
+        let lines = state.folders.flatMap { folder in
+            ["Mac folder: \(folder.displayPath)",
+             "In Omarchy: \(state.isEnabled && folder.isEnabled ? "~/" + SharedFolderPolicy.guestLinkName(folder.path) : "Off")"]
         }
-
+        let detail = state.problem ?? (lines.isEmpty
+            ? "Optional. Pick Mac folders to use inside Omarchy under their own names."
+            : lines.joined(separator: ". ") + ".")
         return StartMenuSharedFolderPresentation(
             detail: detail,
-            compactDetailLines: compactDetailLines,
-            isGranted: state.isEnabled && state.problem == nil,
-            toggleActionTitle: state.path == nil ? nil : (state.isEnabled ? "Turn Off" : "Turn On")
+            compactDetailLines: state.problem == nil && !lines.isEmpty ? lines : nil,
+            isGranted: !enabled.isEmpty && state.problem == nil,
+            toggleActionTitle: state.folders.isEmpty ? nil : (state.isEnabled ? "Turn Off" : "Turn On")
         )
     }
 

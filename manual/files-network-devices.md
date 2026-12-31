@@ -1,10 +1,14 @@
 # Files, network and devices
 
-## Shared folder
+## Shared folders
 
-Share one Mac folder from the launcher's **Sharing** pane. It shows up in Omarchy's home folder under the same name: `~/Work` on the Mac is `~/Work` in Omarchy.
+Use **Add Folders…** in the launcher's **Sharing** pane to select one or more Mac folders. Each appears in Omarchy's home folder under its own name, so `~/Work` on the Mac appears as `~/Work` in Omarchy. Selected folders must have distinct names.
 
-- Omarchy can read and write it, so share only what Linux apps may change.
+Each selected folder has its own switch and remove button. Adding folders keeps the existing selection. The **Shared Folders** switch controls sharing for the entire selection. Changes take effect after shutting down and restarting Omarchy.
+
+If a folder is on a disconnected drive or has been deleted, disable it or replace the selection before launching. Older guest packages show the first enabled folder until the integration package updates.
+
+- Omarchy can read and write shared folders, so share only what Linux apps may change.
 - You can't share your whole home folder, `~/Library` or system folders.
 - Keep databases and build caches on Omarchy's own disk, and never open the same SQLite database or other locked files from both macOS and Omarchy at the same time. See [shared-folder safety](../docs/shared-folder-safety.md).
 

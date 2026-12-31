@@ -343,14 +343,23 @@ case $host_timezone in
 esac
 host_options+=" tryomarchy.timezone=$host_timezone"
 
-# One optional Mac folder for the guest. The app validates the selection
+# Optional Mac folders for the guest. The app validates the selection
 # first; re-check so a stray environment value can never export an unsafe tree.
-shared_folder=${OMARCHY_QEMU_GPU_SHARED_FOLDER:-}
-if [[ -n $shared_folder ]]; then
+shared_folders=()
+shared_names=()
+share_input=${OMARCHY_QEMU_GPU_SHARED_FOLDER:-}
+while IFS= read -r shared_folder; do
+  [[ -n $shared_folder ]] || continue
   [[ $shared_folder == /* && $shared_folder != *$'\n'* && $shared_folder != *$'\r'* && $shared_folder != *,* ]] ||
     fail "shared folder path contains an unsupported character"
-  [[ -d $shared_folder && ! -L $shared_folder ]] || fail "shared folder is missing or is a symbolic link: $shared_folder"
-  shared_folder=$(cd "$shared_folder" && pwd -P) || fail "cannot resolve the shared folder"
+  if [[ ! -d $shared_folder || -L $shared_folder ]]; then
+    echo "[qemu-gpu] Skipping unavailable shared folder: $shared_folder" >&2
+    continue
+  fi
+  shared_folder=$(cd "$shared_folder" && pwd -P) || {
+    echo "[qemu-gpu] Skipping unavailable shared folder: $shared_folder" >&2
+    continue
+  }
   # A symlink in the middle of the path can resolve to a name the first check
   # never saw, so validate the canonical path before it goes into -fsdev.
   [[ $shared_folder != *$'\n'* && $shared_folder != *$'\r'* && $shared_folder != *,* ]] ||
@@ -368,10 +377,22 @@ if [[ -n $shared_folder ]]; then
   fi
   # The guest links ~/<name> to the mount; the name travels as URL-safe base64.
   shared_folder_name=${shared_folder##*/}
+  for name in ${shared_names[@]+"${shared_names[@]}"}; do
+    [[ $name != "$shared_folder_name" ]] || fail "shared folders must have distinct names"
+  done
+  shared_names+=("$shared_folder_name")
+  shared_folders+=("$shared_folder")
   name_encoded=$(printf '%s' "$shared_folder_name" | base64 | tr '+/' '-_' | tr -d '=\n')
   [[ $name_encoded =~ ^[A-Za-z0-9_-]+$ ]] || fail "cannot encode the shared folder name"
-  host_options+=" omarchy.shared_folder_name=$name_encoded"
-fi
+  share_index=$((${#shared_folders[@]} - 1))
+  if ((share_index == 0)); then
+    host_options+=" omarchy.shared_folder_name=$name_encoded"
+  else
+    host_options+=" omarchy.shared_folder_${share_index}=$name_encoded"
+  fi
+done <<< "$share_input"
+shared_folder=${shared_folders[0]:-}
+shared_folder_name=${shared_names[0]:-}
 
 credential() { # name value
   printf 'io.systemd.credential.binary:%s=%s' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
@@ -985,16 +1006,19 @@ if [[ -n $previous_disk ]]; then
     -device 'virtio-blk-pci,drive=omarchy-previous,serial=omarchy-previous'
   )
 fi
-if [[ -n $shared_folder ]]; then
-  virtio_fs_queues=$((vcpu_count < 16 ? vcpu_count : 16))
+virtio_fs_queues=$((vcpu_count < 16 ? vcpu_count : 16))
+for ((share_index=0; share_index<${#shared_folders[@]}; share_index++)); do
+  share_tag=mac
+  ((share_index == 0)) || share_tag="mac-$share_index"
+  share_path=${shared_folders[$share_index]}
   # Expose virtio-fs for current guests and keep virtio-9p so older guest
   # packages still mount /mnt/mac before upgrading.
   qemu_args+=(
-    -device "virtio-fs-pci,tag=mac,path=$shared_folder,guest-owner-uid=1000,guest-owner-gid=1000,num-request-queues=$virtio_fs_queues,romfile="
-    -fsdev "local,id=omarchy-share,path=$shared_folder,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
-    -device 'virtio-9p-pci,fsdev=omarchy-share,mount_tag=mac,romfile='
+    -device "virtio-fs-pci,tag=$share_tag,path=$share_path,guest-owner-uid=1000,guest-owner-gid=1000,num-request-queues=$virtio_fs_queues,romfile="
+    -fsdev "local,id=omarchy-share-$share_index,path=$share_path,security_model=none,multidevs=remap,guest_owner_uid=1000,guest_owner_gid=1000"
+    -device "virtio-9p-pci,fsdev=omarchy-share-$share_index,mount_tag=$share_tag,romfile="
   )
-fi
+done
 if [[ -n $fido_device ]]; then
   qemu_args+=(
     -chardev "socket,id=omarchy-fido-bridge,path=$fido_socket,server=on,wait=off"
