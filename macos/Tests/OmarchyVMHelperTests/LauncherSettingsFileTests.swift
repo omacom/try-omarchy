@@ -64,6 +64,8 @@ struct LauncherSettingsFileTests {
             .save(VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
         VideoAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false))
             .save(VideoAccelerationPreferences(isEnabled: true))
+        VulkanAccelerationPreferenceStore(storage: fixture.vmSettings(legacy: false))
+            .save(VulkanAccelerationPreferences(isEnabled: true))
 
         let reopened = fixture.vmSettings(legacy: false)
         #expect(VMNetworkPreferenceStore(storage: reopened).load() == network)
@@ -71,6 +73,7 @@ struct LauncherSettingsFileTests {
         #expect(PortForwardingPreferenceStore(storage: reopened).load() == [PortForwardPreset.ssh])
         #expect(VMResourcePreferenceStore(storage: reopened).load() == VMResources(cpuCount: 6, memoryGiB: 8, diskGiB: 96))
         #expect(VideoAccelerationPreferenceStore(storage: reopened).load() == VideoAccelerationPreferences(isEnabled: true))
+        #expect(VulkanAccelerationPreferenceStore(storage: reopened).load() == VulkanAccelerationPreferences(isEnabled: true))
 
         let attributes = try FileManager.default.attributesOfItem(atPath: fixture.settingsURL.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
@@ -79,7 +82,7 @@ struct LauncherSettingsFileTests {
         let settings = try #require(file["settings"] as? [String: Any])
         #expect(Set(settings.keys) == [VMNetworkPreferenceStore.key, FullscreenPreferenceStore.key,
                                        PortForwardingPreferenceStore.key, VMResourcePreferenceStore.key,
-                                       VideoAccelerationPreferenceStore.key])
+                                       VideoAccelerationPreferenceStore.key, VulkanAccelerationPreferenceStore.key])
 
         VMResourcePreferenceStore(storage: reopened).clear()
         #expect(VMResourcePreferenceStore(storage: fixture.vmSettings(legacy: false)).load() == nil)

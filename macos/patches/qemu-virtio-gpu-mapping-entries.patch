@@ -1,0 +1,27 @@
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index ba6af7c..aba99f1 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -874,6 +874,8 @@ static void virtio_gpu_set_scanout_blob(VirtIOGPU *g,
+                               &fb, res, &ss.r, &cmd->error);
+ }
+ 
++#define VIRTIO_GPU_MAX_MAPPING_ENTRIES (1024 * 1024 * 1024 / 4096)
++
+ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
+                                   uint32_t nr_entries, uint32_t offset,
+                                   struct virtio_gpu_ctrl_command *cmd,
+@@ -884,9 +886,10 @@ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
+     size_t esize, s;
+     int e, v;
+ 
+-    if (nr_entries > 16384) {
++    /* Allow up to 1 GiB of fragmented 4 KiB pages (4 MiB host entry array). */
++    if (nr_entries > VIRTIO_GPU_MAX_MAPPING_ENTRIES) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+-                      "%s: nr_entries is too big (%d > 16384)\n",
+-                      __func__, nr_entries);
++                      "%s: nr_entries is too big (%u > %d)\n",
++                      __func__, nr_entries, VIRTIO_GPU_MAX_MAPPING_ENTRIES);
+         return -1;
+     }

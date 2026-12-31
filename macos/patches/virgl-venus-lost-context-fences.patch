@@ -1,0 +1,81 @@
+--- a/src/proxy/proxy_context.h
++++ b/src/proxy/proxy_context.h
+@@ -29,6 +29,7 @@ struct proxy_context {
+ 
+    struct proxy_client *client;
+    struct proxy_socket socket;
++   bool lost;
+ 
+    /* this tracks resources early attached in get_blob */
+    struct hash_table *resource_table;
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -106,12 +106,13 @@ proxy_context_retire_timeline_fences_locked(struct proxy_context *ctx,
+                                             uint32_t cur_seqno)
+ {
+    struct proxy_timeline *timeline = &ctx->timelines[ring_idx];
+-   bool force_retire_all = false;
++   bool force_retire_all = ctx->lost;
+ 
+    /* check if the socket has been disconnected (i.e., the other end has
+     * crashed) if no progress is made after a while
+     */
+-   if (timeline->cur_seqno == cur_seqno && !list_is_empty(&timeline->fences)) {
++   if (!force_retire_all && timeline->cur_seqno == cur_seqno &&
++       !list_is_empty(&timeline->fences)) {
+       timeline->cur_seqno_stall_count++;
+       if (timeline->cur_seqno_stall_count < 100 ||
+           proxy_socket_is_connected(&ctx->socket))
+@@ -229,9 +230,27 @@ proxy_context_submit_fence(struct virgl_context *base,
+       .ring_index = ring_idx,
+       .seqno = fence->seqno,
+    };
+-   if (proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
++   if (!ctx->lost && proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
+       return 0;
+ 
++   /* When the render server ends a context, keep the fence queued and wake
++    * retirement so the guest does not hang waiting on a fence that will never
++    * be signaled. */
++   if (ctx->lost || !proxy_socket_is_connected(&ctx->socket)) {
++      if (!ctx->lost) {
++         proxy_log("context %u is lost: retiring its fences",
++                   ctx->base.ctx_id);
++         if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
++            mtx_lock(&ctx->timeline_mutex);
++         ctx->lost = true;
++         if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
++            mtx_unlock(&ctx->timeline_mutex);
++      }
++      if (ctx->sync_thread.fence_eventfd >= 0)
++         write_eventfd(ctx->sync_thread.fence_eventfd, 1);
++      return 0;
++   }
++
+    /* recover timeline fences and busy_mask on submit_fence request failure */
+    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+       mtx_lock(&ctx->timeline_mutex);
+@@ -273,6 +292,9 @@ proxy_context_submit_cmd(struct virgl_context *base, const void *buffer, size_t
+    if (!size)
+       return 0;
+ 
++   if (ctx->lost)
++      return 0;
++
+    struct render_context_op_submit_cmd_request req = {
+       .header.op = RENDER_CONTEXT_OP_SUBMIT_CMD,
+       .size = size,
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -92,7 +92,11 @@ bool
+ proxy_socket_is_connected(const struct proxy_socket *socket)
+ {
+    struct pollfd poll_fd = {
+       .fd = socket->fd,
++#ifdef __APPLE__
++      /* macOS reports POLLHUP on stream sockets only when POLLIN is requested. */
++      .events = POLLIN,
++#endif
+    };
+ 
+    while (true) {

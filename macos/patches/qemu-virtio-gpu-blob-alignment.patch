@@ -1,0 +1,46 @@
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaa..ee53ffe 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -276,6 +276,16 @@ virtio_gpu_base_get_features(VirtIODevice *vdev, uint64_t features,
+     if (virtio_gpu_resource_uuid_enabled(g->conf)) {
+         features |= (1 << VIRTIO_GPU_F_RESOURCE_UUID);
+     }
++    /*
++     * HVF maps guest memory in host-page granules (16 KiB on Apple Silicon).
++     * Advertise the host page size so 4 KiB guests align blob allocations.
++     */
++    if (virtio_gpu_blob_enabled(g->conf) &&
++        qemu_real_host_page_size() > 4096) {
++        features |= (1ULL << VIRTIO_GPU_F_BLOB_ALIGNMENT);
++        g->virtio_config.blob_alignment =
++            cpu_to_le32(qemu_real_host_page_size());
++    }
+ 
+     return features;
+ }
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 1626b47..b08c086 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -215,6 +215,20 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
+         return ret;
+     }
+ 
++    /*
++     * Refuse blobs that do not start and end on host page boundaries; rounding
++     * up would map unrelated host pages into the guest.
++     */
++    if (!QEMU_IS_ALIGNED((uintptr_t)data, qemu_real_host_page_size()) ||
++        !QEMU_IS_ALIGNED(size, qemu_real_host_page_size())) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: blob %" PRIu32 " is not whole host pages "
++                      "(%" PRIu64 " bytes)\n",
++                      __func__, res->base.resource_id, size);
++        virgl_renderer_resource_unmap(res->base.resource_id);
++        return -EINVAL;
++    }
++
+     vmr = g_new0(struct virtio_gpu_virgl_hostmem_region, 1);
+     name = g_strdup_printf("blob[%" PRIu32 "]", res->base.resource_id);
+     object_initialize_child(OBJECT(g), name, vmr,

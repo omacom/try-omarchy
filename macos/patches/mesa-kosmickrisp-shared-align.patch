@@ -1,0 +1,13 @@
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -127,7 +127,9 @@
+ emit_local_vars(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
+    if (shader->info.shared_size) {
+-      P_IND(ctx, "threadgroup char shared_data[%d];\n",
++      /* Align threadgroup memory to 16 bytes so vector/word casts avoid slow
++       * unaligned MSL accesses in tiled compute shaders (e.g. matmul). */
++      P_IND(ctx, "alignas(16) threadgroup char shared_data[%d];\n",
+             shader->info.shared_size);
+    }
+    if (shader->scratch_size) {

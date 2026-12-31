@@ -42,6 +42,7 @@ enum QEMUGPURuntimeEnvironment {
             VMResourceLaunchConfiguration.memoryEnvironmentKey,
             VMResourceLaunchConfiguration.diskEnvironmentKey,
             VideoAccelerationLaunchConfiguration.environmentKey,
+            VulkanAccelerationLaunchConfiguration.environmentKey,
         ] {
             environment.removeValue(forKey: key)
         }

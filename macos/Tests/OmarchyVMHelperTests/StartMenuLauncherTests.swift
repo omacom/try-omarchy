@@ -632,6 +632,7 @@ struct StartMenuLauncherTests {
             presentSettingsResetConfirmation: { alert, _, decide in
                 shown.append(alert.messageText)
                 #expect(alert.informativeText.contains("Video Acceleration"))
+                #expect(alert.informativeText.contains("Vulkan GPU"))
                 decide(confirmed)
             }
         )
@@ -641,6 +642,49 @@ struct StartMenuLauncherTests {
         #expect(shown == ["Reset all settings?"])
         #expect(resets == (confirmed ? 1 : 0))
         #expect(menu.state.settingsEnabled)
+    }
+
+    @Test("Vulkan GPU toggle saves when supported and stays off when unsupported")
+    func vulkanAccelerationToggle() {
+        _ = NSApplication.shared
+        var saved: [Bool] = []
+        let supported = makeMenu(
+            vulkanAcceleration: { saved.last ?? false },
+            vulkanAccelerationSupported: { true },
+            setVulkanAcceleration: { saved.append($0) }
+        )
+        defer { supported.dismiss() }
+        supported.prepareForPresentation(visibleFrame: nil)
+        #expect(!supported.state.vulkanAcceleration)
+        supported.changeVulkanAcceleration(true)
+        #expect(supported.state.vulkanAcceleration)
+        #expect(saved == [true])
+
+        let failedSave = makeMenu(
+            vulkanAcceleration: { false },
+            vulkanAccelerationSupported: { true },
+            setVulkanAcceleration: { _ in }
+        )
+        defer { failedSave.dismiss() }
+        failedSave.prepareForPresentation(visibleFrame: nil)
+        failedSave.changeVulkanAcceleration(true)
+        #expect(!failedSave.state.vulkanAcceleration)
+
+        var unsupportedSaves = 0
+        let unsupported = makeMenu(
+            vulkanAcceleration: { true },
+            vulkanAccelerationSupported: { false },
+            vulkanAccelerationUnavailableReason: { "Requires macOS 26 or newer." },
+            setVulkanAcceleration: { _ in unsupportedSaves += 1 }
+        )
+        defer { unsupported.dismiss() }
+        unsupported.prepareForPresentation(visibleFrame: nil)
+        #expect(!unsupported.state.vulkanAcceleration)
+        #expect(!unsupported.state.vulkanAccelerationSupported)
+        #expect(unsupported.state.vulkanAccelerationUnavailableReason == "Requires macOS 26 or newer.")
+        unsupported.changeVulkanAcceleration(true)
+        #expect(unsupportedSaves == 0)
+        #expect(!unsupported.state.vulkanAcceleration)
     }
 
     @Test("a disposable VM cannot be managed and hides its location")
@@ -666,6 +710,10 @@ struct StartMenuLauncherTests {
         resetSettings: @escaping () -> Void = {},
         videoAcceleration: @escaping () -> Bool = { false },
         setVideoAcceleration: @escaping (Bool) -> Void = { _ in },
+        vulkanAcceleration: @escaping () -> Bool = { false },
+        vulkanAccelerationSupported: @escaping () -> Bool = { true },
+        vulkanAccelerationUnavailableReason: @escaping () -> String? = { nil },
+        setVulkanAcceleration: @escaping (Bool) -> Void = { _ in },
         networkPreferences: @escaping () -> VMNetworkPreferences = { VMNetworkPreferences() },
         networkService: NetworkServiceControls = .thisApp,
         immersiveMode: @escaping () -> Bool = { true },
@@ -717,6 +765,10 @@ struct StartMenuLauncherTests {
             portForwardingStatus: { [] },
             videoAcceleration: videoAcceleration,
             setVideoAcceleration: setVideoAcceleration,
+            vulkanAcceleration: vulkanAcceleration,
+            vulkanAccelerationSupported: vulkanAccelerationSupported,
+            vulkanAccelerationUnavailableReason: vulkanAccelerationUnavailableReason,
+            setVulkanAcceleration: setVulkanAcceleration,
             networkPreferences: networkPreferences,
             networkService: networkService,
             immersiveMode: immersiveMode,

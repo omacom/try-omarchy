@@ -421,4 +421,13 @@ enum StartMenuPresentation {
             ? "Uses macOS VideoToolbox for H.264 and HEVC video decoding and encoding."
             : "Video decoding and encoding use the CPU."
     }
+
+    static func vulkanAccelerationDetail(isEnabled: Bool, unavailableReason: String? = nil) -> String {
+        if let unavailableReason {
+            return unavailableReason
+        }
+        return isEnabled
+            ? "Forwards Vulkan graphics and GPU compute to Apple Silicon via KosmicKrisp."
+            : "Vulkan GPU acceleration is off."
+    }
 }

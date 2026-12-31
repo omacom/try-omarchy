@@ -1,0 +1,24 @@
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -19,6 +19,7 @@
+ #include "hw/virtio/virtio-gpu.h"
+ #include "hw/virtio/virtio-gpu-bswap.h"
+ #include "hw/virtio/virtio-gpu-pixman.h"
++#include "system/hvf.h"
+ 
+ #include "ui/egl-helpers.h"
+ 
+@@ -185,7 +186,12 @@
+         return -EBUSY;
+     }
+ 
+-    ret = virgl_renderer_resource_map_fixed(res->base.resource_id,
++    /*
++     * HVF keeps the host pages initially passed to hv_vm_map(), so mmap(MAP_FIXED)
++     * over hostmem is invisible to the guest. Fall back to subregion mapping.
++     */
++    ret = hvf_enabled() ? -EOPNOTSUPP :
++          virgl_renderer_resource_map_fixed(res->base.resource_id,
+                                             gl->hostmem_mmap + offset);
+     switch (ret) {
+     case 0:
