@@ -42,6 +42,7 @@ fail() {
 }
 
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+source "$repo/tests/e2e/guest-clock.sh"
 app="$repo/dist/app.noindex/Try Omarchy.app"
 out=""
 keep=0
@@ -271,9 +272,7 @@ guest /ci/vm-checks.sh "$user" "$mac_zone" "$share_token" "${OMARCHY_QEMU_GPU_VI
 # paused guest's clock is behind until it reads its RTC.
 if /usr/bin/python3 "$repo/tests/e2e/qmp-pause.py" "$qmp" 30 && notifyutil -p dev.tryomarchy.host-wake; then
   sleep 2
-  behind=$(($(date +%s) - $(guest date +%s)))
-  ((behind <= 1)) && pass "the guest clock recovers right after a Mac wake" ||
-    miss "the guest clock is $behind s behind 2 s after a Mac wake"
+  check_guest_clock "the guest"
 else
   miss "the VM could not be paused and continued"
 fi
