@@ -71,6 +71,7 @@ struct SharedFolderPreferenceStore {
 
 enum SharedFolderPolicyError: LocalizedError, Equatable {
     case duplicate
+    case tooManyFolders(Int)
     case notAbsolute
     case unsupportedCharacter
     case missing(String)
@@ -83,6 +84,7 @@ enum SharedFolderPolicyError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .duplicate: "Choose folders with distinct paths and names."
+        case .tooManyFolders(let maximum): "Share up to \(maximum) folders at a time."
         case .notAbsolute: "The shared folder must be an absolute path."
         case .unsupportedCharacter: "The shared folder path contains a character QEMU cannot pass through."
         case .missing(let path): "The shared folder no longer exists: \(path)"
@@ -100,6 +102,7 @@ enum SharedFolderPolicyError: LocalizedError, Equatable {
 /// access as the Mac user, so whole-home and system trees stay off limits.
 enum SharedFolderPolicy {
     static let environmentKey = "OMARCHY_QEMU_GPU_SHARED_FOLDER"
+    static let maximumFolderCount = 8
     static let systemDirectories: Set<String> = [
         "/", "/Users", "/private", "/private/tmp", "/tmp", "/System", "/Library", "/Applications", "/Volumes",
     ]
@@ -164,6 +167,11 @@ enum SharedFolderPolicy {
                   Set(paths.map(guestLinkName)).count == paths.count else {
                 throw SharedFolderPolicyError.duplicate
             }
+            let enabledCount = preference.folders.filter(\.isEnabled).count
+            let previouslyEnabledCount = previouslySavedFolders.values.filter { $0 }.count
+            guard enabledCount <= Self.maximumFolderCount || enabledCount <= previouslyEnabledCount else {
+                throw SharedFolderPolicyError.tooManyFolders(Self.maximumFolderCount)
+            }
             // Saved paths may have become unavailable since the last launch.
             // Keep allowing edits to those rows, but validate every new or
             // re-enabled path before persisting it as an enabled share.
@@ -178,6 +186,9 @@ enum SharedFolderPolicy {
         guard Set(paths).count == paths.count,
               Set(paths.map(guestLinkName)).count == paths.count else {
             throw SharedFolderPolicyError.duplicate
+        }
+        guard paths.count <= Self.maximumFolderCount else {
+            throw SharedFolderPolicyError.tooManyFolders(Self.maximumFolderCount)
         }
         return SharedFolderPreference(folders: paths.map { SharedFolder(path: $0) }, isEnabled: true)
     }

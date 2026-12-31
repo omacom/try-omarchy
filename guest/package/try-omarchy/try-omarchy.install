@@ -135,5 +135,13 @@ post_upgrade() {
   if [ "$(vercmp "$1" 0.1.0-62)" -ge 0 ] && [ "$(vercmp "$2" 0.1.0-62)" -lt 0 ]; then
     _upgrade_mac_share_to_virtiofs
   fi
+  # Version 63 can export several shares. The old share service may already
+  # have mounted only the primary one earlier in this boot; rerun the updated
+  # service now so it mounts every tag before the desktop starts.
+  if [ "$(vercmp "$2" 0.1.0-63)" -lt 0 ]; then
+    if [ "$(systemctl is-enabled omarchy-native-mac-share.service 2>/dev/null)" = enabled ]; then
+      systemctl restart omarchy-native-mac-share.service >/dev/null 2>&1 || true
+    fi
+  fi
   _reload_logind
 }

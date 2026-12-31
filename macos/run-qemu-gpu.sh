@@ -380,6 +380,7 @@ while IFS= read -r shared_folder; do
   for name in ${shared_names[@]+"${shared_names[@]}"}; do
     [[ $name != "$shared_folder_name" ]] || fail "shared folders must have distinct names"
   done
+  ((${#shared_folders[@]} < 8)) || fail "at most 8 shared folders can be used at a time"
   shared_names+=("$shared_folder_name")
   shared_folders+=("$shared_folder")
   name_encoded=$(printf '%s' "$shared_folder_name" | base64 | tr '+/' '-_' | tr -d '=\n')

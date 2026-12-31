@@ -225,7 +225,7 @@ supported platform, runtime boundaries, and distribution checklist.
 
 ## Shared folders
 
-The Sharing pane stores a directory selection and per-folder enablement for each VM. Each enabled folder is validated before launch. Run mode reads the same preferences.
+The Sharing pane stores a directory selection and per-folder enablement for each VM. Each enabled folder is validated before launch, and up to eight folders can be shared at once. Run mode reads the same preferences.
 
 For development and tests, `OMARCHY_QEMU_GPU_SHARED_FOLDER` overrides the saved selection in run mode. Its value is one absolute directory path or a newline-separated list of paths. The override replaces the whole list. The QEMU launcher checks every path before exporting it. See [shared-folder safety](../docs/shared-folder-safety.md) for mount tags, guest links and filesystem restrictions.
 

@@ -110,6 +110,33 @@ struct SharedFolderPolicyTests {
         }
     }
 
+    @Test("shared-folder selection is capped at the supported maximum")
+    func capsSharedFolderSelection() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let paths = (1...(SharedFolderPolicy.maximumFolderCount + 1)).map { "Folder\($0)" }
+        for name in paths {
+            try FileManager.default.createDirectory(
+                at: home.appendingPathComponent(name, isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+        let eight = paths.prefix(SharedFolderPolicy.maximumFolderCount).map {
+            home.appendingPathComponent($0).path
+        }
+        let accepted = try SharedFolderPolicy.selection(eight.joined(separator: "\n"), homeDirectory: home.path)
+        #expect(accepted.folders.count == SharedFolderPolicy.maximumFolderCount)
+
+        let nine = SharedFolderPreference(
+            folders: paths.map { SharedFolder(path: home.appendingPathComponent($0).path) },
+            isEnabled: true
+        )
+        let encoded = String(decoding: try JSONEncoder().encode(nine), as: UTF8.self)
+        #expect(throws: SharedFolderPolicyError.tooManyFolders(SharedFolderPolicy.maximumFolderCount)) {
+            try SharedFolderPolicy.selection(encoded, homeDirectory: home.path)
+        }
+    }
+
     @Test("JSON edits preserve unavailable previously saved paths")
     func preservesUnavailableSavedPathsDuringEdits() throws {
         let home = try temporaryHome()

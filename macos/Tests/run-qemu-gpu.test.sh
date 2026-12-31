@@ -629,6 +629,22 @@ output=$(launch)
 assert_contains "$output" "virtio-fs-pci,tag=mac-1,path=$test_root/Projects"
 assert_contains "$output" "mount_tag=mac-1"
 assert_contains "$output" "omarchy.shared_folder_1=UHJvamVjdHM"
+share_list=''
+for share_index in {1..9}; do
+  share_path="$test_root/Share $share_index"
+  mkdir -p "$share_path"
+  if ((share_index <= 8)); then
+    [[ -z $share_list ]] || share_list+=$'\n'
+    share_list+=$share_path
+  fi
+done
+launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$share_list")
+output=$(launch)
+assert_contains "$output" "virtio-fs-pci,tag=mac-7,path=$test_root/Share 8"
+share_list+=$'\n'"$test_root/Share 9"
+launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$share_list")
+output=$(launch) && fail "nine shared folders were accepted"
+assert_contains "$output" "at most 8 shared folders"
 launch_env=(OMARCHY_QEMU_GPU_SHARED_FOLDER="$test_root/Work, 2026")
 output=$(launch) && fail "sharing a path with a comma was accepted"
 assert_contains "$output" "unsupported character"

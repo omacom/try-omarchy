@@ -224,7 +224,7 @@ service.
 
 ### Shared folders
 
-Each enabled Mac folder is exported over its own in-process `virtio-fs-pci` device, with one request queue per vCPU up to 16, an inode-backed directory descriptor cache, and guest-owner uid/gid 1000 remapping. QEMU also exports a `virtio-9p-pci` fallback with `security_model=none` and `guest_owner_uid`/`guest_owner_gid`. The first enabled folder keeps tag `mac` and mount point `/mnt/mac` so older guest packages can use it before upgrading. Additional enabled folders use `mac-N` and `/mnt/mac-N`, numbered from 1 in selection order. Every host file operation runs as the Mac user, uses `O_NOFOLLOW` relative to that folder's root descriptor, and preserves real macOS modes and ownership.
+Each enabled Mac folder is exported over its own in-process `virtio-fs-pci` device, with one request queue per vCPU up to 16, an inode-backed directory descriptor cache, and guest-owner uid/gid 1000 remapping. QEMU also exports a `virtio-9p-pci` fallback with `security_model=none` and `guest_owner_uid`/`guest_owner_gid`. The launcher supports up to eight enabled folders to stay within the VM's PCI device budget. The first enabled folder keeps tag `mac` and mount point `/mnt/mac` so older guest packages can use it before upgrading. Additional enabled folders use `mac-N` and `/mnt/mac-N`, numbered from 1 in selection order. Every host file operation runs as the Mac user, uses `O_NOFOLLOW` relative to that folder's root descriptor, and preserves real macOS modes and ownership.
 
 Sharing preferences store an ordered list of folder entries, each with a path and an enabled flag, together with the global sharing switch. The settings store migrates the old single-folder format when loading it.
 

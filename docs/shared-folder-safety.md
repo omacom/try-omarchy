@@ -28,6 +28,8 @@ mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=readahead mac /
 
 Additional enabled folders use tags `mac-1`, `mac-2`, and so on, mounted at `/mnt/mac-1`, `/mnt/mac-2`, and so on. Indices follow the enabled selection and can change when folders are disabled, removed or reordered. Older guest packages mount only the first share.
 
+The launcher allows up to eight enabled folders. Each one consumes a `virtio-fs-pci` device and a `virtio-9p-pci` fallback device, so this keeps the selection within the VM's PCI device budget.
+
 A user unit, `omarchy-native-mac-share-link.service`, links each `~/<folder name>` to its mount point at login. Names travel in the `tryomarchy.host` credential as `omarchy.shared_folder_name=<base64url>` for the first folder and `omarchy.shared_folder_N=<base64url>` for the others.
 
 Before creating links, the unit removes home-folder links pointing at the managed mount points, so a changed index cannot leave a name pointing at a different share. It preserves other files and links. An empty XDG folder can be replaced by its share link and is restored when that link is removed. When the requested name is occupied, the first share tries `~/Mac` and additional shares try `~/Mac-N`. If the fallback name is also occupied, the mount remains accessible under `/mnt` without a home-folder link.

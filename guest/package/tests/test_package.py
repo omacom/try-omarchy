@@ -1892,6 +1892,29 @@ class Power(unittest.TestCase):
         self.assertIn("_enable_ntp", post_install)
         self.assertIn('if [ "$(vercmp "$2" 0.1.0-13)" -lt 0 ]; then\n    _enable_ntp', post_upgrade)
 
+    def test_upgrade_to_multiple_shares_restarts_the_mount_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "calls"
+            systemctl = tmp / "systemctl"
+            systemctl.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >>"$TEST_LOG"\n'
+                                 '[[ $1 == is-enabled ]] && echo enabled\n')
+            systemctl.chmod(0o755)
+            vercmp = tmp / "vercmp"
+            vercmp.write_text('#!/usr/bin/python3\nimport re, sys\n'
+                              'a, b = (tuple(map(int, re.split(r"[.-]", v))) for v in sys.argv[1:3])\n'
+                              'print((a > b) - (a < b))\n')
+            vercmp.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "TEST_LOG": str(log)}
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-63 0.1.0-62', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertIn("restart omarchy-native-mac-share.service", log.read_text().splitlines())
+
+            log.write_text("")
+            subprocess.run(["/bin/bash", "-c", 'source "$1"; post_upgrade 0.1.0-64 0.1.0-63', "bash",
+                            str(PACKAGE / "try-omarchy.install")], check=True, capture_output=True, env=env)
+            self.assertNotIn("restart omarchy-native-mac-share.service", log.read_text().splitlines())
+
     def test_upgrade_from_before_the_cutouts_reruns_host_config(self):
         # The boot that upgrades an older VM ran the old host-config, which
         # wrote no cutouts; the desktop starts after the upgrade.
