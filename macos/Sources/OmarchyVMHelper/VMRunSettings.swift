@@ -8,6 +8,7 @@ import TryOmarchyKitClient
 struct VMRunLaunchSettings {
     let environment: [String: String]
     let stateRoot: URL
+    let lockdown: LockdownPreferences
     let portForwardMappings: [PortForwardMapping]
     let bridgedNetwork: BridgedNetworkAvailability?
     let notice: VMRunNotice?
@@ -167,6 +168,7 @@ struct VMRunLaunchSettings {
         return .success(Self(
             environment: finalEnvironment,
             stateRoot: stateRoot,
+            lockdown: effectiveLockdown,
             portForwardMappings: mappings,
             bridgedNetwork: availability,
             notice: notice
@@ -187,7 +189,7 @@ extension VMRunLaunchSettings {
     }
 }
 
-/// The launcher window, opened from Omarchy's Setup menu while another app
+/// The launcher window, opened from Setup or the Mac menu bar while another app
 /// runs the VM, named after that app. Like the full app's settings while
 /// Omarchy runs, it is an accessory window: no second name in the Dock.
 @MainActor
@@ -197,20 +199,25 @@ final class VMRunSettingsWindow {
     private let storageLocationStore: StorageLocationPreferenceStore
     private let settings: LauncherSettingsFile
     private let bundle: Bundle
+    private let launchedLockdown: LockdownPreferences
+    private let lockdownEnvironment: [String: String]
     private let networkService: NetworkServiceControls
     private let activationController = ApplicationActivationController()
     private var startMenuWindow: StartMenuWindow?
     private var returnApplication: NSRunningApplication?
 
     init(configuration: VMRunConfiguration, stateRoot: URL, storageLocationStore: StorageLocationPreferenceStore,
-         settings: LauncherSettingsFile, bundle: Bundle, networkService: NetworkServiceControls) {
+         settings: LauncherSettingsFile, bundle: Bundle, launchedLockdown: LockdownPreferences,
+         lockdownEnvironment: [String: String], networkService: NetworkServiceControls) {
         self.configuration = configuration
         self.stateRoot = stateRoot
         self.storageLocationStore = storageLocationStore
         self.settings = settings
         self.bundle = bundle
+        self.launchedLockdown = launchedLockdown
+        self.lockdownEnvironment = lockdownEnvironment
         self.networkService = networkService
-        activationController.setDesiredPolicy(.prohibited)
+        activationController.setDesiredPolicy(launchedLockdown.isEnabled ? .accessory : .prohibited)
     }
 
     func show() -> Bool {
@@ -233,7 +240,7 @@ final class VMRunSettingsWindow {
 
     func close() {
         startMenuWindow?.dismiss()
-        activationController.setDesiredPolicy(.prohibited)
+        activationController.setDesiredPolicy(launchedLockdown.isEnabled ? .accessory : .prohibited)
         returnApplication?.activate(options: [])
         returnApplication = nil
     }
@@ -340,8 +347,8 @@ final class VMRunSettingsWindow {
                 }
             } ?? .unavailable,
             networkService: networkService,
-            lockdownPreferences: { lockdownStore.load() },
-            lockdownProblem: { lockdownStore.problem() },
+            lockdownPreferences: { lockdownStore.loadResult() },
+            lockdownEnvironment: lockdownEnvironment,
             saveLockdownPreferences: { lockdownStore.save($0) },
             immersiveMode: { fullscreenStore.load().isImmersive },
             setImmersiveMode: { isImmersive in
@@ -370,7 +377,8 @@ final class VMRunSettingsWindow {
             firstBootCompleted: { true },
             launch: {}
         )
-        window.virtualMachineDidStart(closeSettings: { [weak self] in self?.close() })
+        if launchedLockdown.isEnabled { window.state.selectedPane = .security }
+        window.virtualMachineDidStart(launchedLockdown: launchedLockdown, closeSettings: { [weak self] in self?.close() })
         return window
     }
 

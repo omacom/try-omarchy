@@ -422,30 +422,6 @@ enum StartMenuPresentation {
             : "Video decoding and encoding use the CPU."
     }
 
-    static func lockdownDetail(preferences: LockdownPreferences) -> String {
-        guard preferences.isEnabled else {
-            return "Sandbox QEMU and block access to Mac files, devices, clipboard, and local networks."
-        }
-        switch preferences.networkMode {
-        case .offline:
-            return "Active · Offline (air-gapped). Sandboxed QEMU with zero Mac integrations."
-        case .isolated:
-            return "Active · Isolated Internet. Public internet only; blocks localhost, LAN, and Tailscale."
-        }
-    }
-
-    static func lockdownCompactDetail(preferences: LockdownPreferences) -> String {
-        guard preferences.isEnabled else {
-            return "Sandbox QEMU and isolate from Mac files, devices, and LAN."
-        }
-        switch preferences.networkMode {
-        case .offline:
-            return "Active · Offline. Sandboxed QEMU with no Mac bridges."
-        case .isolated:
-            return "Active · Isolated Internet. Public internet only."
-        }
-    }
-
     static func lockdownNetworkTitle(_ mode: LockdownNetworkMode) -> String {
         switch mode {
         case .offline: "Offline (Air-Gapped)"
@@ -463,7 +439,8 @@ enum StartMenuPresentation {
     }
 
     static func lockdownStatusBadge(preferences: LockdownPreferences) -> String {
-        switch preferences.networkMode {
+        switch preferences.activeNetwork {
+        case nil: "Lockdown off"
         case .offline: "Lockdown · Offline"
         case .isolated: "Lockdown · Isolated Internet"
         }

@@ -25,7 +25,9 @@ To keep the local graphical window, keyboard, and clean shutdown working, Lockdo
 
 ### Fail-closed preference handling
 
-If saved Lockdown Mode settings are unreadable, come from a newer schema version, or contain an unrecognized network mode, Try Omarchy fails closed and refuses to launch the VM instead of reverting to normal mode. If the entire VM settings file is damaged, save Lockdown Mode in Security to replace the damaged file before changing other settings. After a storage fallback, the selected VM’s own Lockdown settings apply. Running-VM status badges display the immutable Lockdown configuration the running VM was actually launched with; toggling Lockdown Mode while a VM is already running takes effect only after a restart.
+If saved Lockdown Mode settings are unreadable, come from a newer schema version, or contain an unrecognized network mode, Try Omarchy fails closed and refuses to launch the VM instead of reverting to normal mode. If the entire VM settings file is damaged, save Lockdown Mode in Security to replace the damaged file before changing other settings. After a storage fallback, the selected VM’s own Lockdown settings apply.
+
+Home and Security show the running VM’s launch mode separately from changes that take effect after restart. The switch and network picker edit the saved choice. The next launch includes any overrides from `OMARCHY_QEMU_GPU_LOCKDOWN` and `OMARCHY_QEMU_GPU_LOCKDOWN_NETWORK`. The [kit](vm-kit.md#settings) opens Security from the Mac menu bar while the guest Settings bridge is disabled.
 
 ### OS-level macOS Seatbelt sandbox around QEMU
 

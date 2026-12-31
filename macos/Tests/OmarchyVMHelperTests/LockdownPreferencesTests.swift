@@ -210,10 +210,10 @@ final class LockdownPreferencesTests: XCTestCase {
         )
         XCTAssertEqual(state.attentionItems.count, 2)
 
-        state.lockdown = LockdownPreferences(isEnabled: true, networkMode: .offline)
+        state.updateLockdown(stored: .valid(.failClosed))
         XCTAssertTrue(state.attentionItems.isEmpty)
 
-        state.lockdownProblem = "Saved Lockdown Mode settings are unreadable."
+        state.updateLockdown(stored: .invalid(reason: "Saved Lockdown Mode settings are unreadable."))
         XCTAssertEqual(state.attentionItems.map(\.kind), [.security])
 
         state.storage = LauncherStorageSummary(
@@ -251,7 +251,7 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertEqual(state.pendingPermissions, [.accessibility, .microphone, .camera])
         XCTAssertEqual(state.attentionCount(for: .permissions), 3)
 
-        state.lockdown = LockdownPreferences(isEnabled: true, networkMode: .offline)
+        state.updateLockdown(stored: .valid(.failClosed))
         XCTAssertEqual(state.pendingPermissions, [.accessibility])
         XCTAssertEqual(state.attentionCount(for: .permissions), 1)
     }
@@ -277,7 +277,7 @@ final class LockdownPreferencesTests: XCTestCase {
             sharedFolderStatus: { .disabled },
             chooseSharedFolder: { _ in nil },
             setSharedFolderEnabled: { _ in },
-            lockdownPreferences: { saved },
+            lockdownPreferences: { .valid(saved) },
             saveLockdownPreferences: { prefs in
                 if failSaves { return "Disk full" }
                 saved = prefs
@@ -300,6 +300,43 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertFalse(presentedAlert)
         XCTAssertEqual(window.state.lockdown, LockdownPreferences(isEnabled: true, networkMode: .offline))
         XCTAssertEqual(window.state.launchedLockdown, LockdownPreferences.defaults)
+        XCTAssertEqual(window.state.lockdownDetail, "Running · Lockdown off")
+        XCTAssertEqual(window.state.lockdownWarning, "After restart · Lockdown · Offline")
+        window.changeLockdownNetworkMode(.isolated)
+        XCTAssertEqual(window.state.lockdownWarning, "After restart · Lockdown · Isolated Internet")
+        window.changeLockdownEnabled(false)
+        XCTAssertNil(window.state.lockdownWarning)
+    }
+
+    @MainActor
+    func testLockdownShowsOverridesSeparatelyFromSavedAndRunningModes() {
+        let state = LauncherState()
+        let offline = LockdownPreferences(isEnabled: true, networkMode: .offline)
+        let isolated = LockdownPreferences(isEnabled: true, networkMode: .isolated)
+        let environment = [LockdownLaunchConfiguration.networkEnvironmentKey: "isolated"]
+        state.updateLockdown(stored: .valid(offline), environment: environment)
+        XCTAssertEqual(state.lockdown, offline)
+        XCTAssertEqual(state.nextLockdown, isolated)
+        XCTAssertEqual(state.lockdownDetail, "Next launch · Lockdown · Isolated Internet")
+        XCTAssertTrue(state.lockdownWarning?.contains("environment override") == true)
+
+        state.launchedLockdown = isolated
+        XCTAssertFalse(state.lockdownPending)
+        XCTAssertEqual(state.lockdownDetail, "Running · Lockdown · Isolated Internet")
+        state.updateLockdown(stored: .valid(offline))
+        XCTAssertEqual(state.lockdownWarning, "After restart · Lockdown · Offline")
+        state.updateLockdown(stored: .absent)
+        XCTAssertEqual(state.lockdownWarning, "After restart · Lockdown off")
+        state.updateLockdown(stored: .absent, environment: [LockdownLaunchConfiguration.environmentKey: "1"])
+        XCTAssertTrue(state.lockdownEnabled)
+        XCTAssertFalse(state.lockdown.isEnabled)
+        XCTAssertEqual(state.lockdownWarning, "After restart · Lockdown · Offline (environment override)")
+
+        state.updateLockdown(stored: .valid(offline), environment: [LockdownLaunchConfiguration.networkEnvironmentKey: "bad"])
+        XCTAssertNil(state.nextLockdown)
+        XCTAssertNotNil(state.lockdownProblem)
+        XCTAssertFalse(state.lockdownPending)
+        XCTAssertEqual(state.lockdownDetail, "Running · Lockdown · Isolated Internet")
     }
 
     func testLauncherSettingsFileFailsClosedOnDamagedOrUntrustedWorkspaceSettings() throws {

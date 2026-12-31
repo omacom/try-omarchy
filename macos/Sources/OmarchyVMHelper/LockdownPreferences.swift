@@ -18,6 +18,10 @@ struct LockdownPreferences: Equatable {
     static let defaults = Self(isEnabled: false, networkMode: .offline)
     static let failClosed = Self(isEnabled: true, networkMode: .offline)
 
+    var activeNetwork: LockdownNetworkMode? {
+        isEnabled ? networkMode : nil
+    }
+
     static func resolve(
         stored: LockdownPreferenceLoadResult,
         environment: [String: String]
@@ -62,6 +66,17 @@ enum LockdownPreferenceLoadResult: Equatable {
     case absent
     case valid(LockdownPreferences)
     case invalid(reason: String)
+
+    var preferences: LockdownPreferences {
+        switch self {
+        case .absent:
+            return .defaults
+        case .valid(let preferences):
+            return preferences
+        case .invalid:
+            return .failClosed
+        }
+    }
 }
 
 struct LockdownPreferenceStore {
@@ -98,14 +113,7 @@ struct LockdownPreferenceStore {
     }
 
     func load() -> LockdownPreferences {
-        switch loadResult() {
-        case .absent:
-            return .defaults
-        case .valid(let preferences):
-            return preferences
-        case .invalid:
-            return .failClosed
-        }
+        loadResult().preferences
     }
 
     func problem() -> String? {

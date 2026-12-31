@@ -8,7 +8,7 @@ Another app can run the Omarchy VM without Try Omarchy's launcher window. Omarch
 
 ## One session
 
-The full app and the run mode run the VM through the same session (`VMRunSession`). The session downloads the image a new VM needs, starts the launch script, waits for QMP, pauses the VM across Mac sleep, stops it when its storage volume goes away, and reports the exit. Both read the same stored settings and serve the settings bridge. The full app keeps its start menu, VM moves and deletions.
+The full app and the run mode run the VM through the same session (`VMRunSession`). The session downloads the image a new VM needs, starts the launch script, waits for QMP, pauses the VM across Mac sleep, stops it when its storage volume goes away, and reports the exit. Both read the same stored settings and serve the settings bridge outside Lockdown Mode. The full app keeps its start menu, VM moves and deletions.
 
 ## The kit
 
@@ -74,7 +74,7 @@ Releases compare by their numbers (`TryOmarchyKitVersion`). A development kit co
 
 The app starts `omarchy-vm-helper --run-vm` from the kit, writes one configuration line to its standard input, and reads one event per line from its standard output. Diagnostics go to standard error. The protocol and its validation are in `macos/Sources/TryOmarchyKitClient/VMRunProtocol.swift`.
 
-The configuration names the product, its icon (an `.icns` or `.png` file; the kit's own icon when absent), the optional bridges and the VM's folder. Its memory, CPUs and network are fallbacks for a VM with no stored settings ([settings](#settings)). `network` is `shared` or `bridged`; any other value, or none, fails with `invalid-configuration`. Audio, guest status and the settings bridge always run.
+The configuration names the product, its icon (an `.icns` or `.png` file; the kit's own icon when absent), the optional bridges and the VM's folder. Its memory, CPUs and network are fallbacks for a VM with no stored settings ([settings](#settings)). `network` is `shared` or `bridged`; any other value, or none, fails with `invalid-configuration`. Audio, guest status and the settings bridge run unless Lockdown Mode is on.
 
 The Omarchy window, its Dock entry and its application menu carry the product's name and icon. The Dock names a process that has no app bundle after its file, even when it starts through a link. So the launcher starts QEMU from a minimal app bundle named after the product, in the run's private folder, whose executable links to the signed binary. That bundle has no identifier either, so Launch Services never records a second app, and the run's permissions stay with the app that started it. The binary stays in place, so its signature and the bridges' check of the QEMU process, which reads the path of the running file, are unchanged. A name that cannot be a file name, with a `/` or longer than 251 bytes, keeps the binary's name in the Dock.
 
@@ -99,7 +99,9 @@ The run mode boots the VM in the folder its configuration names, and starts it w
 
 Audio follows the Mac's default devices. The development overrides (`OMARCHY_QEMU_GPU_STATE_ROOT`, `OMARCHY_QEMU_GPU_PORT_FORWARDS` and the like) still win, and `VMRunClient` never passes them on.
 
-Choosing Try Omarchy Settings in Omarchy's Setup menu opens the launcher's window from the run mode's process, named after the product. Like the full app's settings while Omarchy runs, it is an accessory window: it comes to the front with the keyboard, and the process never appears in the Dock or the menu bar. The process takes the configuration's icon, and its About panel names the product, so no system UI shows the kit. The window has the full app's sharing, network, virtual machine and Immersive Mode settings, and the permission rows, which ask macOS in the embedding app's name. It has no launch, restart, shut down, Skip Launcher or update check: the embedding app owns those. Changes apply at the next start. Quitting from the window shuts Omarchy down, like the `shutdown` command.
+In Lockdown Mode the guest has no Settings bridge. A lock shield in the Mac menu bar opens Security from the host while the VM runs. The button stays available until the VM stops, even if you save a change to turn Lockdown Mode off.
+
+Choosing Try Omarchy Settings in Omarchy's Setup menu opens the launcher's window from the run mode's process, named after the product. Like the full app's settings while Omarchy runs, it is an accessory window: it comes to the front with the keyboard, and the process stays out of the Dock. The process takes the configuration's icon, and its About panel names the product, so no system UI shows the kit. The window has the full app's sharing, network, security, virtual machine and Immersive Mode settings, and the permission rows, which ask macOS in the embedding app's name. It has no launch, restart, shut down, Skip Launcher or update check: the embedding app owns those. Changes apply at the next start. Quitting from the window shuts Omarchy down, like the `shutdown` command.
 
 Settings are stored in files, not in an app's preferences, so any kit reads the same ones whichever app it runs under:
 

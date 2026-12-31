@@ -328,11 +328,9 @@ final class VMApplicationController: NSObject, NSApplicationDelegate {
                     return try self.networkIdentityOperation(arguments)
                 }),
             lockdownPreferences: { [weak self] in
-                self?.lockdownPreferenceStore.load() ?? .defaults
+                self?.lockdownPreferenceStore.loadResult() ?? .absent
             },
-            lockdownProblem: { [weak self] in
-                self?.lockdownPreferenceStore.problem()
-            },
+            lockdownEnvironment: baseEnvironment,
             saveLockdownPreferences: { [weak self] preferences in
                 guard let self else { return "The VM controller is unavailable." }
                 return self.lockdownPreferenceStore.save(preferences)

@@ -53,8 +53,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
     private let networkIdentity: VMNetworkIdentityAccess
     private let networkService: NetworkServiceControls
     private var networkEditor: NetworkEditor?
-    private let lockdownPreferences: () -> LockdownPreferences
-    private let lockdownProblem: () -> String?
+    private let lockdownPreferences: () -> LockdownPreferenceLoadResult
+    private let lockdownEnvironment: [String: String]
     private let saveLockdownPreferences: (LockdownPreferences) -> String?
     private let immersiveMode: () -> Bool
     private let setImmersiveMode: (Bool) -> Void
@@ -166,8 +166,8 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         saveNetworkPreferences: @escaping (VMNetworkPreferences) -> String? = { _ in nil },
         networkIdentity: VMNetworkIdentityAccess = .unavailable,
         networkService: NetworkServiceControls = .thisApp,
-        lockdownPreferences: @escaping () -> LockdownPreferences = { .defaults },
-        lockdownProblem: @escaping () -> String? = { nil },
+        lockdownPreferences: @escaping () -> LockdownPreferenceLoadResult = { .absent },
+        lockdownEnvironment: [String: String] = [:],
         saveLockdownPreferences: @escaping (LockdownPreferences) -> String? = { _ in nil },
         immersiveMode: @escaping () -> Bool = { true },
         setImmersiveMode: @escaping (Bool) -> Void = { _ in },
@@ -244,7 +244,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         self.networkIdentity = networkIdentity
         self.networkService = networkService
         self.lockdownPreferences = lockdownPreferences
-        self.lockdownProblem = lockdownProblem
+        self.lockdownEnvironment = lockdownEnvironment
         self.saveLockdownPreferences = saveLockdownPreferences
         self.immersiveMode = immersiveMode
         self.setImmersiveMode = setImmersiveMode
@@ -609,8 +609,7 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         let portMappings = portForwardingStatus()
         state.portCount = portMappings.count
         state.portForwarding = StartMenuPresentation.portForwarding(mappings: portMappings)
-        state.lockdown = lockdownPreferences()
-        state.lockdownProblem = lockdownProblem()
+        refreshLockdown()
 
         let selectedResources = resources()
         state.resourcesSummary = StartMenuPresentation.resources(selectedResources)
@@ -995,42 +994,36 @@ final class StartMenuWindow: NSObject, NSWindowDelegate {
         )
     }
 
+    private func refreshLockdown() {
+        state.updateLockdown(stored: lockdownPreferences(), environment: lockdownEnvironment)
+    }
+
     func changeLockdownEnabled(_ isEnabled: Bool) {
         guard !controlsBusy else { return }
-        var preferences = lockdownPreferences()
+        var preferences = lockdownPreferences().preferences
         preferences.isEnabled = isEnabled
-        if let message = saveLockdownPreferences(preferences) {
-            state.lockdown = lockdownPreferences()
-            state.lockdownProblem = lockdownProblem()
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Lockdown Mode setting couldn’t be saved"
-            alert.informativeText = message
-            presentStartupSaveError(alert, window)
-            return
-        }
-        state.lockdown = lockdownPreferences()
-        state.lockdownProblem = lockdownProblem()
-        announce(StartMenuPresentation.lockdownDetail(preferences: state.lockdown))
+        saveLockdown(preferences, errorTitle: "Lockdown Mode setting couldn’t be saved")
     }
 
     func changeLockdownNetworkMode(_ mode: LockdownNetworkMode) {
         guard !controlsBusy else { return }
-        var preferences = lockdownPreferences()
+        var preferences = lockdownPreferences().preferences
         preferences.networkMode = mode
-        if let message = saveLockdownPreferences(preferences) {
-            state.lockdown = lockdownPreferences()
-            state.lockdownProblem = lockdownProblem()
+        saveLockdown(preferences, errorTitle: "Lockdown Mode network setting couldn’t be saved")
+    }
+
+    private func saveLockdown(_ preferences: LockdownPreferences, errorTitle: String) {
+        let message = saveLockdownPreferences(preferences)
+        refreshLockdown()
+        if let message {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Lockdown Mode network setting couldn’t be saved"
+            alert.messageText = errorTitle
             alert.informativeText = message
             presentStartupSaveError(alert, window)
             return
         }
-        state.lockdown = lockdownPreferences()
-        state.lockdownProblem = lockdownProblem()
-        announce(StartMenuPresentation.lockdownNetworkDetail(state.lockdown.networkMode))
+        announce([state.lockdownDetail, state.lockdownWarning].compactMap { $0 }.joined(separator: ". "))
     }
 
     /// Settings return to their defaults; the VM and which VM is selected

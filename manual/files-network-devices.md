@@ -53,6 +53,10 @@ Choose one USB device in the launcher's **Sharing** pane, and Omarchy gets it at
 
 Turn on **Lockdown Mode** in the launcher's **Security** pane before running untrusted code or agents. Your normal Sharing and Network settings are kept and restored when you turn Lockdown Mode off.
 
+Home and Security show how the current VM is running. If you change Lockdown Mode or network access, restart Omarchy to apply the change. An environment override can change the next launch without changing your saved choice.
+
+If another Mac app runs Omarchy in Lockdown Mode, click the lock shield in the Mac menu bar to open Security. The guest’s Setup menu can’t open Mac settings in this mode.
+
 If you switch to the default folder because a drive is disconnected, the VM in that folder uses its own Lockdown settings. If the VM settings file is damaged, launch stops. Saving your Lockdown choice in **Security** replaces the damaged file.
 
 - **Mac data and device integrations turn off:** shared folders, clipboard, camera, microphone, audio, Touch ID, FIDO, USB passthrough, port forwarding, bridged networking, Mac language/locale/time zone sharing, and automatic integration-package sharing are disabled. Only local display/window sizing and basic display/keyboard boot metadata remain.
