@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import XCTest
+import TryOmarchyKitClient
 @testable import OmarchyVMHelper
 
 private final class FailingSettingsStorage: LauncherSettingsStorage {
@@ -306,6 +307,41 @@ final class LockdownPreferencesTests: XCTestCase {
         XCTAssertEqual(window.state.lockdownWarning, "After restart · Lockdown · Isolated Internet")
         window.changeLockdownEnabled(false)
         XCTAssertNil(window.state.lockdownWarning)
+    }
+
+    @MainActor
+    func testKitReopensSecurityAfterSavingOffAndVisitingHome() throws {
+        let app = NSApplication.shared
+        let policy = app.activationPolicy()
+        defer { app.setActivationPolicy(policy) }
+        let fixture = try LauncherSettingsFixture()
+        try fixture.markWorkspace()
+        let settings = fixture.vmSettings(legacy: false)
+        let launched = LockdownPreferences(isEnabled: true, networkMode: .isolated)
+        let store = LockdownPreferenceStore(storage: settings)
+        XCTAssertNil(store.save(launched))
+        let kit = VMRunSettingsWindow(
+            configuration: VMRunConfiguration(productName: "Test Kit", storageRoot: fixture.root.path),
+            stateRoot: fixture.root,
+            storageLocationStore: StorageLocationPreferenceStore(defaults: fixture.legacy),
+            settings: settings, bundle: .main, launchedLockdown: launched,
+            lockdownEnvironment: [:], networkService: .thisApp
+        )
+        defer { kit.close() }
+
+        XCTAssertTrue(kit.show())
+        let menu = try XCTUnwrap(kit.startMenuWindow)
+        XCTAssertEqual(menu.state.selectedPane, .security)
+        menu.changeLockdownEnabled(false)
+        XCTAssertFalse(store.load().isEnabled)
+        menu.state.selectedPane = .home
+        kit.close()
+
+        XCTAssertTrue(kit.show())
+        XCTAssertEqual(menu.state.selectedPane, .security)
+        XCTAssertEqual(menu.state.launchedLockdown, launched)
+        XCTAssertFalse(menu.state.lockdown.isEnabled)
+        XCTAssertTrue(menu.state.lockdownPending)
     }
 
     @MainActor

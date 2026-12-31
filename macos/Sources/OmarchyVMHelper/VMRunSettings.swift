@@ -203,7 +203,7 @@ final class VMRunSettingsWindow {
     private let lockdownEnvironment: [String: String]
     private let networkService: NetworkServiceControls
     private let activationController = ApplicationActivationController()
-    private var startMenuWindow: StartMenuWindow?
+    private(set) var startMenuWindow: StartMenuWindow?
     private var returnApplication: NSRunningApplication?
 
     init(configuration: VMRunConfiguration, stateRoot: URL, storageLocationStore: StorageLocationPreferenceStore,
@@ -230,6 +230,7 @@ final class VMRunSettingsWindow {
         returnApplication = NSWorkspace.shared.frontmostApplication
         let window = startMenuWindow ?? makeWindow()
         startMenuWindow = window
+        if launchedLockdown.isEnabled { window.state.selectedPane = .security }
         window.show()
         return true
     }
@@ -377,7 +378,6 @@ final class VMRunSettingsWindow {
             firstBootCompleted: { true },
             launch: {}
         )
-        if launchedLockdown.isEnabled { window.state.selectedPane = .security }
         window.virtualMachineDidStart(launchedLockdown: launchedLockdown, closeSettings: { [weak self] in self?.close() })
         return window
     }

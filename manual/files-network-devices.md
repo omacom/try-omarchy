@@ -55,7 +55,7 @@ Turn on **Lockdown Mode** in the launcher's **Security** pane before running unt
 
 Home and Security show how the current VM is running. If you change Lockdown Mode or network access, restart Omarchy to apply the change. An environment override can change the next launch without changing your saved choice.
 
-If another Mac app runs Omarchy in Lockdown Mode, click the lock shield in the Mac menu bar to open Security. The guest’s Setup menu can’t open Mac settings in this mode.
+If another Mac app runs Omarchy in Lockdown Mode, use the lock shield in the Mac menu bar. It reopens Settings on Security each time, even after you save Off. The guest’s Setup menu can’t open Mac settings in this mode.
 
 If you switch to the default folder because a drive is disconnected, the VM in that folder uses its own Lockdown settings. If the VM settings file is damaged, launch stops. Saving your Lockdown choice in **Security** replaces the damaged file.
 
