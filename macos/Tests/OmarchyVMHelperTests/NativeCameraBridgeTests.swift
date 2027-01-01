@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import CoreVideo
 import Foundation
 import Testing
@@ -38,6 +39,30 @@ struct NativeCameraBridgeTests {
         )
         #expect(settings[kCVPixelBufferWidthKey as String] as? Int == 1280)
         #expect(settings[kCVPixelBufferHeightKey as String] as? Int == 720)
+    }
+
+    @Test("a camera that covers 30 fps runs at exactly 30 fps")
+    func exactFrameRate() {
+        let duration = NativeCameraFrameRate.frameDuration(
+            shortest: CMTime(value: 1_000_000, timescale: 30_000_000),
+            longest: CMTime(value: 1_000_000, timescale: 15_000_000)
+        )
+        #expect(duration == CMTime(value: 1, timescale: 30))
+    }
+
+    @Test("a fixed rate next to 30 fps keeps the camera's own duration", arguments: [
+        CMTime(value: 1_000_000, timescale: 30_000_030),
+        CMTime(value: 1001, timescale: 30_000),
+    ])
+    func nearbyFixedFrameRate(fixed: CMTime) {
+        #expect(NativeCameraFrameRate.frameDuration(shortest: fixed, longest: fixed) == fixed)
+    }
+
+    @Test("other rates are not used", arguments: [
+        CMTime(value: 1, timescale: 24), CMTime(value: 1, timescale: 25), CMTime(value: 1, timescale: 60),
+    ])
+    func otherFrameRates(fixed: CMTime) {
+        #expect(NativeCameraFrameRate.frameDuration(shortest: fixed, longest: fixed) == nil)
     }
 
     @Test("frame packets contain the wire header and only visible pixel bytes", arguments: [64, 512])
