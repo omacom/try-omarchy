@@ -52,6 +52,27 @@ enum NativeCameraWireFormat {
     }
 }
 
+enum NativeCameraFrameRate {
+    private static let wanted = Double(NativeCameraWireFormat.framesPerSecond)
+    private static let tolerance = 0.1
+
+    // Webcams with fixed rates report 30 fps as 30.00003 or 29.97, and
+    // AVFoundation rejects a duration outside the range the camera reports.
+    static func frameDuration(shortest: CMTime, longest: CMTime) -> CMTime? {
+        let exact = CMTime(value: 1, timescale: CMTimeScale(NativeCameraWireFormat.framesPerSecond))
+        let nearest = min(max(exact, shortest), longest)
+        return distance(nearest) <= tolerance ? nearest : nil
+    }
+
+    static func closest<Mode>(_ modes: [(mode: Mode, frameDuration: CMTime)]) -> (mode: Mode, frameDuration: CMTime)? {
+        modes.min { distance($0.frameDuration) < distance($1.frameDuration) }
+    }
+
+    private static func distance(_ frameDuration: CMTime) -> Double {
+        abs(1 / frameDuration.seconds - wanted)
+    }
+}
+
 enum NativeCameraSessionLifecycle {
     static let failureNotifications = [
         AVCaptureSession.runtimeErrorNotification,
@@ -220,16 +241,18 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             throw HelperError.io("this Mac has no available camera")
         }
 
-        let targetFormat = device.formats.first { format in
+        let modes = device.formats.filter { format in
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            guard dimensions.width == NativeCameraWireFormat.width,
-                  dimensions.height == NativeCameraWireFormat.height else { return false }
-            return format.videoSupportedFrameRateRanges.contains { range in
-                range.minFrameRate <= Double(NativeCameraWireFormat.framesPerSecond)
-                    && range.maxFrameRate >= Double(NativeCameraWireFormat.framesPerSecond)
+            return dimensions.width == NativeCameraWireFormat.width
+                && dimensions.height == NativeCameraWireFormat.height
+        }.flatMap { format in
+            format.videoSupportedFrameRateRanges.compactMap { range in
+                NativeCameraFrameRate.frameDuration(
+                    shortest: range.minFrameDuration, longest: range.maxFrameDuration
+                ).map { (mode: format, frameDuration: $0) }
             }
         }
-        guard let targetFormat else {
+        guard let target = NativeCameraFrameRate.closest(modes) else {
             throw HelperError.io("the Mac camera does not support 1280×720 at 30 fps")
         }
 
@@ -255,13 +278,9 @@ final class NativeCameraBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         // transaction, as required by AVFoundation's active-format contract.
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
-        device.activeFormat = targetFormat
-        let frameDuration = CMTime(
-            value: 1,
-            timescale: CMTimeScale(NativeCameraWireFormat.framesPerSecond)
-        )
-        device.activeVideoMinFrameDuration = frameDuration
-        device.activeVideoMaxFrameDuration = frameDuration
+        device.activeFormat = target.mode
+        device.activeVideoMinFrameDuration = target.frameDuration
+        device.activeVideoMaxFrameDuration = target.frameDuration
         return (captureSession, device.localizedName)
     }
 
