@@ -65,6 +65,19 @@ struct NativeCameraBridgeTests {
         #expect(NativeCameraFrameRate.frameDuration(shortest: fixed, longest: fixed) == nil)
     }
 
+    @Test("the mode closest to 30 fps wins, wherever the camera lists it")
+    func closestFrameRate() {
+        let ntsc = (mode: "29.97", frameDuration: CMTime(value: 1001, timescale: 30_000))
+        let c920 = (mode: "30.00003", frameDuration: CMTime(value: 1_000_000, timescale: 30_000_030))
+        let exact = (mode: "30", frameDuration: CMTime(value: 1, timescale: 30))
+        let laterExact = (mode: "30 again", frameDuration: CMTime(value: 1_000_000, timescale: 30_000_000))
+        #expect(NativeCameraFrameRate.closest([ntsc, c920, exact, laterExact])?.mode == "30")
+        #expect(NativeCameraFrameRate.closest([exact, c920, ntsc])?.mode == "30")
+        #expect(NativeCameraFrameRate.closest([ntsc, c920])?.mode == "30.00003")
+        #expect(NativeCameraFrameRate.closest([ntsc])?.mode == "29.97")
+        #expect(NativeCameraFrameRate.closest([(mode: String, frameDuration: CMTime)]()) == nil)
+    }
+
     @Test("frame packets contain the wire header and only visible pixel bytes", arguments: [64, 512])
     func framePacket(rowAlignment: Int) throws {
         let width = NativeCameraWireFormat.width
